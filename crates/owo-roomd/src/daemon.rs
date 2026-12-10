@@ -1,9 +1,173 @@
 //! Daemon concurrency, QoS, and active-call lifecycle primitives for `libexec/owo-roomd`.
 
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
+
+const SIGNAL_STOP_IDENT: usize = 1;
+
+/// Zero-idle-CPU macOS `kqueue` (`EVFILT_SIGNAL`) waiter for `SIGTERM` and `SIGINT`.
+pub struct SignalWatcher {
+    kq: Arc<OwnedFd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SignalWatcher {
+    /// Installs `EVFILT_SIGNAL` handlers for `SIGTERM` and `SIGINT` and sets `shutdown` on receipt.
+    pub fn start(shutdown: Arc<AtomicBool>) -> io::Result<Self> {
+        // Ignore default disposition so `EVFILT_SIGNAL` receives SIGTERM/SIGINT cleanly.
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: `SIG_IGN` is a valid POSIX signal disposition for `SIGTERM`/`SIGINT`.
+            if unsafe { libc::signal(sig, libc::SIG_IGN) } == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        // SAFETY: `kqueue()` takes no pointers and returns a new fd or -1.
+        let raw_kq = unsafe { libc::kqueue() };
+        if raw_kq < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_kq` is a newly created valid file descriptor.
+        let kq = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_kq) });
+        // SAFETY: `kq` is a valid open file descriptor.
+        if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let changes = [
+            libc::kevent {
+                ident: libc::SIGTERM as usize,
+                filter: libc::EVFILT_SIGNAL,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+            libc::kevent {
+                ident: libc::SIGINT as usize,
+                filter: libc::EVFILT_SIGNAL,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+            libc::kevent {
+                ident: SIGNAL_STOP_IDENT,
+                filter: libc::EVFILT_USER,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+        ];
+
+        // SAFETY: `changes` is a valid slice of kevent structs and `kq` is open.
+        if unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                changes.as_ptr(),
+                changes.len() as libc::c_int,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let kq_worker = Arc::clone(&kq);
+        let handle = thread::Builder::new()
+            .name("owo-room-signal-kqueue".to_owned())
+            .spawn(move || {
+                let _ = set_current_thread_utility_qos();
+                let mut ev = libc::kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                loop {
+                    // Pure blocking kernel wait (0% idle CPU, zero polling).
+                    // SAFETY: `ev` is a valid mutable stack kevent and `kq_worker` is open.
+                    let n = unsafe {
+                        libc::kevent(
+                            kq_worker.as_raw_fd(),
+                            std::ptr::null(),
+                            0,
+                            &raw mut ev,
+                            1,
+                            std::ptr::null(),
+                        )
+                    };
+                    if n < 0 {
+                        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n == 0 {
+                        continue;
+                    }
+                    if ev.filter == libc::EVFILT_SIGNAL {
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                    if ev.filter == libc::EVFILT_USER && ev.ident == SIGNAL_STOP_IDENT {
+                        break;
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            kq,
+            handle: Some(handle),
+        })
+    }
+
+    /// Wakes the `kqueue` waiter and joins the signal thread cleanly.
+    pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
+        let trigger = libc::kevent {
+            ident: SIGNAL_STOP_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: 0,
+            fflags: libc::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `trigger` is a valid stack kevent and `self.kq` is open.
+        unsafe {
+            let _ = libc::kevent(
+                self.kq.as_raw_fd(),
+                &raw const trigger,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        let _ = handle.join();
+    }
+}
+
+impl Drop for SignalWatcher {
+    fn drop(&mut self) {
+        self.stop_inner();
+    }
+}
 
 /// Maximum concurrent `control.sock` client connections served simultaneously.
 pub const MAX_CONNECTIONS: usize = 16;
