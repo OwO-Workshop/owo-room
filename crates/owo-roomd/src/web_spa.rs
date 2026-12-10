@@ -32,6 +32,13 @@ pub const SPA_CONTENT_TYPE_OPTIONS_HEADER: &str = "nosniff";
 #[folder = "../../web/call/"]
 struct CallSpaAssets;
 
+fn get_embedded_bytes(path: &str) -> Option<Vec<u8>> {
+    if let Some(shared) = owo_room_core::shared_ui_kit_asset(path) {
+        return Some(shared.to_vec());
+    }
+    CallSpaAssets::get(path).map(|file| file.data.into_owned())
+}
+
 /// Framework-agnostic HTTP response produced by the embedded SPA asset handler.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpaResponse {
@@ -121,7 +128,13 @@ pub fn mime_for_path(path: &str) -> &'static str {
 /// Lists all embedded asset paths (useful for diagnostics and verification tests).
 #[must_use]
 pub fn embedded_asset_paths() -> Vec<String> {
-    CallSpaAssets::iter().map(|p| p.into_owned()).collect()
+    let mut paths: Vec<String> = CallSpaAssets::iter().map(|p| p.into_owned()).collect();
+    paths.extend(
+        owo_room_core::SHARED_UI_KIT_ASSETS
+            .iter()
+            .map(|(p, _)| (*p).to_owned()),
+    );
+    paths
 }
 
 fn serve_embedded_path(path: &str, no_store: bool) -> SpaResponse {
@@ -129,14 +142,14 @@ fn serve_embedded_path(path: &str, no_store: bool) -> SpaResponse {
 }
 
 fn serve_embedded_path_with_csp(path: &str, csp: &'static str, no_store: bool) -> SpaResponse {
-    let Some(file) = CallSpaAssets::get(path) else {
+    let Some(body) = get_embedded_bytes(path) else {
         return not_found_response(no_store);
     };
     SpaResponse {
         status: 200,
         content_type: mime_for_path(path),
         headers: security_headers_with_csp(csp, no_store),
-        body: file.data.into_owned(),
+        body,
     }
 }
 
@@ -218,7 +231,6 @@ mod tests {
                 "terminal/TerminalCoWorkPane.js",
                 "application/javascript; charset=utf-8",
             ),
-            ("terminal/ghostty-web.wasm", "application/wasm"),
             ("styles.css", "text/css; charset=utf-8"),
             ("vendor/tokens.css", "text/css; charset=utf-8"),
             ("vendor/themes.css", "text/css; charset=utf-8"),
@@ -248,6 +260,7 @@ mod tests {
             "vendor/../../Cargo.toml",
             "/etc/passwd",
             "vendor\\..\\app.js",
+            "terminal/ghostty-web.wasm",
             "app.js\0.png",
             "tests/sdp.test.mjs",
         ] {

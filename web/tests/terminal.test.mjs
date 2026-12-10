@@ -15,7 +15,6 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const TERMINAL_DIR = path.resolve(__dirname, '../call/terminal');
-const WASM_PATH = path.join(TERMINAL_DIR, 'ghostty-web.wasm');
 
 class FakeClassList {
   constructor(el) {
@@ -213,23 +212,27 @@ class FakeWebSocket {
   }
 }
 
-test('TerminalBackend selects ghostty-web WASM locally when WASM init succeeds', async () => {
-  const wasmBytes = fs.readFileSync(WASM_PATH);
+test('TerminalBackend defaults to pure-DOM xterm renderer without a stub WASM fetch', async () => {
   const doc = createFakeDocument();
   const container = doc.createElement('div');
+  let fetchCalled = false;
   const backend = new TerminalBackend({
     documentObj: doc,
-    loadWasm: async () => new Uint8Array(wasmBytes),
+    fetchImpl: async () => {
+      fetchCalled = true;
+      throw new Error('should not fetch missing WASM by default');
+    },
   });
 
   const selected = await backend.init(container);
-  assert.equal(selected, 'ghostty-web');
-  assert.equal(backend.rendererName, 'ghostty-web');
+  assert.equal(selected, 'xterm');
+  assert.equal(backend.rendererName, 'xterm');
+  assert.equal(fetchCalled, false);
 
   backend.resize(120, 36);
   assert.deepEqual(backend.getDimensions(), { cols: 120, rows: 36 });
 
-  // ANSI escape sequences are stripped/handled cleanly by the WASM kernel.
+  // ANSI escape sequences are stripped/handled cleanly.
   backend.write('\x1b[32mhello\x1b[0m world\r\nsecond line');
   const screen = backend.getScreenText();
   assert.match(screen, /hello world/);
@@ -337,7 +340,6 @@ test('usePtySocket blocks input in watch mode, elevates live on grant_updated, a
 
 test('TerminalCoWorkPane renders WATCH/DRIVE pill, live TTL, cols x rows, grant_updated, and Kill-Switch close', async () => {
   FakeWebSocket.instances = [];
-  const wasmBytes = fs.readFileSync(WASM_PATH);
   const doc = createFakeDocument();
   const mountEl = doc.createElement('section');
 
@@ -353,7 +355,6 @@ test('TerminalCoWorkPane renders WATCH/DRIVE pill, live TTL, cols x rows, grant_
     initialExpiresAtUnixMs: fakeNow + 95_000,
     locationObj: { protocol: 'https:', host: 'room.example.ts.net' },
     WebSocketImpl: FakeWebSocket,
-    loadWasm: async () => new Uint8Array(wasmBytes),
     nowFn: () => fakeNow,
     setIntervalFn: (cb) => {
       intervalCb = cb;
@@ -379,7 +380,7 @@ test('TerminalCoWorkPane renders WATCH/DRIVE pill, live TTL, cols x rows, grant_
   assert.equal(modePill.dataset.ptyMode, 'watch');
   assert.equal(ttlEl.textContent, '01:35');
   assert.equal(dimsEl.textContent, '120 × 36');
-  assert.equal(rendererEl.textContent, 'ghostty-web');
+  assert.equal(rendererEl.textContent, 'xterm');
 
   // Tick TTL by 5 seconds.
   fakeNow += 5_000;
@@ -419,12 +420,10 @@ test('formatTtlCountdown formats positive, zero, and negative remaining duration
 });
 
 test('TerminalBackend preserves split CRLF across chunks and ANSI parser state across resize', async () => {
-  const wasmBytes = fs.readFileSync(WASM_PATH);
   const doc = createFakeDocument();
   const container = doc.createElement('div');
   const backend = new TerminalBackend({
     documentObj: doc,
-    loadWasm: async () => new Uint8Array(wasmBytes),
   });
   await backend.init(container);
 
@@ -444,13 +443,12 @@ test('TerminalBackend preserves split CRLF across chunks and ANSI parser state a
 
 test('TerminalCoWorkPane destroy() mid-async open() does not leak socket, timer, or fire onClosed', async () => {
   FakeWebSocket.instances = [];
-  const wasmBytes = fs.readFileSync(WASM_PATH);
   const doc = createFakeDocument();
   const mountEl = doc.createElement('section');
 
-  let resolveWasm;
-  const wasmPromise = new Promise((resolve) => {
-    resolveWasm = resolve;
+  let rejectWasm;
+  const wasmPromise = new Promise((_resolve, reject) => {
+    rejectWasm = reject;
   });
   let onClosedCalls = 0;
 
@@ -470,22 +468,19 @@ test('TerminalCoWorkPane destroy() mid-async open() does not leak socket, timer,
 
   const openPromise = pane.open();
   pane.destroy();
-  resolveWasm(new Uint8Array(wasmBytes));
+  rejectWasm(new Error('cancelled'));
   await openPromise;
 
   assert.equal(FakeWebSocket.instances.length, 0);
   assert.equal(onClosedCalls, 0);
 });
 
-test('static security audit: web/call/terminal/ has zero XSS sinks, inline tags, or external CDNs, and owo ui room retains zero-WASM CSP', () => {
+test('static security audit: web/call/terminal/ has zero XSS sinks, inline tags, stub WASM, or external CDNs, and owo ui room retains zero-WASM CSP', () => {
   const entries = fs.readdirSync(TERMINAL_DIR);
-  assert.ok(entries.includes('ghostty-web.wasm'));
+  assert.equal(entries.includes('ghostty-web.wasm'), false);
   assert.ok(entries.includes('backend.js'));
   assert.ok(entries.includes('usePtySocket.js'));
   assert.ok(entries.includes('TerminalCoWorkPane.js'));
-
-  const wasmMagic = fs.readFileSync(WASM_PATH).subarray(0, 4);
-  assert.deepEqual(Array.from(wasmMagic), [0x00, 0x61, 0x73, 0x6d]);
 
   const forbidden = [
     'innerHTML',

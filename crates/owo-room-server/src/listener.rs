@@ -613,11 +613,15 @@ async fn static_asset_handler(Path(path): Path<String>) -> Response {
 }
 
 fn serve_embedded_file(path: &str) -> Response {
-    let Some(file) = GuestAssets::get(path) else {
+    let body = if let Some(shared) = owo_room_core::shared_ui_kit_asset(path) {
+        shared.to_vec()
+    } else if let Some(file) = GuestAssets::get(path) {
+        file.data.into_owned()
+    } else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let content_type = mime_for_path(path);
-    let mut resp = (StatusCode::OK, file.data.into_owned()).into_response();
+    let mut resp = (StatusCode::OK, body).into_response();
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
     resp
