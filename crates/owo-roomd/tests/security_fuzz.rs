@@ -60,27 +60,29 @@ struct FuzzRng {
 }
 
 impl FuzzRng {
-    fn from_env() -> Self {
-        let seed = std::env::var("OWO_FUZZ_SEED")
-            .ok()
-            .and_then(|raw| {
+    fn from_env() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let seed = match std::env::var("OWO_FUZZ_SEED") {
+            Ok(raw) => {
                 let s = raw.trim();
-                if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-                    u64::from_str_radix(hex, 16).ok()
-                } else {
-                    s.parse::<u64>().ok()
-                }
-            })
-            .unwrap_or(DEFAULT_FUZZ_SEED);
+                let parsed =
+                    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                        u64::from_str_radix(hex, 16)
+                    } else {
+                        s.parse::<u64>()
+                    };
+                parsed.map_err(|e| format!("invalid OWO_FUZZ_SEED={s:?}: {e}"))?
+            }
+            Err(_) => DEFAULT_FUZZ_SEED,
+        };
         let initial = if seed == 0 {
             0x9E37_79B9_7F4A_7C15
         } else {
             seed
         };
-        Self {
+        Ok(Self {
             seed,
             state: initial,
-        }
+        })
     }
 
     fn seed(&self) -> u64 {
@@ -212,7 +214,7 @@ async fn send_raw_http(
 
 #[tokio::test]
 async fn fuzz_class1_token_bruteforce_429_constant_time_and_zero_secret_leaks() -> TestResult {
-    let mut rng = FuzzRng::from_env();
+    let mut rng = FuzzRng::from_env()?;
     let seed = rng.seed();
     let test_name = "fuzz_class1_token_bruteforce_429_constant_time_and_zero_secret_leaks";
 
@@ -428,7 +430,7 @@ async fn fuzz_class1_token_bruteforce_429_constant_time_and_zero_secret_leaks() 
 
 #[tokio::test]
 async fn fuzz_class2_200_peer_knocking_lobby_flood_bounded_slots() -> TestResult {
-    let mut rng = FuzzRng::from_env();
+    let mut rng = FuzzRng::from_env()?;
     let seed = rng.seed();
     let test_name = "fuzz_class2_200_peer_knocking_lobby_flood_bounded_slots";
 
@@ -572,7 +574,12 @@ async fn fuzz_class2_200_peer_knocking_lobby_flood_bounded_slots() -> TestResult
         let (ws, _) = tokio_tungstenite::connect_async(req).await?;
         open_ws.push(ws);
     }
-    assert_eq!(server.active_sockets(), MAX_CONCURRENT_SOCKETS);
+    assert_eq!(
+        server.active_sockets(),
+        MAX_CONCURRENT_SOCKETS,
+        "{}",
+        repro(seed, test_name, "active_sockets mismatch at socket cap")
+    );
 
     let overflow_http = send_raw_http(
         addr,
@@ -611,7 +618,7 @@ async fn fuzz_class2_200_peer_knocking_lobby_flood_bounded_slots() -> TestResult
 
 #[tokio::test]
 async fn fuzz_class5_host_origin_open_redirect_cswsh_rejected_fail_closed() -> TestResult {
-    let mut rng = FuzzRng::from_env();
+    let mut rng = FuzzRng::from_env()?;
     let seed = rng.seed();
     let test_name = "fuzz_class5_host_origin_open_redirect_cswsh_rejected_fail_closed";
 
@@ -782,7 +789,7 @@ async fn fuzz_class5_host_origin_open_redirect_cswsh_rejected_fail_closed() -> T
 
 #[test]
 fn fuzz_pillar5_approval_replay_tampering_and_fragment_leak_checks() -> TestResult {
-    let mut rng = FuzzRng::from_env();
+    let mut rng = FuzzRng::from_env()?;
     let seed = rng.seed();
     let test_name = "fuzz_pillar5_approval_replay_tampering_and_fragment_leak_checks";
 
@@ -978,9 +985,23 @@ fn fuzz_pillar5_approval_replay_tampering_and_fragment_leak_checks() -> TestResu
                 &format!("secret leaked before #fragment at i={i}")
             )
         );
-        assert_eq!(format!("{invite:?}"), REDACTED);
-        assert_eq!(format!("{invite}"), REDACTED);
-        assert!(!format!("{payload:?}").contains(cap_str.as_str()));
+        assert_eq!(
+            format!("{invite:?}"),
+            REDACTED,
+            "{}",
+            repro(seed, test_name, "InviteUrl Debug not redacted")
+        );
+        assert_eq!(
+            format!("{invite}"),
+            REDACTED,
+            "{}",
+            repro(seed, test_name, "InviteUrl Display not redacted")
+        );
+        assert!(
+            !format!("{payload:?}").contains(cap_str.as_str()),
+            "{}",
+            repro(seed, test_name, "InvitePayload Debug leaked token")
+        );
 
         // Query-string secret smuggling must fail closed.
         let smuggled = format!(
@@ -999,8 +1020,17 @@ fn fuzz_pillar5_approval_replay_tampering_and_fragment_leak_checks() -> TestResu
         );
 
         let (parsed_id, parsed_payload) = decode_invite_url(url_str)?;
-        assert_eq!(parsed_id, rid);
-        assert!(parsed_payload.token().verify(&cap));
+        assert_eq!(
+            parsed_id,
+            rid,
+            "{}",
+            repro(seed, test_name, "decoded invite RoomId mismatch")
+        );
+        assert!(
+            parsed_payload.token().verify(&cap),
+            "{}",
+            repro(seed, test_name, "decoded invite CapabilityToken mismatch")
+        );
     }
 
     // Seeded hostile fragment fuzz corpus (2,000 inputs): zero panics.

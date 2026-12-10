@@ -42,10 +42,15 @@ use owo_room_server::signaling::{
 use owo_roomd::control::{ControlListener, serve_control_connection};
 use owo_roomd::control_rpc::ControlRpcDispatcher;
 use owo_roomd::daemon::{ConnectionGate, SessionGuard};
-use owo_roomd::mux_sync::{MuxSyncConfig, MuxSyncHandle};
-use owo_roomd::room_state::{REC_SUBTITLE, RoomMuxSignals};
+use owo_roomd::mux_sync::{JSONRPC_INVALID_PARAMS, MuxSyncConfig, MuxSyncHandle};
+use owo_roomd::room_state::{
+    MuxSessionIndicator, MuxSessionStatus, REC_SUBTITLE, RoomMuxSignals, derive_mux_update,
+};
 use owo_roomd::service::RoomService;
-use owo_roomd::speak_watcher::{SpeakWatcher, SpeakWatcherConfig};
+use owo_roomd::speak_watcher::{
+    RecordingStatusWire, SpeakWatcher, SpeakWatcherConfig, derive_owod_recording,
+    parse_control_sock_event_line,
+};
 use serde_json::{Map, Value, json};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as ClientMsg;
@@ -469,7 +474,7 @@ fn e2e_server_params(max_peers: u8, origin: &str, approvals_dir: PathBuf) -> Sta
 // Story A/B/C Full Pipeline E2E Test
 // ============================================================================
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_story_abc_start_knock_admit_relay_speak_rec_mux_and_zero_idle_stop() -> TestResult {
     const {
         assert!(ZERO_IDLE_PORTS);
@@ -714,8 +719,10 @@ async fn e2e_story_abc_start_knock_admit_relay_speak_rec_mux_and_zero_idle_stop(
     ));
 
     // 6. OwO Speak `meeting_active` REC propagation -> OwO Mux + WSS broadcast to all peers.
-    // Wait briefly for SpeakWatcher to connect and receive initial idle state.
-    let _ = speak_rx.recv_timeout(Duration::from_secs(2));
+    // Wait without racing if SpeakWatcher already processed the initial idle event.
+    if !speak_watcher.handle().state().speak_available {
+        let _ = speak_rx.recv_timeout(Duration::from_secs(2));
+    }
     mock_speak.emit_line(
         r#"{"ok":true,"data":{"kind":"meeting_state_changed","active":true,"transcript":"SECRET_TRANSCRIPT_MUST_NOT_LEAK","record_id":"rec_999"}}"#,
     )?;
@@ -865,7 +872,7 @@ async fn e2e_story_abc_start_knock_admit_relay_speak_rec_mux_and_zero_idle_stop(
 // Story B/C: Deny (4003), Kick (4008) & Revoked Resume + owod state.watch REC
 // ============================================================================
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn e2e_deny_kick_revocation_and_owod_speak_runtime_delta() -> TestResult {
     let tmp = ShortTempDir::new("kick")?;
     let origin = "https://room.tail1234.ts.net";
@@ -1067,5 +1074,260 @@ async fn e2e_deny_kick_revocation_and_owod_speak_runtime_delta() -> TestResult {
     let _ = owod_thread.join();
     server.stop().await?;
     assert!(TcpStream::connect(addr).await.is_err());
+    Ok(())
+}
+
+// ============================================================================
+// Tier 3 Seeded Simulation Against Real Production REC & Mux Reducers / Sockets
+// ============================================================================
+
+#[test]
+fn sim_real_speak_rec_flaps_and_mux_socket_restarts_under_fault_injection() -> TestResult {
+    let seed: u64 = match std::env::var("OWO_SIM_SEED") {
+        Ok(raw) => {
+            let s = raw.trim();
+            let parsed = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+                u64::from_str_radix(hex, 16)
+            } else {
+                s.parse::<u64>()
+            };
+            parsed.map_err(|e| format!("invalid OWO_SIM_SEED={s:?}: {e}"))?
+        }
+        Err(_) => 0x524F_4F4D_1500_0001,
+    };
+    let mut state = if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    };
+    let mut next_u64 = || {
+        state ^= state >> 12;
+        state ^= state << 25;
+        state ^= state >> 27;
+        state.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    };
+
+    // Part A: Drive real production REC parsers, wire serializer, and Mux status reducer over 500 seeded flaps.
+    let live_states = [
+        ("idle", false),
+        ("meeting", true),
+        ("listening", true),
+        ("processing", true),
+        ("transcribing", true),
+        ("command_mode", true),
+    ];
+    for step in 0..500usize {
+        let meeting_active = (next_u64() % 3) == 0;
+        let dictating = (next_u64() % 4) == 0;
+        let removed = (next_u64() % 7) == 0;
+
+        let mut payload = Map::new();
+        payload.insert("meeting_active".to_owned(), Value::Bool(meeting_active));
+        payload.insert("dictating".to_owned(), Value::Bool(dictating));
+        let rec = derive_owod_recording(Some(&payload), removed);
+        let expected_rec = !removed && (meeting_active || dictating);
+        assert_eq!(
+            rec, expected_rec,
+            "derive_owod_recording mismatch at step={step} seed=0x{seed:016x}"
+        );
+
+        let wire = RecordingStatusWire::new(rec).to_json_string()?;
+        let parsed: Value = serde_json::from_str(&wire)?;
+        assert_eq!(
+            parsed.as_object().map(Map::len),
+            Some(2),
+            "RecordingStatusWire leaked extra keys at step={step} seed=0x{seed:016x}"
+        );
+        assert_eq!(
+            parsed.get("recording").and_then(Value::as_bool),
+            Some(rec),
+            "RecordingStatusWire value mismatch at step={step} seed=0x{seed:016x}"
+        );
+
+        let (label, expected_live) = live_states[(next_u64() as usize) % live_states.len()];
+        let ndjson = format!(
+            r#"{{"ok":true,"data":{{"kind":"state_changed","state":{{"live_state":"{label}"}}}}}}"#
+        );
+        assert_eq!(
+            parse_control_sock_event_line(&ndjson),
+            Some(expected_live),
+            "parse_control_sock_event_line mismatch for {label} at step={step} seed=0x{seed:016x}"
+        );
+
+        let room_active = (next_u64() % 5) != 0;
+        let ice_dropped = (next_u64() % 8) == 0;
+        let guest_knocking = (next_u64() % 4) == 0;
+        let mux_update = derive_mux_update(&RoomMuxSignals {
+            room_active,
+            ice_dropped,
+            guest_knocking,
+            recording_active: rec,
+            ..RoomMuxSignals::default()
+        });
+        if !room_active {
+            assert_eq!(
+                mux_update.status,
+                MuxSessionStatus::Stopped,
+                "inactive room must map to Stopped at step={step} seed=0x{seed:016x}"
+            );
+        } else if ice_dropped {
+            assert_eq!(
+                mux_update.status,
+                MuxSessionStatus::Error,
+                "ice_dropped must outrank knocking at step={step} seed=0x{seed:016x}"
+            );
+        }
+        assert_eq!(
+            mux_update.indicator == MuxSessionIndicator::Recording,
+            rec,
+            "Mux REC indicator mismatch at step={step} seed=0x{seed:016x}"
+        );
+        assert_eq!(
+            mux_update.subtitle == REC_SUBTITLE,
+            rec,
+            "Mux REC subtitle mismatch at step={step} seed=0x{seed:016x}"
+        );
+    }
+
+    // Part B: Drive real MuxSyncHandle across live socket restarts, bad permissions (0644),
+    // and JSON-RPC -32602 indicator downgrade.
+    let tmp = ShortTempDir::new("muxfault")?;
+    let mux_sock = tmp.path().join("mux.sock");
+
+    // 1. Healthy start -> register + REC update.
+    let server1 = MockMuxServer::start(mux_sock.clone())?;
+    let sync = MuxSyncHandle::new(MuxSyncConfig::new(Some(mux_sock.clone())));
+    sync.on_room_started(
+        "rm_fault_1",
+        RoomMuxSignals {
+            room_active: true,
+            ..RoomMuxSignals::default()
+        },
+    );
+    assert!(
+        sync.is_registered(),
+        "expected initial registration seed=0x{seed:016x}"
+    );
+    sync.sync_state(RoomMuxSignals {
+        room_active: true,
+        recording_active: true,
+        ..RoomMuxSignals::default()
+    });
+    assert!(
+        !server1.recorded_calls()?.is_empty(),
+        "expected calls on server1 seed=0x{seed:016x}"
+    );
+    drop(server1); // Simulate mux socket crash/removal.
+
+    // 2. While mux socket is down, sync degrades silently without panicking.
+    sync.sync_state(RoomMuxSignals {
+        room_active: true,
+        guest_knocking: true,
+        ..RoomMuxSignals::default()
+    });
+
+    // 3. Socket recreated with insecure 0644 permissions -> MuxSyncHandle fails closed (ignores).
+    let bad_listener = UnixListener::bind(&mux_sock)?;
+    fs::set_permissions(&mux_sock, fs::Permissions::from_mode(0o644))?;
+    sync.on_room_started(
+        "rm_fault_badperm",
+        RoomMuxSignals {
+            room_active: true,
+            ..RoomMuxSignals::default()
+        },
+    );
+    assert!(
+        !sync.is_registered(),
+        "non-0600 mux socket must be rejected fail-closed seed=0x{seed:016x}"
+    );
+    drop(bad_listener);
+    let _ = fs::remove_file(&mux_sock);
+
+    // 4. Socket recreated with 0600 returning JSON-RPC -32602 for `indicator` -> graceful downgrade.
+    let downgrade_listener = UnixListener::bind(&mux_sock)?;
+    fs::set_permissions(&mux_sock, fs::Permissions::from_mode(0o600))?;
+    downgrade_listener.set_nonblocking(true)?;
+    let dg_stop = Arc::new(AtomicBool::new(false));
+    let dg_stop_bg = Arc::clone(&dg_stop);
+    let dg_thread = thread::spawn(move || {
+        while !dg_stop_bg.load(Ordering::Acquire) {
+            if let Ok((mut stream, _)) = downgrade_listener.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut line = String::new();
+                if BufReader::new(&stream).read_line(&mut line).is_ok()
+                    && let Ok(req) = serde_json::from_str::<Value>(line.trim())
+                {
+                    let id = req.get("id").and_then(Value::as_i64).unwrap_or(0);
+                    let tool = req
+                        .pointer("/params/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let args = req.pointer("/params/arguments").and_then(Value::as_object);
+                    let resp = match tool {
+                        "register_external_app_session" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "session_id": 777, "adopted": false }
+                        }),
+                        "set_session_status"
+                            if args.is_some_and(|a| a.contains_key("indicator")) =>
+                        {
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {
+                                    "code": JSONRPC_INVALID_PARAMS,
+                                    "message": "unknown parameter indicator"
+                                }
+                            })
+                        }
+                        "set_session_status" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "ok": true }
+                        }),
+                        _ => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "released": true, "closed": true }
+                        }),
+                    };
+                    if let Ok(mut wire) = serde_json::to_vec(&resp) {
+                        wire.push(b'\n');
+                        let _ = stream.write_all(&wire);
+                        let _ = stream.flush();
+                    }
+                }
+            } else {
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+
+    sync.on_room_started(
+        "rm_fault_restarted",
+        RoomMuxSignals {
+            room_active: true,
+            recording_active: true,
+            ..RoomMuxSignals::default()
+        },
+    );
+    assert!(
+        sync.is_registered(),
+        "expected re-registration after healthy mux restart seed=0x{seed:016x}"
+    );
+    assert!(
+        sync.is_indicator_downgraded(),
+        "expected graceful indicator downgrade on -32602 seed=0x{seed:016x}"
+    );
+    sync.on_room_stopped();
+    assert!(
+        !sync.is_registered(),
+        "expected clean release after stop seed=0x{seed:016x}"
+    );
+
+    dg_stop.store(true, Ordering::Release);
+    let _ = dg_thread.join();
     Ok(())
 }

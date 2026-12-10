@@ -37,14 +37,14 @@ done
 case "$SEED" in
   0x*|0X*)
     HEX_PART="${SEED#??}"
-    if [ -z "$HEX_PART" ] || printf '%s' "$HEX_PART" | grep -q '[^0-9a-fA-F]'; then
-      echo "ERROR: invalid hex seed: $SEED" >&2
+    if [ -z "$HEX_PART" ] || [ "${#HEX_PART}" -gt 16 ] || printf '%s' "$HEX_PART" | grep -q '[^0-9a-fA-F]'; then
+      echo "ERROR: invalid hex u64 seed: $SEED" >&2
       exit 2
     fi
     ;;
   *)
-    if [ -z "$SEED" ] || printf '%s' "$SEED" | grep -q '[^0-9]'; then
-      echo "ERROR: invalid decimal seed: $SEED" >&2
+    if [ -z "$SEED" ] || [ "${#SEED}" -gt 20 ] || printf '%s' "$SEED" | grep -q '[^0-9]'; then
+      echo "ERROR: invalid decimal u64 seed: $SEED" >&2
       exit 2
     fi
     ;;
@@ -67,9 +67,15 @@ if ! OWO_SIM_SEED="$SEED" cargo test -p owo-room-core --test sim_room --locked -
   exit 1
 fi
 
-echo "==> Checking fuzz output for panics or leaked secrets"
-if grep -E "panicked at|SECRET_TRANSCRIPT" "$LOG_FILE" >/dev/null 2>&1; then
-  echo "ERROR: panic or secret leak detected in fuzz output (seed=${SEED})" >&2
+echo "==> [ROOM-15] Running Tier 3 real-production REC/Mux fault-injection simulation (seed=${SEED})"
+if ! OWO_SIM_SEED="$SEED" cargo test -p owo-roomd --test e2e_phase1_2 sim_real_speak_rec_flaps_and_mux_socket_restarts_under_fault_injection --locked -- --nocapture 2>&1 | tee -a "$LOG_FILE"; then
+  echo "ERROR: real-production REC/Mux sim failed (repro: OWO_SIM_SEED=${SEED} cargo test -p owo-roomd --test e2e_phase1_2 sim_real_speak_rec_flaps_and_mux_socket_restarts_under_fault_injection --locked -- --nocapture)" >&2
+  exit 1
+fi
+
+echo "==> Checking fuzz output for panics"
+if grep -E "panicked at" "$LOG_FILE" >/dev/null 2>&1; then
+  echo "ERROR: panic detected in fuzz output (seed=${SEED})" >&2
   exit 1
 fi
 

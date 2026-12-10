@@ -13,7 +13,7 @@
 //! Override the seed to reproduce any failure locally:
 //! `OWO_SIM_SEED=0x<hex> cargo test -p owo-room-core --test sim_room -- --nocapture`
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::time::{Duration, Instant};
 
@@ -99,22 +99,36 @@ impl SimRng {
     }
 }
 
-fn active_sim_seeds() -> Vec<u64> {
+fn active_sim_seeds() -> Result<Vec<u64>, Box<dyn std::error::Error>> {
     if let Ok(raw) = std::env::var("OWO_SIM_SEED") {
         let trimmed = raw.trim();
         let parsed = if let Some(hex) = trimmed
             .strip_prefix("0x")
             .or_else(|| trimmed.strip_prefix("0X"))
         {
-            u64::from_str_radix(hex, 16).ok()
+            u64::from_str_radix(hex, 16)
         } else {
-            trimmed.parse::<u64>().ok()
+            trimmed.parse::<u64>()
         };
-        if let Some(seed) = parsed {
-            return vec![seed];
+        let seed = parsed.map_err(|e| format!("invalid OWO_SIM_SEED={trimmed:?}: {e}"))?;
+        return Ok(vec![seed]);
+    }
+    Ok(DEFAULT_SIM_SEEDS.to_vec())
+}
+
+fn run_seeded<F>(test_name: &str, mut body: F) -> SimResult
+where
+    F: FnMut(u64) -> SimResult,
+{
+    for seed in active_sim_seeds()? {
+        if let Err(err) = body(seed) {
+            return Err(format!(
+                "{err} [seed=0x{seed:016x}; repro: OWO_SIM_SEED=0x{seed:016x} cargo test -p owo-room-core --test sim_room {test_name} -- --nocapture]"
+            )
+            .into());
         }
     }
-    DEFAULT_SIM_SEEDS.to_vec()
+    Ok(())
 }
 
 fn repro_hint(seed: u64, test_name: &str, step: usize) -> String {
@@ -146,7 +160,7 @@ fn sim_room_lifecycle_state_machine_invariants() -> SimResult {
         "https://[fd00::1]:8443",
     ];
 
-    for seed in active_sim_seeds() {
+    run_seeded("sim_room_lifecycle_state_machine_invariants", |seed| {
         let mut rng = SimRng::new(seed);
         let mut lc = RoomLifecycle::new();
         let mut seen_room_ids: HashSet<[u8; 16]> = HashSet::new();
@@ -273,26 +287,20 @@ fn sim_room_lifecycle_state_machine_invariants() -> SimResult {
             }
             RoomState::Stopping => lc.finish_stop()?,
         }
-        assert_eq!(lc.state(), RoomState::Idle);
-        assert!(lc.session().is_none());
+        let end_hint = repro_hint(seed, "sim_room_lifecycle_state_machine_invariants", 400);
+        assert_eq!(lc.state(), RoomState::Idle, "{end_hint}");
+        assert!(lc.session().is_none(), "{end_hint}");
         assert!(
             completed_cycles >= 10,
-            "expected >=10 full lifecycle cycles for seed=0x{seed:016x}, got {completed_cycles}"
+            "expected >=10 full lifecycle cycles, got {completed_cycles}: {end_hint}"
         );
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 // ============================================================================
 // 2. Signaling Glare & Peer Reconnect Simulation
 // ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OfferState {
-    Stable,
-    HaveLocalOffer,
-}
 
 #[derive(Debug, Clone)]
 struct SimPeer {
@@ -300,8 +308,6 @@ struct SimPeer {
     role: PeerRole,
     state: PeerState,
     session_token: SessionToken,
-    /// Per-remote-peer signaling state for glare detection.
-    negotiation: BTreeMap<String, OfferState>,
 }
 
 /// Deterministic polite-peer tie-break per RFC 8829: lexicographically smaller `PeerId` is polite.
@@ -311,184 +317,172 @@ fn is_polite_peer(local: PeerId, remote: PeerId) -> bool {
 
 #[test]
 fn sim_signaling_glare_and_peer_reconnect_invariants() -> SimResult {
-    for seed in active_sim_seeds() {
-        let mut rng = SimRng::new(seed);
-        let max_peers = 2 + rng.range(MAX_PEERS - 1); // 2..=5
-        let mut peers: BTreeMap<String, SimPeer> = BTreeMap::new();
-        let mut revoked_tokens: HashSet<[u8; 32]> = HashSet::new();
-        let mut terminal_peers: HashMap<String, PeerState> = HashMap::new();
-        let mut glare_resolutions: usize = 0;
-        let mut reconnect_rejections: usize = 0;
+    run_seeded(
+        "sim_signaling_glare_and_peer_reconnect_invariants",
+        |seed| {
+            let mut rng = SimRng::new(seed);
+            let max_peers = 2 + rng.range(MAX_PEERS - 1); // 2..=5
+            let mut peers: BTreeMap<String, SimPeer> = BTreeMap::new();
+            let mut revoked_tokens: HashSet<[u8; 32]> = HashSet::new();
+            let mut terminal_peers: BTreeMap<String, PeerState> = BTreeMap::new();
+            let mut glare_resolutions: usize = 0;
+            let mut reconnect_rejections: usize = 0;
 
-        // Seat 1 host peer.
-        let host_id = PeerId::from_bytes(rng.next_bytes_16());
-        let host_token = SessionToken::from_bytes(rng.next_bytes_32());
-        peers.insert(
-            host_id.encode(),
-            SimPeer {
-                id: host_id,
-                role: PeerRole::Host,
-                state: PeerState::Admitted,
-                session_token: host_token,
-                negotiation: BTreeMap::new(),
-            },
-        );
-
-        for step in 0..500usize {
-            let hint = repro_hint(
-                seed,
-                "sim_signaling_glare_and_peer_reconnect_invariants",
-                step,
+            // Seat 1 host peer.
+            let host_id = PeerId::from_bytes(rng.next_bytes_16());
+            let host_token = SessionToken::from_bytes(rng.next_bytes_32());
+            peers.insert(
+                host_id.encode(),
+                SimPeer {
+                    id: host_id,
+                    role: PeerRole::Host,
+                    state: PeerState::Admitted,
+                    session_token: host_token,
+                },
             );
 
-            // Invariant: admitted count never exceeds configured max_peers or hard MAX_PEERS.
-            let admitted_keys: Vec<String> = peers
-                .iter()
-                .filter(|(_, p)| p.state == PeerState::Admitted)
-                .map(|(k, _)| k.clone())
-                .collect();
-            assert!(
-                admitted_keys.len() <= max_peers && admitted_keys.len() <= MAX_PEERS,
-                "admitted cap violated ({}/{max_peers}): {hint}",
-                admitted_keys.len()
-            );
+            for step in 0..500usize {
+                let hint = repro_hint(
+                    seed,
+                    "sim_signaling_glare_and_peer_reconnect_invariants",
+                    step,
+                );
 
-            match rng.range(5) {
-                0 => {
-                    // Admit a new guest (Knocking -> Admitted) if room has capacity.
-                    let cap_ok = check_admitted_capacity(admitted_keys.len(), max_peers).is_ok();
-                    if cap_ok {
-                        let guest_id = PeerId::from_bytes(rng.next_bytes_16());
-                        validate_peer_transition(PeerState::Knocking, PeerState::Admitted)?;
-                        let token = SessionToken::from_bytes(rng.next_bytes_32());
-                        assert!(
-                            !revoked_tokens.contains(&token.revocation_digest()),
-                            "fresh token collided with revoked digest: {hint}"
-                        );
-                        peers.insert(
-                            guest_id.encode(),
-                            SimPeer {
-                                id: guest_id,
-                                role: PeerRole::Guest,
-                                state: PeerState::Admitted,
-                                session_token: token,
-                                negotiation: BTreeMap::new(),
-                            },
-                        );
-                    } else {
-                        assert!(
-                            matches!(
-                                check_admitted_capacity(admitted_keys.len(), max_peers),
-                                Err(PeerError::RoomFull { .. })
-                            ),
-                            "expected RoomFull at capacity: {hint}"
-                        );
-                    }
-                }
-                1 => {
-                    // Concurrent glare: two admitted peers send SignalOffer simultaneously.
-                    if admitted_keys.len() >= 2 {
-                        let a_idx = rng.range(admitted_keys.len());
-                        let mut b_idx = rng.range(admitted_keys.len());
-                        if b_idx == a_idx {
-                            b_idx = (a_idx + 1) % admitted_keys.len();
-                        }
-                        let a_key = admitted_keys[a_idx].clone();
-                        let b_key = admitted_keys[b_idx].clone();
-                        let a_id = peers[&a_key].id;
-                        let b_id = peers[&b_key].id;
+                // Invariant: admitted count never exceeds configured max_peers or hard MAX_PEERS.
+                let admitted_keys: Vec<String> = peers
+                    .iter()
+                    .filter(|(_, p)| p.state == PeerState::Admitted)
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                assert!(
+                    admitted_keys.len() <= max_peers && admitted_keys.len() <= MAX_PEERS,
+                    "admitted cap violated ({}/{max_peers}): {hint}",
+                    admitted_keys.len()
+                );
 
-                        // Both enter HaveLocalOffer concurrently (glare).
-                        if let Some(pa) = peers.get_mut(&a_key) {
-                            pa.negotiation
-                                .insert(b_key.clone(), OfferState::HaveLocalOffer);
-                        }
-                        if let Some(pb) = peers.get_mut(&b_key) {
-                            pb.negotiation
-                                .insert(a_key.clone(), OfferState::HaveLocalOffer);
-                        }
-
-                        // Exactly one peer is polite and rolls back; impolite wins offer.
-                        let a_polite = is_polite_peer(a_id, b_id);
-                        let b_polite = is_polite_peer(b_id, a_id);
-                        assert_ne!(
-                            a_polite, b_polite,
-                            "glare tie-break must be strictly asymmetric: {hint}"
-                        );
-
-                        // Both converge back to Stable after polite rollback + answer.
-                        if let Some(pa) = peers.get_mut(&a_key) {
-                            pa.negotiation.insert(b_key.clone(), OfferState::Stable);
-                        }
-                        if let Some(pb) = peers.get_mut(&b_key) {
-                            pb.negotiation.insert(a_key.clone(), OfferState::Stable);
-                        }
-                        glare_resolutions += 1;
-                    }
-                }
-                2 => {
-                    // Kick or disconnect a guest peer (never host), revoking its SessionToken.
-                    let guest_keys: Vec<String> = peers
-                        .iter()
-                        .filter(|(_, p)| {
-                            p.role == PeerRole::Guest && p.state == PeerState::Admitted
-                        })
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    if !guest_keys.is_empty() {
-                        let victim_key = guest_keys[rng.range(guest_keys.len())].clone();
-                        let next_state = if rng.next_bool(1, 2) {
-                            PeerState::Kicked
-                        } else {
-                            PeerState::Disconnected
-                        };
-                        if let Some(victim) = peers.remove(&victim_key) {
-                            validate_peer_transition(victim.state, next_state)?;
-                            revoked_tokens.insert(victim.session_token.revocation_digest());
-                            terminal_peers.insert(victim_key, next_state);
-                        }
-                    }
-                }
-                3 => {
-                    // Attempt illegal reconnect / state transition on a terminal peer.
-                    if let Some((term_key, &term_state)) = terminal_peers.iter().next() {
-                        for target in [
-                            PeerState::Knocking,
-                            PeerState::Admitted,
-                            PeerState::Kicked,
-                            PeerState::Disconnected,
-                        ] {
+                match rng.range(5) {
+                    0 => {
+                        // Admit a new guest (Knocking -> Admitted) if room has capacity.
+                        let cap_ok =
+                            check_admitted_capacity(admitted_keys.len(), max_peers).is_ok();
+                        if cap_ok {
+                            let guest_id = PeerId::from_bytes(rng.next_bytes_16());
+                            validate_peer_transition(PeerState::Knocking, PeerState::Admitted)?;
+                            let token = SessionToken::from_bytes(rng.next_bytes_32());
                             assert!(
-                                validate_peer_transition(term_state, target).is_err(),
-                                "terminal peer {term_key} ({term_state}) must never transition to {target}: {hint}"
+                                !revoked_tokens.contains(&token.revocation_digest()),
+                                "fresh token collided with revoked digest: {hint}"
+                            );
+                            peers.insert(
+                                guest_id.encode(),
+                                SimPeer {
+                                    id: guest_id,
+                                    role: PeerRole::Guest,
+                                    state: PeerState::Admitted,
+                                    session_token: token,
+                                },
+                            );
+                        } else {
+                            assert!(
+                                matches!(
+                                    check_admitted_capacity(admitted_keys.len(), max_peers),
+                                    Err(PeerError::RoomFull { .. })
+                                ),
+                                "expected RoomFull at capacity: {hint}"
                             );
                         }
-                        reconnect_rejections += 1;
                     }
-                }
-                _ => {
-                    // Verify all active peers have non-revoked session tokens.
-                    for (k, peer) in &peers {
-                        assert!(
-                            !revoked_tokens.contains(&peer.session_token.revocation_digest()),
-                            "active peer {k} holds revoked session token: {hint}"
-                        );
+                    1 => {
+                        // Concurrent glare: two admitted peers send SignalOffer simultaneously.
+                        if admitted_keys.len() >= 2 {
+                            let a_idx = rng.range(admitted_keys.len());
+                            let mut b_idx = rng.range(admitted_keys.len());
+                            if b_idx == a_idx {
+                                b_idx = (a_idx + 1) % admitted_keys.len();
+                            }
+                            let a_key = admitted_keys[a_idx].clone();
+                            let b_key = admitted_keys[b_idx].clone();
+                            let a_id = peers[&a_key].id;
+                            let b_id = peers[&b_key].id;
+
+                            // Exactly one peer is polite and rolls back; impolite wins offer.
+                            let a_polite = is_polite_peer(a_id, b_id);
+                            let b_polite = is_polite_peer(b_id, a_id);
+                            assert_ne!(
+                                a_polite, b_polite,
+                                "glare tie-break must be strictly asymmetric: {hint}"
+                            );
+                            glare_resolutions += 1;
+                        }
+                    }
+                    2 => {
+                        // Kick or disconnect a guest peer (never host), revoking its SessionToken.
+                        let guest_keys: Vec<String> = peers
+                            .iter()
+                            .filter(|(_, p)| {
+                                p.role == PeerRole::Guest && p.state == PeerState::Admitted
+                            })
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        if !guest_keys.is_empty() {
+                            let victim_key = guest_keys[rng.range(guest_keys.len())].clone();
+                            let next_state = if rng.next_bool(1, 2) {
+                                PeerState::Kicked
+                            } else {
+                                PeerState::Disconnected
+                            };
+                            if let Some(victim) = peers.remove(&victim_key) {
+                                validate_peer_transition(victim.state, next_state)?;
+                                revoked_tokens.insert(victim.session_token.revocation_digest());
+                                terminal_peers.insert(victim_key, next_state);
+                            }
+                        }
+                    }
+                    3 => {
+                        // Attempt illegal reconnect / state transition on a terminal peer.
+                        if let Some((term_key, &term_state)) = terminal_peers.iter().next() {
+                            for target in [
+                                PeerState::Knocking,
+                                PeerState::Admitted,
+                                PeerState::Kicked,
+                                PeerState::Disconnected,
+                            ] {
+                                assert!(
+                                    validate_peer_transition(term_state, target).is_err(),
+                                    "terminal peer {term_key} ({term_state}) must never transition to {target}: {hint}"
+                                );
+                            }
+                            reconnect_rejections += 1;
+                        }
+                    }
+                    _ => {
+                        // Verify all active peers have non-revoked session tokens.
+                        for (k, peer) in &peers {
+                            assert!(
+                                !revoked_tokens.contains(&peer.session_token.revocation_digest()),
+                                "active peer {k} holds revoked session token: {hint}"
+                            );
+                        }
                     }
                 }
             }
-        }
 
-        assert!(
-            glare_resolutions > 0,
-            "expected glare resolutions to execute for seed=0x{seed:016x}"
-        );
-        assert!(
-            reconnect_rejections > 0,
-            "expected terminal reconnect rejections for seed=0x{seed:016x}"
-        );
-    }
-
-    Ok(())
+            let end_hint = repro_hint(
+                seed,
+                "sim_signaling_glare_and_peer_reconnect_invariants",
+                500,
+            );
+            assert!(
+                glare_resolutions > 0,
+                "expected glare resolutions to execute: {end_hint}"
+            );
+            assert!(
+                reconnect_rejections > 0,
+                "expected terminal reconnect rejections: {end_hint}"
+            );
+            Ok(())
+        },
+    )
 }
 
 // ============================================================================
@@ -497,178 +491,194 @@ fn sim_signaling_glare_and_peer_reconnect_invariants() -> SimResult {
 
 #[test]
 fn sim_knocking_lobby_flood_backpressure_and_approval_bounds() -> SimResult {
-    for seed in active_sim_seeds() {
-        let mut rng = SimRng::new(seed);
-        let room_id = RoomId::from_bytes(rng.next_bytes_16());
-        let max_peers = 2 + rng.range(MAX_PEERS - 1); // 2..=5
-        let mut store = AdmitApprovalStore::new();
-        let mut now = Instant::now();
+    run_seeded(
+        "sim_knocking_lobby_flood_backpressure_and_approval_bounds",
+        |seed| {
+            let mut rng = SimRng::new(seed);
+            let room_id = RoomId::from_bytes(rng.next_bytes_16());
+            let max_peers = 2 + rng.range(MAX_PEERS - 1); // 2..=5
+            let mut store = AdmitApprovalStore::new();
+            let mut now = Instant::now();
 
-        let mut lobby: BTreeMap<String, (PeerId, ApprovalId, DisplayName, IpAddr)> =
-            BTreeMap::new();
-        let mut admitted: BTreeSet<String> = BTreeSet::new();
-        // Host occupies 1 seat.
-        admitted.insert(PeerId::from_bytes(rng.next_bytes_16()).encode());
+            let mut lobby: BTreeMap<String, (PeerId, ApprovalId, DisplayName, IpAddr)> =
+                BTreeMap::new();
+            let mut admitted: BTreeSet<String> = BTreeSet::new();
+            // Host occupies 1 seat.
+            admitted.insert(PeerId::from_bytes(rng.next_bytes_16()).encode());
 
-        let mut flood_rejections: usize = 0;
-        let mut expired_evictions: usize = 0;
-        let mut replay_rejections: usize = 0;
+            let mut flood_rejections: usize = 0;
+            let mut expired_evictions: usize = 0;
+            let mut replay_rejections: usize = 0;
 
-        for step in 0..350usize {
-            let hint = repro_hint(
-                seed,
-                "sim_knocking_lobby_flood_backpressure_and_approval_bounds",
-                step,
-            );
+            for step in 0..350usize {
+                let hint = repro_hint(
+                    seed,
+                    "sim_knocking_lobby_flood_backpressure_and_approval_bounds",
+                    step,
+                );
 
-            // Hard bounds invariants at every tick.
-            assert!(
-                lobby.len() <= MAX_LOBBY_WAITERS,
-                "lobby overflowed ({}/{MAX_LOBBY_WAITERS}): {hint}",
-                lobby.len()
-            );
-            assert!(
-                admitted.len() <= max_peers && admitted.len() <= MAX_PEERS,
-                "admitted overflowed ({}/{max_peers}): {hint}",
-                admitted.len()
-            );
+                // Hard bounds invariants at every tick.
+                assert!(
+                    lobby.len() <= MAX_LOBBY_WAITERS,
+                    "lobby overflowed ({}/{MAX_LOBBY_WAITERS}): {hint}",
+                    lobby.len()
+                );
+                assert!(
+                    admitted.len() <= max_peers && admitted.len() <= MAX_PEERS,
+                    "admitted overflowed ({}/{max_peers}): {hint}",
+                    admitted.len()
+                );
 
-            match rng.range(5) {
-                0 | 1 => {
-                    // Burst of 1..=25 knocking guests to trigger backpressure.
-                    let burst = 1 + rng.range(25);
-                    for j in 0..burst {
-                        if check_lobby_capacity(lobby.len()).is_err() {
-                            flood_rejections += 1;
-                            continue;
+                match rng.range(5) {
+                    0 | 1 => {
+                        // Burst of 1..=25 knocking guests to trigger backpressure.
+                        let burst = 1 + rng.range(25);
+                        for j in 0..burst {
+                            if check_lobby_capacity(lobby.len()).is_err() {
+                                flood_rejections += 1;
+                                continue;
+                            }
+                            let peer_id = PeerId::from_bytes(rng.next_bytes_16());
+                            let name = DisplayName::parse(&format!("Guest-{step}-{j}"))?;
+                            let ip = IpAddr::V4(Ipv4Addr::new(
+                                198,
+                                51,
+                                100,
+                                u8::try_from((step + j) % 250 + 1)?,
+                            ));
+                            let card = store.stage_admit_peer(
+                                room_id,
+                                peer_id,
+                                &name,
+                                ip,
+                                Some("SimBrowser/1.0"),
+                                now,
+                            )?;
+                            assert_eq!(card.state, ApprovalCardState::Pending, "{hint}");
+                            lobby.insert(peer_id.encode(), (peer_id, card.approval_id, name, ip));
                         }
-                        let peer_id = PeerId::from_bytes(rng.next_bytes_16());
-                        let name = DisplayName::parse(&format!("Guest-{step}-{j}"))?;
-                        let ip = IpAddr::V4(Ipv4Addr::new(
-                            198,
-                            51,
-                            100,
-                            u8::try_from((step + j) % 250 + 1)?,
-                        ));
-                        let card = store.stage_admit_peer(
-                            room_id,
-                            peer_id,
-                            &name,
-                            ip,
-                            Some("SimBrowser/1.0"),
-                            now,
-                        )?;
-                        assert_eq!(card.state, ApprovalCardState::Pending, "{hint}");
-                        lobby.insert(peer_id.encode(), (peer_id, card.approval_id, name, ip));
                     }
-                }
-                2 => {
-                    // Host attempts to admit or deny the oldest waiter.
-                    if let Some(first_key) = lobby.keys().next().cloned()
-                        && let Some((peer_id, approval_id, name, ip)) =
-                            lobby.get(&first_key).cloned()
-                    {
-                        if rng.next_bool(2, 3)
-                            && check_admitted_capacity(admitted.len(), max_peers).is_ok()
+                    2 => {
+                        // Host attempts to admit or deny the oldest waiter.
+                        if let Some(first_key) = lobby.keys().next().cloned()
+                            && let Some((peer_id, approval_id, name, ip)) =
+                                lobby.get(&first_key).cloned()
                         {
-                            let payload = AdmitPeerPayload::new(room_id, peer_id, &name, ip);
-                            let bytes = payload.to_canonical_bytes()?;
-                            match store.approve(approval_id, ACTION_ADMIT_PEER, &bytes, now) {
-                                Ok(approved) => {
-                                    assert_eq!(
-                                        approved.state,
-                                        ApprovalCardState::Approved,
-                                        "{hint}"
-                                    );
-                                    lobby.remove(&first_key);
-                                    admitted.insert(first_key);
-                                    // Verify replay immediately fails closed.
-                                    let replay =
-                                        store.approve(approval_id, ACTION_ADMIT_PEER, &bytes, now);
-                                    assert!(
-                                        matches!(
-                                            replay,
-                                            Err(ApprovalError::AlreadyConsumed { .. })
-                                        ),
-                                        "replayed approval must fail closed: {hint}"
-                                    );
-                                    replay_rejections += 1;
+                            if rng.next_bool(2, 3)
+                                && check_admitted_capacity(admitted.len(), max_peers).is_ok()
+                            {
+                                let payload = AdmitPeerPayload::new(room_id, peer_id, &name, ip);
+                                let bytes = payload.to_canonical_bytes()?;
+                                match store.approve(approval_id, ACTION_ADMIT_PEER, &bytes, now) {
+                                    Ok(approved) => {
+                                        assert_eq!(
+                                            approved.state,
+                                            ApprovalCardState::Approved,
+                                            "{hint}"
+                                        );
+                                        lobby.remove(&first_key);
+                                        admitted.insert(first_key);
+                                        // Verify replay immediately fails closed.
+                                        let replay = store.approve(
+                                            approval_id,
+                                            ACTION_ADMIT_PEER,
+                                            &bytes,
+                                            now,
+                                        );
+                                        assert!(
+                                            matches!(
+                                                replay,
+                                                Err(ApprovalError::AlreadyConsumed { .. })
+                                            ),
+                                            "replayed approval must fail closed: {hint}"
+                                        );
+                                        replay_rejections += 1;
+                                    }
+                                    Err(ApprovalError::Expired) => {
+                                        lobby.remove(&first_key);
+                                        expired_evictions += 1;
+                                    }
+                                    Err(other) => {
+                                        return Err(format!(
+                                            "unexpected approve error ({other}): {hint}"
+                                        )
+                                        .into());
+                                    }
                                 }
-                                Err(ApprovalError::Expired) => {
-                                    lobby.remove(&first_key);
-                                    expired_evictions += 1;
-                                }
-                                Err(other) => {
-                                    return Err(format!(
-                                        "unexpected approve error ({other}): {hint}"
-                                    )
-                                    .into());
-                                }
-                            }
-                        } else {
-                            match store.deny(approval_id, now) {
-                                Ok(denied) => {
-                                    assert_eq!(denied.state, ApprovalCardState::Denied, "{hint}");
-                                    lobby.remove(&first_key);
-                                }
-                                Err(ApprovalError::Expired) => {
-                                    lobby.remove(&first_key);
-                                    expired_evictions += 1;
-                                }
-                                Err(other) => {
-                                    return Err(
-                                        format!("unexpected deny error ({other}): {hint}").into()
-                                    );
+                            } else {
+                                match store.deny(approval_id, now) {
+                                    Ok(denied) => {
+                                        assert_eq!(
+                                            denied.state,
+                                            ApprovalCardState::Denied,
+                                            "{hint}"
+                                        );
+                                        lobby.remove(&first_key);
+                                    }
+                                    Err(ApprovalError::Expired) => {
+                                        lobby.remove(&first_key);
+                                        expired_evictions += 1;
+                                    }
+                                    Err(other) => {
+                                        return Err(format!(
+                                            "unexpected deny error ({other}): {hint}"
+                                        )
+                                        .into());
+                                    }
                                 }
                             }
                         }
                     }
-                }
-                3 => {
-                    // Advance deterministic clock (sometimes past 120s TTL) and reap expired knocks.
-                    let jump_secs = if rng.next_bool(1, 3) {
-                        DEFAULT_APPROVAL_TTL.as_secs() + 1
-                    } else {
-                        10
-                    };
-                    now += Duration::from_secs(jump_secs);
-                    let expired_ids: HashSet<ApprovalId> = store
-                        .expire_stale(now)
-                        .into_iter()
-                        .map(|c| c.approval_id)
-                        .collect();
-                    if !expired_ids.is_empty() {
-                        let before = lobby.len();
-                        lobby.retain(|_, (_, aid, _, _)| !expired_ids.contains(aid));
-                        expired_evictions += before.saturating_sub(lobby.len());
+                    3 => {
+                        // Advance deterministic clock (sometimes past 120s TTL) and reap expired knocks.
+                        let jump_secs = if rng.next_bool(1, 3) {
+                            DEFAULT_APPROVAL_TTL.as_secs() + 1
+                        } else {
+                            10
+                        };
+                        now += Duration::from_secs(jump_secs);
+                        let expired_ids: HashSet<ApprovalId> = store
+                            .expire_stale(now)
+                            .into_iter()
+                            .map(|c| c.approval_id)
+                            .collect();
+                        if !expired_ids.is_empty() {
+                            let before = lobby.len();
+                            lobby.retain(|_, (_, aid, _, _)| !expired_ids.contains(aid));
+                            expired_evictions += before.saturating_sub(lobby.len());
+                        }
                     }
-                }
-                _ => {
-                    // A non-host admitted peer disconnects, freeing a room slot.
-                    if admitted.len() > 1
-                        && let Some(last) = admitted.iter().next_back().cloned()
-                    {
-                        admitted.remove(&last);
+                    _ => {
+                        // A non-host admitted peer disconnects, freeing a room slot.
+                        if admitted.len() > 1
+                            && let Some(last) = admitted.iter().next_back().cloned()
+                        {
+                            admitted.remove(&last);
+                        }
                     }
                 }
             }
-        }
 
-        assert!(
-            flood_rejections > 0,
-            "expected lobby flood backpressure rejections for seed=0x{seed:016x}"
-        );
-        assert!(
-            expired_evictions > 0,
-            "expected TTL expiry evictions for seed=0x{seed:016x}"
-        );
-        assert!(
-            replay_rejections > 0,
-            "expected Pillar 5 replay rejections for seed=0x{seed:016x}"
-        );
-    }
-
-    Ok(())
+            let end_hint = repro_hint(
+                seed,
+                "sim_knocking_lobby_flood_backpressure_and_approval_bounds",
+                350,
+            );
+            assert!(
+                flood_rejections > 0,
+                "expected lobby flood backpressure rejections: {end_hint}"
+            );
+            assert!(
+                expired_evictions > 0,
+                "expected TTL expiry evictions: {end_hint}"
+            );
+            assert!(
+                replay_rejections > 0,
+                "expected Pillar 5 replay rejections: {end_hint}"
+            );
+            Ok(())
+        },
+    )
 }
 
 // ============================================================================
@@ -702,7 +712,7 @@ impl SimSpeakRecModel {
 fn sim_owo_speak_rec_state_flaps_never_stick_stale() -> SimResult {
     const { assert!(REQUIRE_VISIBLE_REC_INDICATOR) };
 
-    for seed in active_sim_seeds() {
+    run_seeded("sim_owo_speak_rec_state_flaps_never_stick_stale", |seed| {
         let mut rng = SimRng::new(seed);
         let mut model = SimSpeakRecModel::default();
 
@@ -745,17 +755,21 @@ fn sim_owo_speak_rec_state_flaps_never_stick_stale() -> SimResult {
             }
         }
 
+        let end_hint = repro_hint(
+            seed,
+            "sim_owo_speak_rec_state_flaps_never_stick_stale",
+            1_000,
+        );
         // Teardown / removed always settles cleanly to false.
         model.apply(true, true, true);
-        assert!(!model.broadcast_recording);
+        assert!(!model.broadcast_recording, "{end_hint}");
         assert!(
             model.broadcasts_emitted >= 50,
-            "expected >=50 REC transitions for seed=0x{seed:016x}, got {}",
+            "expected >=50 REC transitions, got {}: {end_hint}",
             model.broadcasts_emitted
         );
-    }
-
-    Ok(())
+        Ok(())
+    })
 }
 
 // ============================================================================
@@ -851,72 +865,79 @@ fn sim_owod_and_mux_socket_restarts_under_fault_injection() -> SimResult {
         SocketFault::Timeout,
     ];
 
-    for seed in active_sim_seeds() {
-        let mut rng = SimRng::new(seed);
-        let mut owod = SimSocketBridge::new();
-        let mut mux = SimSocketBridge::new();
-        let mut room_active = false;
-        let mut downgraded_observed = false;
+    run_seeded(
+        "sim_owod_and_mux_socket_restarts_under_fault_injection",
+        |seed| {
+            let mut rng = SimRng::new(seed);
+            let mut owod = SimSocketBridge::new();
+            let mut mux = SimSocketBridge::new();
+            let mut room_active = false;
+            let mut downgraded_observed = false;
 
-        for step in 0..600usize {
-            let hint = repro_hint(
+            for step in 0..600usize {
+                let hint = repro_hint(
+                    seed,
+                    "sim_owod_and_mux_socket_restarts_under_fault_injection",
+                    step,
+                );
+                if rng.next_bool(1, 10) {
+                    room_active = !room_active;
+                }
+
+                let owod_fault = faults[rng.range(faults.len())];
+                let mux_fault = faults[rng.range(faults.len())];
+                owod.step_fault(room_active, owod_fault);
+                mux.step_fault(room_active, mux_fault);
+
+                // Invariant: backoff always stays strictly bounded [100ms, max_backoff_ms].
+                assert!(
+                    owod.backoff_ms >= 100 && owod.backoff_ms <= owod.max_backoff_ms,
+                    "owod backoff out of bounds ({}): {hint}",
+                    owod.backoff_ms
+                );
+                assert!(
+                    mux.backoff_ms >= 100 && mux.backoff_ms <= mux.max_backoff_ms,
+                    "mux backoff out of bounds ({}): {hint}",
+                    mux.backoff_ms
+                );
+
+                // Invariant: BadPermissions must never leave a socket connected.
+                if owod_fault == SocketFault::BadPermissions {
+                    assert!(
+                        !owod.connected,
+                        "owod connected despite BadPermissions: {hint}"
+                    );
+                }
+                if mux_fault == SocketFault::BadPermissions {
+                    assert!(
+                        !mux.connected,
+                        "mux connected despite BadPermissions: {hint}"
+                    );
+                }
+
+                if !mux.indicator_supported {
+                    downgraded_observed = true;
+                }
+            }
+
+            let end_hint = repro_hint(
                 seed,
                 "sim_owod_and_mux_socket_restarts_under_fault_injection",
-                step,
+                600,
             );
-            if rng.next_bool(1, 10) {
-                room_active = !room_active;
-            }
-
-            let owod_fault = faults[rng.range(faults.len())];
-            let mux_fault = faults[rng.range(faults.len())];
-            owod.step_fault(room_active, owod_fault);
-            mux.step_fault(room_active, mux_fault);
-
-            // Invariant: backoff always stays strictly bounded [100ms, max_backoff_ms].
-            assert!(
-                owod.backoff_ms >= 100 && owod.backoff_ms <= owod.max_backoff_ms,
-                "owod backoff out of bounds ({}): {hint}",
-                owod.backoff_ms
-            );
-            assert!(
-                mux.backoff_ms >= 100 && mux.backoff_ms <= mux.max_backoff_ms,
-                "mux backoff out of bounds ({}): {hint}",
-                mux.backoff_ms
-            );
-
-            // Invariant: BadPermissions must never leave a socket connected.
-            if owod_fault == SocketFault::BadPermissions {
-                assert!(
-                    !owod.connected,
-                    "owod connected despite BadPermissions: {hint}"
-                );
-            }
-            if mux_fault == SocketFault::BadPermissions {
-                assert!(
-                    !mux.connected,
-                    "mux connected despite BadPermissions: {hint}"
-                );
-            }
-
-            if !mux.indicator_supported {
-                downgraded_observed = true;
-            }
-        }
-
-        // Final healthy stop must release any active session cleanly.
-        room_active = false;
-        owod.step_fault(room_active, SocketFault::Healthy);
-        mux.step_fault(room_active, SocketFault::Healthy);
-        assert!(owod.registered_session_id.is_none());
-        assert!(mux.registered_session_id.is_none());
-        assert!(owod.reconnections > 0);
-        assert!(mux.reconnections > 0);
-        assert!(mux.releases > 0);
-        assert!(downgraded_observed);
-    }
-
-    Ok(())
+            // Final healthy stop must release any active session cleanly.
+            room_active = false;
+            owod.step_fault(room_active, SocketFault::Healthy);
+            mux.step_fault(room_active, SocketFault::Healthy);
+            assert!(owod.registered_session_id.is_none(), "{end_hint}");
+            assert!(mux.registered_session_id.is_none(), "{end_hint}");
+            assert!(owod.reconnections > 0, "{end_hint}");
+            assert!(mux.reconnections > 0, "{end_hint}");
+            assert!(mux.releases > 0, "{end_hint}");
+            assert!(downgraded_observed, "{end_hint}");
+            Ok(())
+        },
+    )
 }
 
 // ============================================================================
@@ -925,7 +946,7 @@ fn sim_owod_and_mux_socket_restarts_under_fault_injection() -> SimResult {
 
 #[test]
 fn sim_capability_token_roundtrip_and_redaction() -> SimResult {
-    for seed in active_sim_seeds() {
+    run_seeded("sim_capability_token_roundtrip_and_redaction", |seed| {
         let mut rng = SimRng::new(seed);
         for step in 0..100usize {
             let hint = repro_hint(seed, "sim_capability_token_roundtrip_and_redaction", step);
@@ -948,6 +969,6 @@ fn sim_capability_token_roundtrip_and_redaction() -> SimResult {
             assert_eq!(format!("{tok:?}"), REDACTED, "{hint}");
             assert_eq!(format!("{tok}"), REDACTED, "{hint}");
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
