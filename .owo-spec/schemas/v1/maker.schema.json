@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/maker.schema.json",
+  "title": "OwO Maker Configuration (maker.toml)",
+  "description": "Fail-closed local-only configuration at ~/.config/owo/maker.toml (mode 0600) governing OwO Maker (OwO-Workshop/owo-maker, owo ui maker, owo_maker_* MCP): ADR-0014 100% FOSS Apple Silicon MCAD (build123d), ECAD (KiCad 10 / kicad-cli), Blender 5.2.1 LTS visuals/GLB export, and offline DFM checks with zero cloud CAD/ECAD/fab uploads.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "local_only": {
+      "const": true,
+      "default": true,
+      "description": "Hard ADR-0014 invariant: all CAD, ECAD, Blender, and DFM operations run 100% locally on Apple Silicon with zero cloud URNs or remote uploads."
+    },
+    "control_socket_path": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 512,
+      "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+      "not": {
+        "anyOf": [
+          { "pattern": "(^|/)\\.\\.(/|$)" },
+          { "pattern": "//" }
+        ]
+      },
+      "default": "~/Library/Application Support/owo/maker/control.sock",
+      "description": "0600 AF_UNIX Service RPC v1 socket for owo ui maker and owo mcp --service maker (absolute or ~/ path, no '..' traversal, no '//', no trailing slash)."
+    },
+    "mcad": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["build123d"],
+          "default": "build123d",
+          "description": "Canonical ADR-0014 analytic STEP B-Rep MCAD engine (Python build123d on OpenCASCADE arm64 wheels)."
+        }
+      }
+    },
+    "ecad": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "engine": {
+          "type": "string",
+          "enum": ["kicad"],
+          "default": "kicad",
+          "description": "Canonical ADR-0014 local ECAD engine (KiCad 10 native arm64 + headless kicad-cli)."
+        }
+      }
+    },
+    "blender": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "metal_gpu": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use native Apple Silicon Metal GPU rendering for BVH clearance audits and renders."
+        }
+      }
+    },
+    "dfm": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "allow_cloud_upload": {
+          "const": false,
+          "default": false,
+          "description": "Hard denial: OwO Maker never uploads Gerbers, BOMs, or STEP models to external fab or cloud APIs."
+        }
+      }
+    }
+  }
+}

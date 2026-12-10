@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/theme-config.schema.json",
+  "title": "owo-ctl/v1 theme.set, config.get & config.changed Payloads",
+  "description": "Schemas for live theme synchronization, policy-gated config.get reads, and ~/.config/owo/*.toml change fan-out.",
+  "oneOf": [
+    { "$ref": "#/$defs/themeSetParams" },
+    { "$ref": "#/$defs/themeSetResult" },
+    { "$ref": "#/$defs/configGetParams" },
+    { "$ref": "#/$defs/configGetResult" },
+    { "$ref": "#/$defs/configChangedParams" }
+  ],
+  "$defs": {
+    "themePreset": {
+      "type": "string",
+      "enum": [
+        "owo_brass",
+        "midnight",
+        "nord",
+        "gruvbox",
+        "catppuccin",
+        "tokyo_night",
+        "monochrome_dark",
+        "slate_light",
+        "monochrome_light"
+      ],
+      "description": "Canonical 9-preset theme enum matching owo-spec/themes/themes.json."
+    },
+    "configFile": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.toml$",
+      "description": "Open-world ~/.config/owo/<name>.toml filename (owo.toml, mcp-policy.toml, or any drop-in <service_id>.toml overlay)."
+    },
+    "blake3Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "themeSetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset"],
+      "properties": {
+        "preset": { "$ref": "#/$defs/themePreset" },
+        "follow_system": { "type": "boolean" },
+        "accent_hex": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "generation": { "type": "integer", "minimum": 0 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" }
+      }
+    },
+    "themeSetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset", "generation", "notified_services"],
+      "properties": {
+        "preset": { "$ref": "#/$defs/themePreset" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "notified_services": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+        }
+      }
+    },
+    "configGetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" }
+      }
+    },
+    "configGetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "generation", "blake3", "config"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "config": {
+          "type": "object",
+          "description": "Non-secret parsed TOML configuration as a JSON object (RULE-036-scanned)."
+        }
+      }
+    },
+    "configChangedParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "generation", "blake3", "changed_keys"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "changed_keys": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    }
+  }
+}

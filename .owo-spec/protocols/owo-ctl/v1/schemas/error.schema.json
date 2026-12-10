@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/error.schema.json",
+  "title": "owo-ctl/v1 Error Object",
+  "description": "Stable machine-readable error payload returned in failed owo-ctl/v1 response envelopes.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["code", "message"],
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/errorCode"
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "description": "Human-readable error description. Must never contain secrets or raw vault data."
+    },
+    "retryable": {
+      "type": "boolean",
+      "default": false,
+      "description": "True if the caller may safely retry the request after backoff."
+    },
+    "approval_id": {
+      "type": "string",
+      "pattern": "^apr_[0-9a-f]{16,64}$",
+      "description": "Present when code is APPROVAL_REQUIRED; references the staged Pillar 5 Micro-Approval Card."
+    },
+    "data": {
+      "type": "object",
+      "description": "Optional structured metadata (for example retry_after_ms, ui_surface, expires_at_secs, high_risk)."
+    }
+  },
+  "$defs": {
+    "errorCode": {
+      "type": "string",
+      "enum": [
+        "INVALID_FRAME",
+        "FRAME_TOO_LARGE",
+        "JSON_DEPTH_EXCEEDED",
+        "INVALID_UTF8",
+        "HANDSHAKE_REQUIRED",
+        "UNSUPPORTED_VERSION",
+        "METHOD_NOT_FOUND",
+        "INVALID_PARAMS",
+        "UNAUTHORIZED",
+        "PTY_ANCESTRY_DENIED",
+        "POLICY_DENIED",
+        "APPROVAL_REQUIRED",
+        "SECRET_REJECTED",
+        "RATE_LIMITED",
+        "TOO_MANY_INFLIGHT",
+        "SLOW_CONSUMER",
+        "TIMEOUT",
+        "UNAVAILABLE",
+        "CONFLICT",
+        "INTERNAL_ERROR"
+      ],
+      "description": "Canonical stable owo-ctl/v1 error code."
+    }
+  }
+}

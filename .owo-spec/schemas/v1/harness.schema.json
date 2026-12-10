@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/harness.schema.json",
+  "title": "OwO Harness & Monitor Overlay Configuration (harness.toml)",
+  "description": "Non-secret declarative settings at ~/.config/owo/harness.toml (mode 0600) governing Trust Zone A workspace coordinates, OwO Monitor telemetry, and artifact opener behavior.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "workspace": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "owo_home": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/.owo",
+          "description": "Trust Zone A mutable workspace root ($OWO_HOME precedence still overrides at runtime)."
+        },
+        "projects_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Root directory scanned for project disk usage in OwO Monitor."
+        },
+        "branch_handle": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "Short author branch prefix (<handle>/<feature-or-bug>) per RULE-033."
+        },
+        "default_merge_level": {
+          "type": "string",
+          "enum": ["restrictive", "branch-dominion", "free-rein"],
+          "default": "restrictive",
+          "description": "Fallback merge level when a repository rules file does not declare one (RULE-013)."
+        },
+        "pull_only_harness": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep $OWO_HOME/harness/ as a pull-only checkout (RULE-002)."
+        },
+        "auto_execute_in_zone_b": {
+          "const": false,
+          "default": false,
+          "description": "Trust boundary invariant: signed Zone B apps must never auto-execute Zone A harness scripts."
+        }
+      }
+    },
+    "monitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "refresh_interval_ms": {
+          "type": "integer",
+          "minimum": 250,
+          "maximum": 10000,
+          "default": 1000
+        },
+        "disk_scan_interval_mins": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 240,
+          "default": 30
+        },
+        "session_scan_interval_secs": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 300,
+          "default": 15
+        },
+        "keep_awake": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hold an unprivileged IOKit PreventUserIdleSystemSleep assertion while OwO Monitor is open."
+        },
+        "skip_keep_awake_in_mux": {
+          "type": "boolean",
+          "default": true,
+          "description": "Avoid duplicate assertions when OwO Mux keep-alive is already active."
+        },
+        "no_color": {
+          "type": "boolean",
+          "default": false
+        },
+        "usage_tsv_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "${OWO_HOME}/cache/usage.txt"
+        },
+        "project_markers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "maxItems": 16,
+          "default": [".git", "AGENTS.md", "context", "docs"]
+        }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "opener": {
+          "type": "string",
+          "enum": ["default", "owo-mux", "browser"],
+          "default": "default",
+          "description": "Preferred artifact opener target ('default' routes to OwO Mux when live, else default browser)."
+        },
+        "history_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "${OWO_HOME}/artifacts"
+        },
+        "dedup_window_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300,
+          "default": 30,
+          "description": "Window within which duplicate artifact.sh open calls print the link block without reopening a tab."
+        },
+        "strict_csp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Require self-contained local HTML artifacts with zero external network fetches."
+        }
+      }
+    }
+  }
+}

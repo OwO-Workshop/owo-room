@@ -1,0 +1,111 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/state.schema.json",
+  "title": "owo-ctl/v1 StateTable (state.*) Payloads",
+  "description": "Schemas for owod's retained live StateTable (state.publish, state.get, state.watch, state.delta) and standardized 6-state summary_state.",
+  "oneOf": [
+    { "$ref": "#/$defs/statePublishParams" },
+    { "$ref": "#/$defs/stateGetParams" },
+    { "$ref": "#/$defs/stateGetResult" },
+    { "$ref": "#/$defs/stateWatchResult" },
+    { "$ref": "#/$defs/stateDeltaParams" }
+  ],
+  "$defs": {
+    "summaryState": {
+      "type": "string",
+      "enum": ["idle", "thinking", "working", "happy", "alert", "sleeping"],
+      "description": "Standardized 6-state product summary badge for One Master UI Shell, OwO Mux, and OwO Hardware."
+    },
+    "stateKey": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$",
+      "description": "Per-service retained state key (1..=64 chars)."
+    },
+    "stateEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "key", "payload", "updated_at_unix_ms"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "key": { "$ref": "#/$defs/stateKey" },
+        "summary_state": { "$ref": "#/$defs/summaryState" },
+        "payload": {
+          "type": "object",
+          "description": "Metadata-only JSON object (serialized UTF-8 size MUST be <= 4096 bytes; RULE-036-scanned)."
+        },
+        "updated_at_unix_ms": { "$ref": "envelope.schema.json#/$defs/unixMs" }
+      }
+    },
+    "statePublishParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "key", "payload"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "key": { "$ref": "#/$defs/stateKey" },
+        "summary_state": { "$ref": "#/$defs/summaryState" },
+        "payload": {
+          "type": "object",
+          "description": "Metadata-only JSON object (serialized UTF-8 size MUST be <= 4096 bytes; RULE-036-scanned)."
+        }
+      }
+    },
+    "stateGetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "key": { "$ref": "#/$defs/stateKey" }
+      }
+    },
+    "stateGetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["entries"],
+      "properties": {
+        "entries": {
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/stateEntry" }
+        }
+      }
+    },
+    "stateWatchParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "key": { "$ref": "#/$defs/stateKey" }
+      }
+    },
+    "stateWatchResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["subscribed", "snapshot"],
+      "properties": {
+        "subscribed": { "type": "boolean" },
+        "snapshot": {
+          "type": "array",
+          "maxItems": 256,
+          "items": { "$ref": "#/$defs/stateEntry" }
+        }
+      }
+    },
+    "stateDeltaParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "key", "removed", "updated_at_unix_ms"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "key": { "$ref": "#/$defs/stateKey" },
+        "removed": { "type": "boolean" },
+        "summary_state": { "$ref": "#/$defs/summaryState" },
+        "payload": {
+          "type": "object",
+          "description": "Metadata-only JSON object when removed is false (serialized UTF-8 size MUST be <= 4096 bytes; RULE-036-scanned)."
+        },
+        "updated_at_unix_ms": { "$ref": "envelope.schema.json#/$defs/unixMs" }
+      }
+    }
+  }
+}

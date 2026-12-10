@@ -1,0 +1,47 @@
+//! Core domain types and binding Pillar 2 / Pillar 5 architectural invariants for OwO Room.
+
+/// Canonical service identifier for OwO Control / `owo mcp --service room`.
+pub const SERVICE_ID: &str = "room";
+
+/// Canonical off-`$PATH` daemon binary name (`libexec/owo-roomd`).
+pub const DAEMON_BIN_NAME: &str = "owo-roomd";
+
+/// Hard invariant: `libexec/owo-roomd` binds zero listening network ports when idle.
+pub const ZERO_IDLE_PORTS: bool = true;
+
+/// Hard invariant: zero OwO-hosted signaling, SFU, or TURN cloud relays exist.
+pub const ZERO_CLOUD_RELAY: bool = true;
+
+/// Hard invariant: guests never auto-enter without explicit host admission.
+pub const REQUIRE_KNOCKING_ROOM: bool = true;
+
+/// Hard invariant: local `OwO Speak` recording always broadcasts a visible `REC` indicator.
+pub const REQUIRE_VISIBLE_REC_INDICATOR: bool = true;
+
+/// Hard invariant: remote PTY input is never permitted without explicit per-pane host approval.
+pub const ALLOW_UNAPPROVED_REMOTE_INPUT: bool = false;
+
+/// Returns the workspace crate version string.
+#[must_use]
+pub const fn version() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_invariants_hold() {
+        const {
+            assert!(ZERO_IDLE_PORTS);
+            assert!(ZERO_CLOUD_RELAY);
+            assert!(REQUIRE_KNOCKING_ROOM);
+            assert!(REQUIRE_VISIBLE_REC_INDICATOR);
+            assert!(!ALLOW_UNAPPROVED_REMOTE_INPUT);
+        }
+        assert_eq!(SERVICE_ID, "room");
+        assert_eq!(DAEMON_BIN_NAME, "owo-roomd");
+        assert!(!version().is_empty());
+    }
+}

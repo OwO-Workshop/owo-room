@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+# Note: #3 adds crates/owo-room-server and #10 adds crates/owo-room-ingress here and in scripts/ci.sh.
+members = [
+    "crates/owo-room-core",
+    "crates/owo-roomd",
+]
+exclude = [".owo-spec/crates/owo-ctl"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/OwO-Workshop/owo-room"
+homepage = "https://github.com/OwO-Workshop/owo-room"
+authors = ["constdecimalserrno"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+owo-room-core = { version = "0.1.0", path = "crates/owo-room-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

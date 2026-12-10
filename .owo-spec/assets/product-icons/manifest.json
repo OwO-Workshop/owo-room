@@ -1,0 +1,130 @@
+{
+  "schemaVersion": "1.0.0",
+  "brand": "The OwO Line",
+  "figma": {
+    "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+    "url": "https://www.figma.com/design/QxpkEf3wXU7xgzUz5RWovq/The-OwO-Line-%E2%80%94-Product-Icons"
+  },
+  "icons": [
+    {
+      "slug": "owo-line",
+      "name": "The OwO Line",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:109",
+      "svg": "svg/owo-line.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-mux",
+      "name": "OwO Mux",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:119",
+      "svg": "svg/owo-mux.svg",
+      "png": "png/owo-mux.png"
+    },
+    {
+      "slug": "owo-control",
+      "name": "OwO Control",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:134",
+      "svg": "svg/owo-control.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-speak",
+      "name": "OwO Speak",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:146",
+      "svg": "svg/owo-speak.svg",
+      "png": "png/owo-speak.png"
+    },
+    {
+      "slug": "owo-terminal",
+      "name": "OwO Terminal",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:163",
+      "svg": "svg/owo-terminal.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-pad",
+      "name": "OwO Pad",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:180",
+      "svg": "svg/owo-pad.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-studio",
+      "name": "OwO Studio",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:198",
+      "svg": "svg/owo-studio.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-macros",
+      "name": "OwO Macros",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:210",
+      "svg": "svg/owo-macros.svg",
+      "png": "png/owo-macros.png"
+    },
+    {
+      "slug": "owo-maker",
+      "name": "OwO Maker",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": null,
+      "svg": "svg/owo-maker.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-print",
+      "name": "OwO Print",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:225",
+      "svg": "svg/owo-print.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-engine",
+      "name": "OwO Engine",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": null,
+      "svg": "svg/owo-engine.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-pixel",
+      "name": "OwO Pixel",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": null,
+      "svg": "svg/owo-pixel.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-room",
+      "name": "OwO Room",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": null,
+      "svg": "svg/owo-room.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-harness",
+      "name": "OwO Harness",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:240",
+      "svg": "svg/owo-harness.svg",
+      "png": null
+    },
+    {
+      "slug": "owo-monitor",
+      "name": "OwO Monitor",
+      "fileKey": "QxpkEf3wXU7xgzUz5RWovq",
+      "nodeId": "4:251",
+      "svg": "svg/owo-monitor.svg",
+      "png": null
+    }
+  ]
+}

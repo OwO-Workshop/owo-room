@@ -1,0 +1,19 @@
+[package]
+name = "owo-roomd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Apple Silicon direct P2P WebRTC room daemon (libexec/owo-roomd) for OwO Room"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "owo-roomd"
+path = "src/main.rs"
+
+[dependencies]
+owo-room-core.workspace = true

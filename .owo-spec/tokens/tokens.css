@@ -1,0 +1,68 @@
+/* The OwO Line - Unified Design Tokens (v1.0.0)
+ * Drop-in CSS custom properties matching tokens/tokens.json.
+ * https://constdecimalserrno.dev/ */
+
+:root {
+  /* Surfaces */
+  --owo-void: #04050a;
+  --owo-anodized: #101113;
+  --owo-recessed: #121417;
+  --owo-milled: #17191d;
+  --owo-elevated: #1f2228;
+
+  /* Ink */
+  --owo-ink: #eceae4;
+  --owo-muted: #8c8f96;
+
+  /* Brand & Hardware Accents */
+  --owo-brass: #c8a86b;
+  --owo-brass-highlight: #dec084;
+  --owo-starlight: #8db4ff;
+  --owo-keycap-gray: #949494;
+  --owo-keycap-skirt: #5e5e5e;
+
+  /* Semantic & 6 AMOLED/LED Avatar States */
+  --owo-state-idle: #7c5cff;
+  --owo-state-thinking: #39c5cf;
+  --owo-state-working: #e3b341;
+  --owo-state-happy: #56d364;
+  --owo-state-alert: #ff6a5c;
+  --owo-state-sleeping: #282a5c;
+
+  /* RGB triplets (for alpha compositing: rgb(var(--owo-brass-rgb) / 0.25)) */
+  --owo-brass-rgb: 200 168 107;
+  --owo-starlight-rgb: 141 180 255;
+  --owo-state-idle-rgb: 124 92 255;
+  --owo-state-thinking-rgb: 57 197 207;
+  --owo-state-working-rgb: 227 179 65;
+  --owo-state-happy-rgb: 86 211 100;
+  --owo-state-alert-rgb: 255 106 92;
+  --owo-state-sleeping-rgb: 40 42 92;
+
+  /* Borders & Hairlines */
+  --owo-hairline: rgba(255, 255, 255, 0.085);
+  --owo-hairline-strong: rgba(255, 255, 255, 0.16);
+  --owo-brass-border: rgba(200, 168, 107, 0.34);
+  --owo-starlight-edge: rgba(141, 180, 255, 0.14);
+
+  /* Typography */
+  --owo-font-display: 'Space Grotesk', ui-sans-serif, system-ui, sans-serif;
+  --owo-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --owo-font-sans: ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+
+  /* Spacing & Layout */
+  --owo-space-1: 4px;
+  --owo-space-2: 8px;
+  --owo-space-3: 12px;
+  --owo-space-4: 16px;
+  --owo-space-5: 20px;
+  --owo-space-6: 24px;
+  --owo-space-8: 32px;
+  --owo-measure: 42rem;
+
+  /* Radii */
+  --owo-radius-sm: 4px;
+  --owo-radius-md: 6px;
+  --owo-radius-lg: 8px;
+  --owo-radius-pill: 999px;
+}

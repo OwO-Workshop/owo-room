@@ -1,0 +1,151 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/hardware.schema.json",
+  "title": "OwO Hardware Overlay Configuration (hardware.toml)",
+  "description": "Configuration at ~/.config/owo/hardware.toml (mode 0600) governing OwO Terminal USB CDC broker settings and OwO Pad Vial HID parameters.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "terminal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "serial_port": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Optional explicit /dev/cu.usbmodem* path; leave unset for automatic VID 0x303A Port 2 discovery."
+        },
+        "usb_vid": {
+          "type": "string",
+          "pattern": "^0x[0-9A-Fa-f]{4}$",
+          "default": "0x303A",
+          "description": "Runtime USB CDC Vendor ID (Hub Port 2 native ESP32-S3 USB; never CP2102N Port 3 0x10C4)."
+        },
+        "response_timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 10000,
+          "default": 1500
+        },
+        "rgb_current_cap_ma": {
+          "type": "integer",
+          "minimum": 20,
+          "maximum": 200,
+          "default": 180,
+          "description": "Firmware-enforced SK6812MINI-E ambient rim current cap in milliamps."
+        },
+        "foley_enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "foley_volume": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.6
+        },
+        "broker_socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/Library/Application Support/owo/hardware/broker.sock"
+        },
+        "default_state": {
+          "type": "string",
+          "enum": ["idle", "thinking", "working", "happy", "alert", "sleeping"],
+          "default": "idle"
+        }
+      }
+    },
+    "pad": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "usb_vid": {
+          "type": "string",
+          "pattern": "^0x[0-9A-Fa-f]{4}$",
+          "default": "0x1209"
+        },
+        "vial_usage_page": {
+          "type": "string",
+          "pattern": "^0x[0-9A-Fa-f]{4}$",
+          "default": "0xFF60"
+        },
+        "vial_usage": {
+          "type": "string",
+          "pattern": "^0x[0-9A-Fa-f]{2,4}$",
+          "default": "0x61"
+        },
+        "rgb_brightness_cap": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 85,
+          "default": 85,
+          "description": "Hardware power budget cap (<= 85 keeps 7x SK6812MINI-E <= 148.2 mA)."
+        },
+        "sync_rgb_with_terminal": {
+          "type": "boolean",
+          "default": true
+        },
+        "default_layer": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 3,
+          "default": 0
+        }
+      }
+    },
+    "viewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional defaults for owo ui hardware/viewer (runtime declarative state conforms to hardware-viewer-state.schema.json / ViewerStateV1).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "default_mode": {
+          "type": "string",
+          "enum": ["3d", "schematic", "split"],
+          "default": "3d"
+        },
+        "screenshot_cache_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^~/Library/Caches/owo/hardware/viewer-screenshots(?:/[A-Za-z0-9._-]+)*$",
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)|\\u0000|//"
+          },
+          "default": "~/Library/Caches/owo/hardware/viewer-screenshots",
+          "description": "0700 local cache directory where hardware.viewer_capture_screenshot writes 0600 PNG files (path-only IPC per SPEC.md §7)."
+        },
+        "max_cached_screenshots": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 32
+        }
+      }
+    }
+  },
+  "$defs": {
+    "viewer_state_v1": {
+      "$ref": "hardware-viewer-state.schema.json"
+    }
+  }
+}

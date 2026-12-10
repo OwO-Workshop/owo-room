@@ -1,0 +1,360 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/print.schema.json",
+  "title": "OwO Print Overlay Configuration (print.toml)",
+  "description": "Non-secret declarative configuration at ~/.config/owo/print.toml (mode 0600) governing LAN-only 3D printer profiles (e.g. Bambu Lab H2C in LAN Only + Developer Mode), local headless slicer paths/profiles (OrcaSlicer / BambuStudio CLI), and daemon/safety settings. Strictly prohibits access codes, passwords, tokens, or secrets in TOML — Bambu LAN Access Codes MUST live exclusively in macOS Keychain (kSecAttrAccessibleWhenUnlockedThisDeviceOnly).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "default_printer": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Optional default printer ID referencing a key under [printers.<id>]."
+    },
+    "safety": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Fail-closed LAN-only and physical-action safety invariants.",
+      "properties": {
+        "lan_only": {
+          "const": true,
+          "default": true,
+          "description": "Hard invariant: connections are restricted strictly to pinned RFC 1918 / link-local LAN IPv4 addresses (excluding cloud metadata endpoints 169.254.169.254 and 169.254.170.2). Zero internet, zero Bambu Cloud, public IPs rejected fail-closed."
+        },
+        "allow_public_ips": {
+          "const": false,
+          "default": false,
+          "description": "Hard denial: public routable IP addresses and cloud hostnames are permanently rejected."
+        },
+        "approval_ttl_secs": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 600,
+          "default": 180,
+          "description": "Expiration window in seconds for a staged physical-action Micro-Approval Card when opt-in prompt-user policy is configured in mcp-policy.toml."
+        },
+        "require_live_bed_frame": {
+          "type": "boolean",
+          "default": true,
+          "description": "When a prompt-user Micro-Approval Card is staged via opt-in mcp-policy.toml, require a fresh bed camera snapshot in the card before enabling 1-click print start."
+        }
+      }
+    },
+    "daemon": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/Library/Application Support/owo/print/control.sock",
+          "description": "User-only 0600 AF_UNIX control socket authenticated via getpeereid() and LOCAL_PEERTOKEN."
+        },
+        "idle_timeout_secs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 86400,
+          "default": 600,
+          "description": "Optional idle auto-exit timeout in seconds (0 disables auto-exit while active prints run)."
+        },
+        "camera_frame_max_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 8388608,
+          "default": 2097152,
+          "description": "Hard ceiling (bytes) per captured bed camera frame buffer."
+        },
+        "connect_timeout_ms": {
+          "type": "integer",
+          "minimum": 250,
+          "maximum": 15000,
+          "default": 3000,
+          "description": "Bounded timeout for local LAN TLS MQTT/FTPS printer connections."
+        }
+      }
+    },
+    "slicer": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Local headless slicing wrapper settings (OrcaSlicer or BambuStudio CLI behind SlicerBackend trait).",
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": ["orca-slicer", "bambu-studio"],
+          "default": "orca-slicer",
+          "description": "Headless CLI slicer implementation."
+        },
+        "binary_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Optional explicit path to local OrcaSlicer or BambuStudio CLI binary (validated against path traversal and symlinks)."
+        },
+        "profiles_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Directory holding local machine, process, and filament JSON profiles."
+        },
+        "default_machine_profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Default machine profile name or relative filename (e.g. Bambu Lab H2C 0.4 nozzle)."
+        },
+        "default_process_profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Default print process profile name or relative filename."
+        },
+        "default_filament_profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Default filament profile name or relative filename."
+        },
+        "output_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/Library/Application Support/owo/print/slices",
+          "description": "Owned 0700 output directory for sliced .gcode.3mf artifacts."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 1800,
+          "default": 300,
+          "description": "Maximum wall-clock runtime for a single headless slice invocation."
+        }
+      }
+    },
+    "mux_bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in, fail-closed OwO Mux External App Session status bridge (disabled by default; omitted table or enabled=false spawns zero threads/tasks, zero AF_UNIX probes, and zero idle wakeups). Registers active printers in OwO Mux's Left Sidebar via register-app --surface print so clicking opens owo ui print as a Mux webview session.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fail-closed default: false. When omitted or false, owo-printd spawns zero bridge threads/tasks and performs zero AF_UNIX or CLI probes."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["per_printer", "fleet"],
+          "default": "per_printer",
+          "description": "Sidebar session granularity: one session per configured printer ('per_printer') or a single aggregate session ('fleet', highest severity wins)."
+        },
+        "folder": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "not": {
+            "pattern": "^\\s+$"
+          },
+          "default": "3D Print",
+          "description": "OwO Mux Left Sidebar folder display name (1..=64 non-control chars, non-blank)."
+        },
+        "debounce_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "default": 250,
+          "description": "Steady-state telemetry coalesce window in milliseconds (0..=10000). High-priority transitions ('error' and 'needs_attention') bypass debounce immediately."
+        },
+        "reconnect_initial_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 1000,
+          "description": "Initial exponential backoff delay in milliseconds when OwO Mux is absent or disconnects (100..=60000)."
+        },
+        "reconnect_max_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 30000,
+          "description": "Maximum exponential backoff ceiling in milliseconds (100..=300000). Runtime validation enforces reconnect_max_ms >= reconnect_initial_ms."
+        },
+        "socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+          "not": {
+            "anyOf": [
+              { "pattern": "(^|/)\\.\\.(/|$)" },
+              { "pattern": "//" }
+            ]
+          },
+          "default": "~/Library/Application Support/owo/mux/control.sock",
+          "description": "Optional explicit absolute (/...) or home-relative (~/...) path to OwO Mux's 0600 AF_UNIX control socket. Rejects relative paths, '..' traversal, '//', control characters, and trailing slashes; runtime additionally rejects symlinks (O_NOFOLLOW) and enforces getpeereid() ownership."
+        }
+      }
+    },
+    "terminal_bridge": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in, fail-closed OwO Terminal AMOLED print-progress bridge (disabled by default; omitted table or enabled=false spawns zero threads/tasks, zero AF_UNIX/USB probes, and zero idle wakeups). Talks to owo-hw-broker via 0600 AF_UNIX Service RPC v1 (with optional VID 0x303A USB CDC Wire Protocol v1 fallback) using the owo_hardware_* AMOLED/Foley tools pinned in products/owo-hardware.md.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fail-closed default: false. When omitted or false, owo-printd spawns zero bridge threads/tasks and performs zero probes."
+        },
+        "debounce_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "default": 500,
+          "description": "Steady-state telemetry coalesce window in milliseconds (0..=10000). High-priority transitions (fault, complete/AwaitingPlateClear) bypass debounce."
+        },
+        "reconnect_initial_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 1000,
+          "description": "Initial exponential backoff delay in milliseconds when owo-hw-broker or OwO Terminal is absent (100..=60000)."
+        },
+        "reconnect_max_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 300000,
+          "default": 30000,
+          "description": "Maximum exponential backoff ceiling in milliseconds (100..=300000). Runtime validation enforces reconnect_max_ms >= reconnect_initial_ms."
+        },
+        "broker_socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+          "not": {
+            "anyOf": [
+              { "pattern": "(^|/)\\.\\.(/|$)" },
+              { "pattern": "//" }
+            ]
+          },
+          "default": "~/Library/Application Support/owo/hardware/broker.sock",
+          "description": "Optional explicit absolute (/...) or home-relative (~/...) path to owo-hw-broker's 0600 AF_UNIX control socket. Rejects relative paths, '..' traversal, '//', control characters, and trailing slashes; runtime enforces O_NOFOLLOW and getpeereid()."
+        },
+        "usb_fallback": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optional direct USB CDC Wire Protocol v1 fallback (ESP32-S3 VID 0x303A only; never 0x10C4) when owo-hw-broker is unavailable. Disabled by default."
+        }
+      }
+    },
+    "printers": {
+      "type": "object",
+      "description": "Map of named local LAN printer profiles keyed by printer ID. Contains non-secret metadata ONLY; printer Access Codes are stored strictly in macOS Keychain (WhenUnlockedThisDeviceOnly) and are prohibited here.",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,31}$": {
+          "$ref": "#/$defs/printerProfile"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "printerProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["lan_ip", "serial", "model", "backend"],
+      "description": "Non-secret LAN printer profile. Printer Access Codes are strictly forbidden in TOML and must be stored in macOS Keychain under service 'dev.constdecimalserrno.owo-print'.",
+      "properties": {
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Human-friendly display name shown in CLI and owo ui print."
+        },
+        "lan_ip": {
+          "type": "string",
+          "pattern": "^(10\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|172\\.(1[6-9]|2[0-9]|3[0-1])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|192\\.168\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])|169\\.254\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\\.(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]))$",
+          "not": {
+            "enum": ["169.254.169.254", "169.254.170.2"]
+          },
+          "description": "Pinned RFC 1918 (10/8, 172.16/12, 192.168/16) or link-local (169.254/16, excluding cloud metadata endpoints 169.254.169.254 IMDS and 169.254.170.2 AWS ECS task metadata) IPv4 literal. Public IPs, cloud metadata endpoints, loopback, CGNAT, and DNS hostnames fail closed."
+        },
+        "serial": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{4,64}$",
+          "description": "Printer device serial number (non-secret identifier used for LAN MQTT topic scoping)."
+        },
+        "model": {
+          "type": "string",
+          "enum": ["bambu-h2c", "bambu-h2d", "bambu-x1c", "bambu-p1s", "bambu-a1", "klipper", "custom"],
+          "description": "Printer hardware model (primary target: bambu-h2c with Vortek multi-hotend)."
+        },
+        "backend": {
+          "type": "string",
+          "enum": ["bambu-lan", "klipper-moonraker"],
+          "default": "bambu-lan",
+          "description": "LAN-only PrinterBackend protocol adapter."
+        },
+        "developer_mode": {
+          "type": "boolean",
+          "default": true,
+          "description": "Indicates Bambu LAN Only + Developer Mode is enabled on the printer for direct local MQTT/FTPS control."
+        },
+        "mqtt_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8883,
+          "description": "Local LAN TLS MQTT port (default 8883)."
+        },
+        "ftps_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 990,
+          "description": "Local LAN implicit FTPS port for .gcode.3mf uploads (default 990)."
+        },
+        "camera_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Optional local LAN TLS camera stream port. When omitted, defaults by backend and model: 322 (RTSPS) for bambu-lan H2C/H2D/X1C/custom, 6000 (legacy TLS JPEG) for bambu-lan P1S/A1, and 443 (TLS webcam front) for klipper-moonraker."
+        },
+        "tls_cert_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-fA-F]{64}$",
+          "description": "Optional pinned SHA-256 fingerprint of the printer's LAN TLS certificate."
+        },
+        "keychain_account": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$",
+          "description": "Optional macOS Keychain lookup key for the printer's credential (Bambu Access Code or Moonraker API key), stored under account 'printer:<key>'. Defaults to the printer's serial when omitted. Never put the secret value itself in TOML."
+        },
+        "vortek_hotends": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12,
+          "description": "Number of configured Vortek multi-hotend toolheads (e.g. Bambu Lab H2C)."
+        },
+        "ams_units": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4,
+          "default": 1,
+          "description": "Number of attached AMS / AMS 2 Pro units."
+        },
+        "machine_profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Optional per-printer slicer machine profile override."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,231 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/room.schema.json",
+  "title": "OwO Room Configuration (room.toml)",
+  "description": "Fail-closed zero-cloud direct P2P configuration at ~/.config/owo/room.toml (mode 0600) governing OwO Room (OwO-Workshop/owo-room, owo room <action>, owo ui room, owo mcp --service room): zero idle ports, zero cloud relay, user-controlled ingress modes, mandatory Pillar 5 knocking-room admission, Keychain-only BYO TURN, OwO Speak visible REC broadcast, and opt-in Phase 3 terminal co-working.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "zero_idle_ports": {
+      "const": true,
+      "default": true,
+      "description": "Hard invariant: libexec/owo-roomd binds zero listening network ports when no room session is active."
+    },
+    "zero_cloud_relay": {
+      "const": true,
+      "default": true,
+      "description": "Hard invariant: zero OwO-hosted cloud signaling, SFU, or relay servers exist."
+    },
+    "control_socket_path": {
+      "$ref": "#/$defs/safePath",
+      "default": "~/Library/Application Support/owo/room/control.sock",
+      "description": "0600 AF_UNIX Service RPC v1 socket for owo ui room and owo mcp --service room (absolute or ~/ path, no '..' traversal, no '//', no control characters, no trailing slash)."
+    },
+    "ingress": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "User-controlled session ingress mode governing how remote guests reach the ephemeral guest HTTPS/WSS plane. When mode is 'custom', public_url is required and must be an https:// URL.",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["funnel", "serve", "lan", "custom"],
+          "default": "serve",
+          "description": "Ephemeral session reachability mode: 'funnel' (Tailscale Funnel), 'serve' (tailnet-only Tailscale Serve), 'lan' (local RFC 1918 LAN), or 'custom' (explicit user HTTPS origin requiring public_url)."
+        },
+        "public_url": {
+          "$ref": "#/$defs/httpsUrl",
+          "description": "Explicit user-provided https:// origin required when ingress.mode is 'custom' (no whitespace or control characters)."
+        }
+      },
+      "anyOf": [
+        {
+          "not": {
+            "required": ["mode"],
+            "properties": {
+              "mode": { "const": "custom" }
+            }
+          }
+        },
+        {
+          "required": ["public_url"]
+        }
+      ]
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Direct P2P WebRTC room session caps, knocking-room enforcement, idle auto-teardown, and universal join-link base URL.",
+      "properties": {
+        "max_peers": {
+          "type": "integer",
+          "minimum": 2,
+          "maximum": 16,
+          "default": 5,
+          "description": "Maximum concurrent peers in a direct P2P WebRTC room (2..=16, default 5)."
+        },
+        "require_knocking_room": {
+          "const": true,
+          "default": true,
+          "description": "Hard Pillar 5 invariant: guests never auto-enter and must be explicitly admitted by the host."
+        },
+        "idle_shutdown_secs": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 86400,
+          "default": 300,
+          "description": "Seconds of zero connected peers before libexec/owo-roomd automatically tears down the ephemeral guest listener (30..=86400)."
+        },
+        "join_link_base_url": {
+          "$ref": "#/$defs/httpsUrl",
+          "default": "https://owoworkshop.dev/room",
+          "description": "Base https:// URL for universal join links (<base>/<id>#<payload>, fragment-only secret)."
+        }
+      }
+    },
+    "lobby": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Knocking-room admission queue rate limits and TTL bounds protecting the host from lobby floods.",
+      "properties": {
+        "rate_limit_per_min": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 120,
+          "default": 10,
+          "description": "Maximum knocking requests accepted per minute (1..=120)."
+        },
+        "max_pending_knocks": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 64,
+          "default": 16,
+          "description": "Maximum concurrent pending knocks held in the lobby queue (1..=64)."
+        },
+        "knock_ttl_secs": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 600,
+          "default": 120,
+          "description": "Seconds before an unapproved knock expires and is evicted (10..=600)."
+        }
+      }
+    },
+    "turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional bring-your-own (BYO) TURN/STUN configuration. Plaintext secret keys (credential, password, secret, token, api_key) are forbidden; TURN credentials live strictly in macOS Keychain (kSecAttrAccessibleWhenUnlockedThisDeviceOnly).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable optional user-managed BYO TURN relay servers."
+        },
+        "urls": {
+          "type": "array",
+          "maxItems": 8,
+          "uniqueItems": true,
+          "default": [],
+          "items": {
+            "type": "string",
+            "minLength": 6,
+            "maxLength": 512,
+            "pattern": "^(turns?|stuns?):(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*)(?::[0-9]{1,5})?(?:\\?transport=(?:udp|tcp))?$"
+          },
+          "description": "Optional BYO TURN/STUN server URIs (RFC 7064/7065 turn:, turns:, stun:, stuns: with host[:port][?transport=udp|tcp]; rejects embedded credentials, whitespace, and control characters)."
+        },
+        "username": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[^\\x00-\\x1f\\x7f]*\\S[^\\x00-\\x1f\\x7f]*$",
+          "description": "Non-secret BYO TURN username paired with the Keychain-stored credential."
+        },
+        "credential_keychain_service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "default": "dev.constdecimalserrno.owo-room.turn",
+          "description": "macOS Keychain service name used to look up the BYO TURN credential (never stored in room.toml)."
+        }
+      }
+    },
+    "owo_speak_rec_broadcast": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "OwO Speak automatic REC broadcast policy via owod state.watch (speak.runtime) with Pillar 1 speak/control.sock fallback.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Watch OwO Speak runtime state and broadcast REC status to connected peers."
+        },
+        "require_visible_indicator": {
+          "const": true,
+          "default": true,
+          "description": "Hard invariant: whenever local OwO Speak recording is active during a room, every peer receives a mandatory visible REC indicator."
+        },
+        "auto_rec_on_session_start": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in toggle to trigger OwO Speak meeting recording when a room session starts."
+        }
+      }
+    },
+    "coworking": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in Phase 3 terminal co-working policy bridged through OwO Mux.",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in gate for Phase 3 OwO Mux terminal co-working."
+        },
+        "default_mode": {
+          "type": "string",
+          "enum": ["off", "read-only"],
+          "default": "off",
+          "description": "Default mode for shared terminal panes ('off' or 'read-only'; remote input is never enabled by default)."
+        },
+        "allow_unapproved_remote_input": {
+          "const": false,
+          "default": false,
+          "description": "Hard denial: remote peer PTY keystrokes always require explicit per-pane host approval."
+        },
+        "max_shared_panes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 2,
+          "description": "Maximum OwO Mux terminal panes that may be shared concurrently in a room (1..=8)."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "safePath": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 512,
+      "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+      "not": {
+        "anyOf": [
+          { "pattern": "(^|/)\\.\\.(/|$)" },
+          { "pattern": "//" }
+        ]
+      }
+    },
+    "httpsUrl": {
+      "type": "string",
+      "minLength": 9,
+      "maxLength": 512,
+      "pattern": "^https://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*)(?::[0-9]{1,5})?(?:/[^\\x00-\\x20\\x7f?#]*)?$"
+    }
+  }
+}

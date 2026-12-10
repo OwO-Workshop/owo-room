@@ -1,0 +1,94 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/envelope.schema.json",
+  "title": "owo-ctl/v1 Wire Envelope",
+  "description": "Top-level multiplexed bidirectional frame envelope for owo-ctl/v1 (req, res, notify, ping, pong).",
+  "oneOf": [
+    { "$ref": "#/$defs/reqEnvelope" },
+    { "$ref": "#/$defs/resOkEnvelope" },
+    { "$ref": "#/$defs/resErrEnvelope" },
+    { "$ref": "#/$defs/notifyEnvelope" },
+    { "$ref": "#/$defs/pingEnvelope" },
+    { "$ref": "#/$defs/pongEnvelope" }
+  ],
+  "$defs": {
+    "requestId": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Positive request ID (odd for client-initiated, even for daemon-initiated)."
+    },
+    "methodName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z][a-z0-9_]*)*$",
+      "minLength": 2,
+      "maxLength": 64
+    },
+    "unixMs": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "reqEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "method", "params"],
+      "properties": {
+        "type": { "const": "req" },
+        "id": { "$ref": "#/$defs/requestId" },
+        "method": { "$ref": "#/$defs/methodName" },
+        "params": { "type": "object" }
+      }
+    },
+    "resOkEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "ok", "result"],
+      "properties": {
+        "type": { "const": "res" },
+        "id": { "$ref": "#/$defs/requestId" },
+        "ok": { "const": true },
+        "result": { "type": "object" }
+      }
+    },
+    "resErrEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "ok", "error"],
+      "properties": {
+        "type": { "const": "res" },
+        "id": { "$ref": "#/$defs/requestId" },
+        "ok": { "const": false },
+        "error": { "$ref": "error.schema.json" }
+      }
+    },
+    "notifyEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "method", "params"],
+      "properties": {
+        "type": { "const": "notify" },
+        "method": { "$ref": "#/$defs/methodName" },
+        "seq": { "type": "integer", "minimum": 0 },
+        "ts_ms": { "$ref": "#/$defs/unixMs" },
+        "params": { "type": "object" }
+      }
+    },
+    "pingEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "ts_ms"],
+      "properties": {
+        "type": { "const": "ping" },
+        "ts_ms": { "$ref": "#/$defs/unixMs" }
+      }
+    },
+    "pongEnvelope": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "ts_ms"],
+      "properties": {
+        "type": { "const": "pong" },
+        "ts_ms": { "$ref": "#/$defs/unixMs" }
+      }
+    }
+  }
+}

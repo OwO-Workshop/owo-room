@@ -1,0 +1,565 @@
+{
+  "schemaVersion": "2.1.0",
+  "brand": "The OwO Line",
+  "packSlug": "owo_standard",
+  "iconPackId": "OwOStandard",
+  "style": "two-color-pincer-line",
+  "generator": "generate_owo_buddies.py",
+  "tokensSource": "../../tokens/tokens.json",
+  "logical_grid_size": 16,
+  "upscale_factor": 4,
+  "max_colors_per_frame": 2,
+  "grid": {
+    "logicalSize": 16,
+    "upscaleFactor": 4,
+    "frameSize": 64,
+    "framesPerPose": 8,
+    "poseCount": 4,
+    "stripWidth": 512,
+    "stripHeight": 256,
+    "scaling": "nearest-neighbor",
+    "background": "transparent-rgba",
+    "maxColorsPerFrame": 2
+  },
+  "sheet": {
+    "path": "owo-buddies-sheet.png",
+    "width": 512,
+    "height": 4096,
+    "columns": 8,
+    "rows": 64,
+    "rowsPerCharacter": 4
+  },
+  "markers": {
+    "path": "markers.png",
+    "width": 192,
+    "height": 32,
+    "cellSize": 32,
+    "logicalCellSize": 16,
+    "upscaleFactor": 2,
+    "maxColorsPerCell": 2,
+    "items": [
+      {
+        "index": 0,
+        "slug": "attention",
+        "glyph": "!",
+        "token": "states.working",
+        "hex": "#E3B341",
+        "glyphHex": "#FFFFFF",
+        "meaning": "Needs attention / waving prompt",
+        "x": 0,
+        "y": 0,
+        "width": 32,
+        "height": 32
+      },
+      {
+        "index": 1,
+        "slug": "alarm",
+        "glyph": "?",
+        "token": "states.alert",
+        "hex": "#FF6A5C",
+        "glyphHex": "#FFFFFF",
+        "meaning": "Error / blocked / alarmed",
+        "x": 32,
+        "y": 0,
+        "width": 32,
+        "height": 32
+      },
+      {
+        "index": 2,
+        "slug": "snooze",
+        "glyph": "zZ",
+        "token": "brand.starlight",
+        "hex": "#8DB4FF",
+        "glyphHex": "#FFFFFF",
+        "meaning": "Stopped / snoozing",
+        "x": 64,
+        "y": 0,
+        "width": 32,
+        "height": 32
+      },
+      {
+        "index": 3,
+        "slug": "thinking",
+        "glyph": "...",
+        "token": "states.thinking",
+        "hex": "#39C5CF",
+        "glyphHex": "#FFFFFF",
+        "meaning": "Thinking / reading / reasoning",
+        "x": 96,
+        "y": 0,
+        "width": 32,
+        "height": 32
+      },
+      {
+        "index": 4,
+        "slug": "ok",
+        "glyph": "ok!",
+        "token": "states.happy",
+        "hex": "#56D364",
+        "glyphHex": "#FFFFFF",
+        "meaning": "Turn complete / checks passing",
+        "x": 128,
+        "y": 0,
+        "width": 32,
+        "height": 32
+      },
+      {
+        "index": 5,
+        "slug": "star",
+        "glyph": "★",
+        "token": "brand.brass",
+        "hex": "#C8A86B",
+        "glyphHex": "#FFFFFF",
+        "meaning": "Featured / favorite / starred",
+        "x": 160,
+        "y": 0,
+        "width": 32,
+        "height": 32
+      }
+    ]
+  },
+  "poses": [
+    {
+      "slug": "typing",
+      "row": 0,
+      "status": "Running",
+      "frameCount": 8,
+      "frameDurationMs": 125,
+      "fps": 8.0,
+      "lumaScale": 1.0,
+      "expressions": [
+        "o w o",
+        "◔ w ◔",
+        "- w -"
+      ],
+      "badge": null,
+      "dx": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "dy": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "slug": "waving",
+      "row": 1,
+      "status": "NeedsAttention",
+      "frameCount": 8,
+      "frameDurationMs": 125,
+      "fps": 8.0,
+      "lumaScale": 1.0,
+      "expressions": [
+        "^ w ^"
+      ],
+      "badge": "!",
+      "dx": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "dy": [
+        0,
+        -1,
+        -2,
+        -1,
+        0,
+        -1,
+        -2,
+        -1
+      ]
+    },
+    {
+      "slug": "snoozing",
+      "row": 2,
+      "status": "Stopped",
+      "frameCount": 8,
+      "frameDurationMs": 500,
+      "fps": 2.0,
+      "lumaScale": 0.62,
+      "expressions": [
+        "u _ u",
+        "- _ -"
+      ],
+      "badge": "z",
+      "dx": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "dy": [
+        0,
+        0,
+        0,
+        0,
+        1,
+        1,
+        1,
+        0
+      ]
+    },
+    {
+      "slug": "alarmed",
+      "row": 3,
+      "status": "Error",
+      "frameCount": 8,
+      "frameDurationMs": 110,
+      "fps": 9.09,
+      "lumaScale": 1.0,
+      "expressions": [
+        "! w !",
+        "> w <"
+      ],
+      "badge": "?",
+      "dx": [
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        1,
+        -1,
+        1
+      ],
+      "dy": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  ],
+  "characters": [
+    {
+      "index": 0,
+      "slug": "pincer",
+      "label": "Pincer",
+      "archetype": "Chunky blocky pixel crab with raised claws and 4 little legs",
+      "faceExpression": "o w o",
+      "colorToken": "states.alert",
+      "colorHex": "#FF6A5C",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.alert": "#FF6A5C",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Snipping/raising claws and 4 scuttling pixel legs",
+      "stripPath": "strips/pincer.png",
+      "svgPath": "svg/pincer.svg",
+      "sheetRowOffset": 0,
+      "sheetYOffsetPx": 0
+    },
+    {
+      "index": 1,
+      "slug": "owo_bot",
+      "label": "Owo",
+      "archetype": "Chunky blocky pixel invader-bot with 2 short top antenna nubs",
+      "faceExpression": "O w O",
+      "colorToken": "brand.starlight",
+      "colorHex": "#8DB4FF",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "brand.starlight": "#8DB4FF",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Wiggling antenna nubs and alternating stubby feet",
+      "stripPath": "strips/owo_bot.png",
+      "svgPath": "svg/owo_bot.svg",
+      "sheetRowOffset": 4,
+      "sheetYOffsetPx": 256
+    },
+    {
+      "index": 2,
+      "slug": "neko",
+      "label": "Neko",
+      "archetype": "Chunky blocky pixel cat-critter with triangle ears and side tail",
+      "faceExpression": "o w o",
+      "colorToken": "states.idle",
+      "colorHex": "#7C5CFF",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.idle": "#7C5CFF",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Alternating pixel cat-ear twitch and wagging side tail",
+      "stripPath": "strips/neko.png",
+      "svgPath": "svg/neko.svg",
+      "sheetRowOffset": 8,
+      "sheetYOffsetPx": 512
+    },
+    {
+      "index": 3,
+      "slug": "clack",
+      "label": "Clack",
+      "archetype": "Chunky blocky trapezoid keycap-critter with top switch-stem nub",
+      "faceExpression": "• w •",
+      "colorToken": "brand.brass",
+      "colorHex": "#C8A86B",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "brand.brass": "#C8A86B",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Keypress bounce and wiggling switch-stem nub",
+      "stripPath": "strips/clack.png",
+      "svgPath": "svg/clack.svg",
+      "sheetRowOffset": 12,
+      "sheetYOffsetPx": 768
+    },
+    {
+      "index": 4,
+      "slug": "pip",
+      "label": "Pip",
+      "archetype": "Chunky rounded pixel blob/frog-bot with tiny nub arms",
+      "faceExpression": "o ᴗ o",
+      "colorToken": "states.happy",
+      "colorHex": "#56D364",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.happy": "#56D364",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Bouncing nub arms and alternating stubby frog feet",
+      "stripPath": "strips/pip.png",
+      "svgPath": "svg/pip.svg",
+      "sheetRowOffset": 16,
+      "sheetYOffsetPx": 1024
+    },
+    {
+      "index": 5,
+      "slug": "hex",
+      "label": "Hex",
+      "archetype": "Chunky blocky hexagonal chip-critter with 2 feelers and 3 pin-feet",
+      "faceExpression": "▪ w ▪",
+      "colorToken": "states.thinking",
+      "colorHex": "#39C5CF",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.thinking": "#39C5CF",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Wiggling feelers and 3 marching IC pin-feet",
+      "stripPath": "strips/hex.png",
+      "svgPath": "svg/hex.svg",
+      "sheetRowOffset": 20,
+      "sheetYOffsetPx": 1280
+    },
+    {
+      "index": 6,
+      "slug": "spark",
+      "label": "Spark",
+      "archetype": "Chunky blocky axolotl/star-tuft critter with side frills",
+      "faceExpression": "o w o",
+      "colorToken": "states.working",
+      "colorHex": "#E3B341",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.working": "#E3B341",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Fluttering axolotl side frills and alternating stubby feet",
+      "stripPath": "strips/spark.png",
+      "svgPath": "svg/spark.svg",
+      "sheetRowOffset": 24,
+      "sheetYOffsetPx": 1536
+    },
+    {
+      "index": 7,
+      "slug": "wisp",
+      "label": "Wisp",
+      "archetype": "Chunky blocky pixel ghost with 3-bump wavy bottom hem",
+      "faceExpression": "o ◡ o",
+      "colorToken": "brand.keycapGray",
+      "colorHex": "#949494",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "brand.keycapGray": "#949494",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Rippling 3-bump bottom hem and gentle float",
+      "stripPath": "strips/wisp.png",
+      "svgPath": "svg/wisp.svg",
+      "sheetRowOffset": 28,
+      "sheetYOffsetPx": 1792
+    },
+    {
+      "index": 8,
+      "slug": "hoot",
+      "label": "Hoot",
+      "archetype": "Chunky blocky pixel owl with twin ear-tufts, flapping side wings and 2 talon-feet",
+      "faceExpression": "O ◡ O",
+      "colorToken": "brand.brass",
+      "colorHex": "#C8A86B",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "brand.brass": "#C8A86B",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Flapping side wings, ear-tuft perk and alternating 2-toed talon-feet",
+      "stripPath": "strips/hoot.png",
+      "svgPath": "svg/hoot.svg",
+      "sheetRowOffset": 32,
+      "sheetYOffsetPx": 2048
+    },
+    {
+      "index": 9,
+      "slug": "squid",
+      "label": "Squid",
+      "archetype": "Chunky blocky pixel squid/octo with domed mantle, tiny side fins and 4 wiggly tentacles",
+      "faceExpression": "o w o",
+      "colorToken": "states.thinking",
+      "colorHex": "#39C5CF",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.thinking": "#39C5CF",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Wiggling 4-tentacle wave and bobbing side mantle fins",
+      "stripPath": "strips/squid.png",
+      "svgPath": "svg/squid.svg",
+      "sheetRowOffset": 36,
+      "sheetYOffsetPx": 2304
+    },
+    {
+      "index": 10,
+      "slug": "sprout",
+      "label": "Sprout",
+      "archetype": "Chunky blocky pixel seedling/radish critter with 2-leaf bouncing top sprout and 2 stubby feet",
+      "faceExpression": "• ᴗ •",
+      "colorToken": "states.happy",
+      "colorHex": "#56D364",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.happy": "#56D364",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Perking 2-leaf top sprout bounce and alternating stubby feet",
+      "stripPath": "strips/sprout.png",
+      "svgPath": "svg/sprout.svg",
+      "sheetRowOffset": 40,
+      "sheetYOffsetPx": 2560
+    },
+    {
+      "index": 11,
+      "slug": "byte",
+      "label": "Byte",
+      "archetype": "Chunky blocky pixel mini-dino/chomper with dorsal spikes, tiny tail and 2 stomping feet",
+      "faceExpression": "O w O",
+      "colorToken": "states.alert",
+      "colorHex": "#FF6A5C",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.alert": "#FF6A5C",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Bristling dorsal spikes, wagging dino tail and 2 wide stomping feet",
+      "stripPath": "strips/byte.png",
+      "svgPath": "svg/byte.svg",
+      "sheetRowOffset": 44,
+      "sheetYOffsetPx": 2816
+    },
+    {
+      "index": 12,
+      "slug": "moth",
+      "label": "Moth",
+      "archetype": "Chunky blocky pixel moth/bat critter with feathery twin antennae and wide flapping wings",
+      "faceExpression": "o w o",
+      "colorToken": "states.idle",
+      "colorHex": "#7C5CFF",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.idle": "#7C5CFF",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Wide scalloped pixel wing beats and gentle airborne flutter",
+      "stripPath": "strips/moth.png",
+      "svgPath": "svg/moth.svg",
+      "sheetRowOffset": 48,
+      "sheetYOffsetPx": 3072
+    },
+    {
+      "index": 13,
+      "slug": "bolt",
+      "label": "Bolt",
+      "archetype": "Chunky blocky pixel zap-fox with tall pointed ears, lightning tail and 2 quick feet",
+      "faceExpression": "o w o",
+      "colorToken": "states.working",
+      "colorHex": "#E3B341",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "states.working": "#E3B341",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Buzzing zigzag lightning tail, ear twitch and snappy alternating fox feet",
+      "stripPath": "strips/bolt.png",
+      "svgPath": "svg/bolt.svg",
+      "sheetRowOffset": 52,
+      "sheetYOffsetPx": 3328
+    },
+    {
+      "index": 14,
+      "slug": "shell",
+      "label": "Shell",
+      "archetype": "Chunky blocky pixel turtle/shell-bot with ridged dome shell and 3 stubby feet",
+      "faceExpression": "• ◡ •",
+      "colorToken": "brand.starlight",
+      "colorHex": "#8DB4FF",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "brand.starlight": "#8DB4FF",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Marching 3 stubby turtle feet that retract into the ridged dome shell while snoozing",
+      "stripPath": "strips/shell.png",
+      "svgPath": "svg/shell.svg",
+      "sheetRowOffset": 56,
+      "sheetYOffsetPx": 3584
+    },
+    {
+      "index": 15,
+      "slug": "cloud",
+      "label": "Cloud",
+      "archetype": "Chunky blocky pixel cumulus/puff critter with puffy 3-lobe cloud crown and floating rain-drop feet",
+      "faceExpression": "o ᴗ o",
+      "colorToken": "brand.keycapGray",
+      "colorHex": "#949494",
+      "accentHex": "#FFFFFF",
+      "paletteTokens": {
+        "brand.keycapGray": "#949494",
+        "accent.white": "#FFFFFF"
+      },
+      "signatureAnimation": "Gentle cumulus float and pattering floating rain-drop feet",
+      "stripPath": "strips/cloud.png",
+      "svgPath": "svg/cloud.svg",
+      "sheetRowOffset": 60,
+      "sheetYOffsetPx": 3840
+    }
+  ]
+}

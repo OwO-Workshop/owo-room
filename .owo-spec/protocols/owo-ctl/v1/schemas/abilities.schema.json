@@ -1,0 +1,155 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/abilities.schema.json",
+  "title": "owo-ctl/v1 Ability Manifest & abilities.get",
+  "description": "Schemas for product Ability Manifests (commands, events, surfaces) and abilities.get discovery requests/responses.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["commands", "events", "surfaces"],
+  "properties": {
+    "commands": {
+      "type": "array",
+      "maxItems": 256,
+      "items": { "$ref": "#/$defs/commandAbility" }
+    },
+    "events": {
+      "type": "array",
+      "maxItems": 128,
+      "items": { "$ref": "#/$defs/eventAbility" }
+    },
+    "surfaces": {
+      "type": "array",
+      "maxItems": 64,
+      "items": { "$ref": "#/$defs/surfaceAbility" }
+    }
+  },
+  "$defs": {
+    "serviceId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"
+    },
+    "surfaceId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Open-world UI surface identifier (built-ins config/install/approve or any verified component surface)."
+    },
+    "riskTier": {
+      "type": "string",
+      "enum": ["read_only", "write", "privileged", "physical"]
+    },
+    "commandAbility": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["name", "description", "input_schema", "output_schema", "risk_tier", "requires_approval"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.[a-z][a-z0-9_]{0,63}$",
+          "description": "Namespaced command name (<service_id>.<action>)."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "input_schema": {
+          "type": "object",
+          "description": "JSON Schema Draft 2020-12 describing command arguments (used by `owo <service> <action>` for deterministic `--kebab-case` flag mapping and generated `--help`, and by `owo mcp` tool schemas)."
+        },
+        "output_schema": {
+          "type": "object",
+          "description": "JSON Schema Draft 2020-12 describing command result."
+        },
+        "risk_tier": { "$ref": "#/$defs/riskTier" },
+        "requires_approval": {
+          "type": "boolean",
+          "description": "Advisory UI metadata indicating a mutating or high-impact command (e.g., for badges or opt-in policy presets). Does NOT force prompts or override mcp-policy.toml (which defaults to 'allow')."
+        }
+      }
+    },
+    "eventAbility": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["topic", "description"],
+      "properties": {
+        "topic": { "$ref": "event.schema.json#/$defs/eventTopic" },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "payload_schema": {
+          "type": "object",
+          "description": "Optional Draft 2020-12 schema for metadata-only event payload (<= 4 KiB)."
+        }
+      }
+    },
+    "surfaceAbility": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["surface", "title", "description"],
+      "properties": {
+        "surface": { "$ref": "#/$defs/surfaceId" },
+        "path": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$",
+          "maxLength": 64
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "abilitiesGetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": { "$ref": "#/$defs/serviceId" },
+        "include_offline": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "productAbilitiesRecord": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["service_id", "version", "online", "capabilities", "abilities"],
+      "properties": {
+        "service_id": { "$ref": "#/$defs/serviceId" },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "online": { "type": "boolean" },
+        "pid": { "type": "integer", "minimum": 1 },
+        "protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "negotiated_protocol_version": { "$ref": "hello.schema.json#/$defs/semverOrLegacy" },
+        "transport": { "$ref": "hello.schema.json#/$defs/protocolTransport" },
+        "protocol_compat": { "$ref": "hello.schema.json#/$defs/protocolCompat" },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "hello.schema.json#/$defs/capability" }
+        },
+        "abilities": { "$ref": "#" }
+      }
+    },
+    "abilitiesGetResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["products"],
+      "properties": {
+        "products": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/productAbilitiesRecord" }
+        }
+      }
+    }
+  }
+}
