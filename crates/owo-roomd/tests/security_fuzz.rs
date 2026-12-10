@@ -1,15 +1,17 @@
-//! Tier 4 Pre-Release Adversarial Security Fuzzing (`[ROOM-15]`) for Phase 1–2 (`v0.1.0`).
+//! Tier 4 Pre-Release Adversarial Security Fuzzing (`[ROOM-15]` + `[ROOM-13]`) for Phase 1–3.
 //!
-//! Validates all Phase 1–2 threat classes upfront before tagging `v0.1.0`:
+//! Validates all Phase 1–3 threat classes:
 //! - **Class 1:** Token brute-force, HTTP `429` rate limiting, constant-time token comparison,
 //!   and zero secret leaks in logs / `Debug` / `Display` / HTTP / WS / `apr_<hex>.json`.
 //! - **Class 2:** 200-peer knocking lobby flood & bounded memory/slot enforcement
 //!   (`MAX_LOBBY_WAITERS = 16`, `MAX_CONCURRENT_SOCKETS = 32`, `MAX_TRACKED_IPS = 4096`).
+//! - **Class 3:** Raw WSS `watch`-mode stdin injection & `upgrade_to_drive` spoofing
+//!   (`0` bytes reach PTY master fd, WS close `1008` after 3 violations).
+//! - **Class 4:** Unauthorized `session_id` probing matrix (existing ungranted, nonexistent,
+//!   boundary `0`/`u64::MAX`/negative/non-numeric -> byte-identical HTTP `403 Forbidden`).
 //! - **Class 5:** `Host` / `Origin` / open-redirect / CSWSH header injection rejected fail-closed.
 //! - **Pillar 5 & `#fragment` Checks:** Approval replay, approval payload/token tampering,
 //!   anti-self-approval, TTL expiry, and `#fragment` secret leak checks.
-//!
-//! (Phase 3 Classes 3 & 4 for PTY stdin injection and `session_id` probing are added in `#13`.)
 //!
 //! Reproduce any failure deterministically with:
 //! `OWO_FUZZ_SEED=0x<hex> cargo test -p owo-roomd --test security_fuzz <test> -- --nocapture`
@@ -17,15 +19,21 @@
 use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::num::NonZeroU64;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, StreamExt};
+use owo_ctl::PeerAuthPolicy;
 use owo_room_core::approval::{
     ACTION_ADMIT_PEER, AdmitApprovalStore, AdmitPeerPayload, ApprovalCardMetadata, ApprovalError,
-    ApprovalToken, DEFAULT_APPROVAL_TTL, canonicalize_json,
+    ApprovalId, ApprovalToken, DEFAULT_APPROVAL_TTL, canonicalize_json,
 };
 use owo_room_core::config::IngressMode;
 use owo_room_core::peer::{DisplayName, MAX_LOBBY_WAITERS, PeerId, SessionToken};
@@ -41,9 +49,15 @@ use owo_room_server::rate_limit::{
 use owo_room_server::signaling::{
     ClientMessage, PeerSink, ServerMessage, WS_CLOSE_CAPACITY, WS_CLOSE_UNAUTHORIZED,
 };
-use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use owo_roomd::kill_switch::KillSwitch;
+use owo_roomd::pty_bridge::{
+    PEER_ID_HEADER, PtyBridgeState, UNIFORM_FORBIDDEN_BODY, WS_CLOSE_POLICY_VIOLATION,
+    build_pty_router,
+};
+use owo_roomd::pty_grants::{PtyGrantRequest, PtyGrantStore, PtyMode};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
 use tokio_tungstenite::tungstenite::Message as ClientMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -1046,5 +1060,408 @@ fn fuzz_pillar5_approval_replay_tampering_and_fragment_leak_checks() -> TestResu
         let _ = decode_invite_url(&format!("{INVITE_URL_PREFIX}{s}#{s}"));
     }
 
+    Ok(())
+}
+
+// ============================================================================
+// Class 3: Phase 3 Raw WSS `watch`-Mode Stdin Injection & `upgrade_to_drive`
+//          Spoofing (`0` bytes reach PTY master fd, WS close `1008` after 3)
+// ============================================================================
+
+struct FuzzPtyPair {
+    master: OwnedFd,
+    _slave: OwnedFd,
+}
+
+impl FuzzPtyPair {
+    fn open(cols: u16, rows: u16) -> Result<Self, std::io::Error> {
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let mut ws = libc::winsize {
+            ws_row: rows,
+            ws_col: cols,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `openpty` initializes `master_fd` and `slave_fd` on return code 0 using `ws`.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut ws,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `master_fd` and `slave_fd` are newly allocated valid FDs from `openpty`.
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        Ok(Self {
+            master,
+            _slave: slave,
+        })
+    }
+
+    fn get_winsize(&self) -> Result<(u16, u16), std::io::Error> {
+        // SAFETY: `libc::winsize` is a plain scalar struct; all-zero bytes is valid.
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        // SAFETY: `master` is a valid PTY FD and `ws` is a valid mutable `libc::winsize`.
+        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok((ws.ws_col, ws.ws_row))
+    }
+}
+
+async fn spawn_fuzz_mux_server(
+    sock_path: &Path,
+    pty: Arc<FuzzPtyPair>,
+    received_stdin_bytes: Arc<AtomicUsize>,
+) -> Result<tokio::task::JoinHandle<()>, Box<dyn std::error::Error + Send + Sync>> {
+    let listener = UnixListener::bind(sock_path)?;
+    fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
+    let task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let pty_ref = Arc::clone(&pty);
+            let stdin_counter = Arc::clone(&received_stdin_bytes);
+            tokio::spawn(async move {
+                let (read_half, mut write_half) = stream.into_split();
+                let mut reader = BufReader::new(read_half);
+                let mut first_line = String::new();
+                if reader.read_line(&mut first_line).await.unwrap_or(0) == 0 {
+                    return;
+                }
+                let (cols, rows) = pty_ref.get_winsize().unwrap_or((120, 36));
+                let init_resize =
+                    format!("{{\"type\":\"resize\",\"cols\":{cols},\"rows\":{rows}}}\n");
+                if write_half.write_all(init_resize.as_bytes()).await.is_err() {
+                    return;
+                }
+                let _ = write_half.flush().await;
+
+                let mut line_buf = String::new();
+                loop {
+                    line_buf.clear();
+                    match reader.read_line(&mut line_buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let Ok(val) = serde_json::from_str::<Value>(line_buf.trim()) else {
+                                continue;
+                            };
+                            if val.get("type").and_then(Value::as_str) == Some("stdin")
+                                && let Some(b64) = val.get("data").and_then(Value::as_str)
+                                && let Ok(bytes) = BASE64_STANDARD.decode(b64.as_bytes())
+                            {
+                                stdin_counter.fetch_add(bytes.len(), Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(task)
+}
+
+async fn spawn_fuzz_pty_bridge(
+    state: PtyBridgeState,
+) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), Box<dyn std::error::Error + Send + Sync>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let router = build_pty_router(state);
+    let task = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    Ok((addr, task))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fuzz_class3_watch_mode_stdin_injection_and_upgrade_spoof() -> TestResult {
+    let mut rng = FuzzRng::from_env()?;
+    let seed = rng.seed();
+    let test_name = "fuzz_class3_watch_mode_stdin_injection_and_upgrade_spoof";
+
+    let tmp = FuzzTempDir::new("c3")?;
+    let mux_sock = tmp.path().join("mux.sock");
+    let pty = Arc::new(FuzzPtyPair::open(120, 36)?);
+    let received_stdin_bytes = Arc::new(AtomicUsize::new(0));
+    let mux_task = spawn_fuzz_mux_server(
+        &mux_sock,
+        Arc::clone(&pty),
+        Arc::clone(&received_stdin_bytes),
+    )
+    .await?;
+
+    let grants = Arc::new(PtyGrantStore::new());
+    let kill_switch = Arc::new(KillSwitch::new());
+    let state = PtyBridgeState::new(
+        Arc::clone(&grants),
+        Arc::clone(&kill_switch),
+        None,
+        mux_sock,
+    )
+    .with_mux_peer_policy(PeerAuthPolicy::default());
+    let (addr, server_task) = spawn_fuzz_pty_bridge(state).await?;
+
+    let session_id = NonZeroU64::new(42).ok_or("non-zero session id")?;
+
+    for round in 0..6usize {
+        let peer_id = format!("watch-attacker-{round}");
+        let approval_id = ApprovalId::generate()?;
+        let _grant = grants.issue_grant(
+            PtyGrantRequest {
+                peer_id: peer_id.clone(),
+                mux_session_id: session_id,
+                mode: PtyMode::Watch,
+                approval_id,
+                ttl: Duration::from_secs(60),
+                peer_label: None,
+            },
+            Instant::now(),
+        )?;
+
+        let mut req = format!("ws://{addr}/ws/pty/{}", session_id.get()).into_client_request()?;
+        req.headers_mut()
+            .insert(PEER_ID_HEADER, HeaderValue::from_str(&peer_id)?);
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await?;
+
+        // Drain initial authoritative resize frame.
+        let init = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await?
+            .ok_or("missing initial resize frame")??;
+        let init_text = init.into_text()?;
+        assert!(
+            init_text.contains("\"type\":\"resize\""),
+            "{}",
+            repro(
+                seed,
+                test_name,
+                &format!("expected initial resize frame, got {init_text}")
+            )
+        );
+
+        // Spoof upgrade_to_drive and peer resize before injecting 3 raw stdin payloads.
+        ws.send(ClientMsg::Text(r#"{"type":"upgrade_to_drive"}"#.into()))
+            .await?;
+        ws.send(ClientMsg::Text(
+            r#"{"type":"resize","cols":10,"rows":5}"#.into(),
+        ))
+        .await?;
+
+        for attempt in 0..3usize {
+            let payload_len = 8 + rng.range(48);
+            let mut raw_bytes = vec![0u8; payload_len];
+            for b in &mut raw_bytes {
+                *b = (rng.next_u64() & 0xff) as u8;
+            }
+            if (round + attempt).is_multiple_of(2) {
+                let b64 = BASE64_STANDARD.encode(&raw_bytes);
+                ws.send(ClientMsg::Text(
+                    json!({ "type": "stdin", "data": b64 }).to_string().into(),
+                ))
+                .await?;
+            } else {
+                ws.send(ClientMsg::Binary(raw_bytes.into())).await?;
+            }
+        }
+
+        // Wait for server-initiated WebSocket Close 1008 (Policy Violation).
+        let mut saw_1008 = false;
+        for _ in 0..16usize {
+            match tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+                Ok(Some(Ok(ClientMsg::Close(Some(frame))))) => {
+                    assert_eq!(
+                        u16::from(frame.code),
+                        WS_CLOSE_POLICY_VIOLATION,
+                        "{}",
+                        repro(
+                            seed,
+                            test_name,
+                            &format!("round {round}: expected close 1008, got {:?}", frame.code)
+                        )
+                    );
+                    saw_1008 = true;
+                    break;
+                }
+                Ok(Some(Ok(_))) => continue,
+                _ => break,
+            }
+        }
+        assert!(
+            saw_1008,
+            "{}",
+            repro(
+                seed,
+                test_name,
+                &format!(
+                    "round {round}: server did not close with 1008 after 3 watch-mode stdin violations"
+                )
+            )
+        );
+    }
+
+    assert_eq!(
+        received_stdin_bytes.load(Ordering::SeqCst),
+        0,
+        "{}",
+        repro(
+            seed,
+            test_name,
+            "watch-mode stdin injection leaked bytes to PTY master / mux socket"
+        )
+    );
+    assert_eq!(
+        pty.get_winsize()?,
+        (120, 36),
+        "{}",
+        repro(
+            seed,
+            test_name,
+            "peer resize spoof mutated host PTY geometry"
+        )
+    );
+
+    server_task.abort();
+    mux_task.abort();
+    Ok(())
+}
+
+// ============================================================================
+// Class 4: Phase 3 Unauthorized `session_id` Probing Matrix (Uniform 403)
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fuzz_class4_unauthorized_session_id_probing_matrix() -> TestResult {
+    let mut rng = FuzzRng::from_env()?;
+    let seed = rng.seed();
+    let test_name = "fuzz_class4_unauthorized_session_id_probing_matrix";
+
+    let tmp = FuzzTempDir::new("c4")?;
+    let mux_sock = tmp.path().join("mux.sock");
+    let grants = Arc::new(PtyGrantStore::new());
+    let kill_switch = Arc::new(KillSwitch::new());
+
+    // Grant session 42 ONLY to `peer-authorized`; session 99 is ungranted; others nonexistent.
+    let granted_session = NonZeroU64::new(42).ok_or("non-zero session id")?;
+    let _grant = grants.issue_grant(
+        PtyGrantRequest {
+            peer_id: "peer-authorized".to_owned(),
+            mux_session_id: granted_session,
+            mode: PtyMode::Watch,
+            approval_id: ApprovalId::generate()?,
+            ttl: Duration::from_secs(60),
+            peer_label: None,
+        },
+        Instant::now(),
+    )?;
+
+    let state = PtyBridgeState::new(
+        Arc::clone(&grants),
+        Arc::clone(&kill_switch),
+        None,
+        mux_sock,
+    )
+    .with_mux_peer_policy(PeerAuthPolicy::default());
+    let (addr, server_task) = spawn_fuzz_pty_bridge(state).await?;
+
+    let mut probes: Vec<String> = vec![
+        "42".to_owned(),
+        "99".to_owned(),
+        "0".to_owned(),
+        "1".to_owned(),
+        u64::MAX.to_string(),
+        "18446744073709551616".to_owned(),
+        "-1".to_owned(),
+        "-999999".to_owned(),
+        "abc".to_owned(),
+        "42abc".to_owned(),
+        "0x2a".to_owned(),
+        "null".to_owned(),
+        "%2e%2e".to_owned(),
+    ];
+    for _ in 0..32usize {
+        let random_id = (rng.next_u64() | 1).to_string();
+        probes.push(random_id);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ProbeSignature {
+        status: u16,
+        body: String,
+        content_type: Option<String>,
+        cache_control: Option<String>,
+        content_length: Option<String>,
+    }
+
+    let mut baseline: Option<ProbeSignature> = None;
+
+    for probe_id in &probes {
+        for peer_header in [Some("peer-attacker"), Some("peer-other"), None] {
+            let auth_line = match peer_header {
+                Some(peer) => format!("{PEER_ID_HEADER}: {peer}\r\n"),
+                None => String::new(),
+            };
+            let req = format!(
+                "GET /ws/pty/{probe_id} HTTP/1.1\r\nHost: {addr}\r\n{auth_line}Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            );
+            let resp = send_raw_http(addr, &req).await?;
+            assert_eq!(
+                resp.status,
+                403,
+                "{}",
+                repro(
+                    seed,
+                    test_name,
+                    &format!(
+                        "probe {probe_id:?} (peer={peer_header:?}) returned status {}",
+                        resp.status
+                    )
+                )
+            );
+            assert_eq!(
+                resp.body,
+                UNIFORM_FORBIDDEN_BODY,
+                "{}",
+                repro(
+                    seed,
+                    test_name,
+                    &format!(
+                        "probe {probe_id:?} returned non-uniform body {:?}",
+                        resp.body
+                    )
+                )
+            );
+
+            let sig = ProbeSignature {
+                status: resp.status,
+                body: resp.body.clone(),
+                content_type: resp.headers.get("content-type").cloned(),
+                cache_control: resp.headers.get("cache-control").cloned(),
+                content_length: resp.headers.get("content-length").cloned(),
+            };
+            if let Some(ref expected) = baseline {
+                assert_eq!(
+                    &sig,
+                    expected,
+                    "{}",
+                    repro(
+                        seed,
+                        test_name,
+                        &format!(
+                            "existence oracle detected for probe {probe_id:?}: {sig:?} != {expected:?}"
+                        )
+                    )
+                );
+            } else {
+                baseline = Some(sig);
+            }
+        }
+    }
+
+    server_task.abort();
     Ok(())
 }

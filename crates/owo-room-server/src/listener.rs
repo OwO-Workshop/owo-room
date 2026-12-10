@@ -41,8 +41,12 @@ use crate::rate_limit::{
 };
 use crate::signaling::{IceServer, SignalingHub, resolve_ice_servers, run_signaling_session};
 
-/// Strict Content-Security-Policy for the ephemeral guest WebRTC SPA.
+/// Strict Content-Security-Policy for non-entry guest routes and assets.
 pub const GUEST_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+
+/// Isolated Content-Security-Policy strictly for `/r/{id}` allowing local `ghostty-web` WASM.
+/// Never relaxes `owo ui room` (local control-plane retains strict zero-WASM CSP).
+pub const GUEST_ROOM_ENTRY_CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
 
 /// Strict Permissions-Policy for the ephemeral guest WebRTC SPA.
 pub const GUEST_PERMISSIONS_POLICY_HEADER: &str =
@@ -521,7 +525,12 @@ async fn rate_limit_and_headers_middleware(
 
     let path = req.uri().path().to_owned();
     let mut response = next.run(req).await;
-    apply_security_headers(response.headers_mut(), is_sensitive_route(&path));
+    let csp = if path.starts_with("/r/") && response.status() == StatusCode::OK {
+        GUEST_ROOM_ENTRY_CSP_HEADER
+    } else {
+        GUEST_CSP_HEADER
+    };
+    apply_security_headers_with_csp(response.headers_mut(), csp, is_sensitive_route(&path));
     // Dropping `permit_slot` releases the socket slot unless `/ws` took ownership.
     drop(permit_slot);
     response
@@ -547,9 +556,13 @@ fn too_many_requests_response(wait: Duration) -> Response {
 }
 
 fn apply_security_headers(headers: &mut HeaderMap, no_store: bool) {
+    apply_security_headers_with_csp(headers, GUEST_CSP_HEADER, no_store);
+}
+
+fn apply_security_headers_with_csp(headers: &mut HeaderMap, csp: &'static str, no_store: bool) {
     headers.insert(
         HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(GUEST_CSP_HEADER),
+        HeaderValue::from_static(csp),
     );
     headers.insert(
         HeaderName::from_static("referrer-policy"),
@@ -617,6 +630,8 @@ fn mime_for_path(path: &str) -> &'static str {
         "application/javascript; charset=utf-8"
     } else if path.ends_with(".css") {
         "text/css; charset=utf-8"
+    } else if path.ends_with(".wasm") {
+        "application/wasm"
     } else if path.ends_with(".woff2") {
         "font/woff2"
     } else if path.ends_with(".svg") {

@@ -11,8 +11,12 @@
 use owo_room_core::token::RoomId;
 use rust_embed::Embed;
 
-/// Strict self-only Content-Security-Policy for the guest WebRTC Call SPA.
+/// Strict self-only Content-Security-Policy for non-entry guest routes and assets.
 pub const SPA_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+
+/// Isolated Content-Security-Policy strictly for `/r/<id>` allowing local `ghostty-web` WASM.
+/// Never applied to `owo ui room` (local control-plane retains strict zero-WASM CSP).
+pub const SPA_ROOM_ENTRY_CSP_HEADER: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
 
 /// Strict Permissions-Policy limiting camera/mic/display-capture strictly to `'self'`.
 pub const SPA_PERMISSIONS_POLICY_HEADER: &str =
@@ -40,8 +44,15 @@ pub struct SpaResponse {
 /// Returns the mandatory security headers for every SPA and static asset response.
 #[must_use]
 pub fn security_headers(no_store: bool) -> Vec<(&'static str, &'static str)> {
+    security_headers_with_csp(SPA_CSP_HEADER, no_store)
+}
+
+fn security_headers_with_csp(
+    csp: &'static str,
+    no_store: bool,
+) -> Vec<(&'static str, &'static str)> {
     let mut headers = vec![
-        ("content-security-policy", SPA_CSP_HEADER),
+        ("content-security-policy", csp),
         ("x-content-type-options", SPA_CONTENT_TYPE_OPTIONS_HEADER),
         ("referrer-policy", SPA_REFERRER_POLICY_HEADER),
         ("permissions-policy", SPA_PERMISSIONS_POLICY_HEADER),
@@ -61,7 +72,7 @@ pub fn serve_room_entry(requested_id: &str, active_room_id: RoomId) -> SpaRespon
     if parsed != active_room_id {
         return not_found_response(true);
     }
-    serve_embedded_path("index.html", true)
+    serve_embedded_path_with_csp("index.html", SPA_ROOM_ENTRY_CSP_HEADER, true)
 }
 
 /// Serves `/assets/<path>` with fail-closed path traversal validation.
@@ -92,6 +103,8 @@ pub fn mime_for_path(path: &str) -> &'static str {
         "application/javascript; charset=utf-8"
     } else if path.ends_with(".css") {
         "text/css; charset=utf-8"
+    } else if path.ends_with(".wasm") {
+        "application/wasm"
     } else if path.ends_with(".woff2") {
         "font/woff2"
     } else if path.ends_with(".svg") {
@@ -112,13 +125,17 @@ pub fn embedded_asset_paths() -> Vec<String> {
 }
 
 fn serve_embedded_path(path: &str, no_store: bool) -> SpaResponse {
+    serve_embedded_path_with_csp(path, SPA_CSP_HEADER, no_store)
+}
+
+fn serve_embedded_path_with_csp(path: &str, csp: &'static str, no_store: bool) -> SpaResponse {
     let Some(file) = CallSpaAssets::get(path) else {
         return not_found_response(no_store);
     };
     SpaResponse {
         status: 200,
         content_type: mime_for_path(path),
-        headers: security_headers(no_store),
+        headers: security_headers_with_csp(csp, no_store),
         body: file.data.into_owned(),
     }
 }
@@ -154,8 +171,10 @@ mod tests {
         assert_eq!(ok.content_type, "text/html; charset=utf-8");
         assert_eq!(
             header_value(&ok, "content-security-policy"),
-            Some(SPA_CSP_HEADER)
+            Some(SPA_ROOM_ENTRY_CSP_HEADER)
         );
+        assert!(SPA_ROOM_ENTRY_CSP_HEADER.contains("'wasm-unsafe-eval'"));
+        assert!(!SPA_CSP_HEADER.contains("wasm-unsafe-eval"));
         assert_eq!(header_value(&ok, "x-content-type-options"), Some("nosniff"));
         assert_eq!(header_value(&ok, "referrer-policy"), Some("no-referrer"));
         assert_eq!(
@@ -187,6 +206,19 @@ mod tests {
             ("mesh.js", "application/javascript; charset=utf-8"),
             ("sdp.js", "application/javascript; charset=utf-8"),
             ("media.js", "application/javascript; charset=utf-8"),
+            (
+                "terminal/backend.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                "terminal/usePtySocket.js",
+                "application/javascript; charset=utf-8",
+            ),
+            (
+                "terminal/TerminalCoWorkPane.js",
+                "application/javascript; charset=utf-8",
+            ),
+            ("terminal/ghostty-web.wasm", "application/wasm"),
             ("styles.css", "text/css; charset=utf-8"),
             ("vendor/tokens.css", "text/css; charset=utf-8"),
             ("vendor/themes.css", "text/css; charset=utf-8"),
@@ -228,12 +260,25 @@ mod tests {
     fn static_security_audit_forbids_inline_scripts_styles_xss_sinks_and_cdn_urls()
     -> Result<(), Box<dyn std::error::Error>> {
         assert!(!SPA_CSP_HEADER.contains("unsafe-inline"));
+        assert!(!SPA_CSP_HEADER.contains("wasm-unsafe-eval"));
         assert!(!SPA_CSP_HEADER.contains("wss:"));
         assert!(!SPA_CSP_HEADER.contains("ws:"));
         assert!(SPA_CSP_HEADER.contains("connect-src 'self'"));
+        assert!(!SPA_ROOM_ENTRY_CSP_HEADER.contains("unsafe-inline"));
+        assert!(SPA_ROOM_ENTRY_CSP_HEADER.contains("connect-src 'self'"));
 
         for path in embedded_asset_paths() {
             if path.ends_with(".woff2") || path.ends_with(".txt") {
+                continue;
+            }
+            if path.ends_with(".wasm") {
+                let resp = serve_asset(&path);
+                assert_eq!(resp.status, 200);
+                assert_eq!(resp.content_type, "application/wasm");
+                assert!(
+                    resp.body.starts_with(b"\0asm"),
+                    "{path} must be a valid WebAssembly binary"
+                );
                 continue;
             }
             let resp = serve_asset(&path);

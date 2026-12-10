@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Pre-release adversarial security fuzzing & deterministic simulation runner (`[ROOM-15]`).
+# Pre-release adversarial security fuzzing & deterministic simulation runner (`[ROOM-15]` + `[ROOM-13]`).
 # Compatible with macOS stock Bash 3.2.
 #
 # Usage:
@@ -55,7 +55,7 @@ trap 'rm -rf -- "$FUZZ_TMP_DIR"' EXIT
 
 LOG_FILE="${FUZZ_TMP_DIR}/fuzz-output.log"
 
-echo "==> [ROOM-15] Running Phase 1-2 adversarial security fuzzing (seed=${SEED})"
+echo "==> [ROOM-15/13] Running Phase 1-3 adversarial security fuzzing Classes 1-5 (seed=${SEED})"
 if ! OWO_FUZZ_SEED="$SEED" cargo test -p owo-roomd --test security_fuzz --locked -- --nocapture 2>&1 | tee "$LOG_FILE"; then
   echo "ERROR: security_fuzz failed (repro: OWO_FUZZ_SEED=${SEED} cargo test -p owo-roomd --test security_fuzz --locked -- --nocapture)" >&2
   exit 1
@@ -79,4 +79,4 @@ if grep -E "panicked at" "$LOG_FILE" >/dev/null 2>&1; then
   exit 1
 fi
 
-echo "==> All Phase 1-2 adversarial fuzzing & simulation checks passed (seed=${SEED})"
+echo "==> All Phase 1-3 adversarial fuzzing (Classes 1-5) & simulation checks passed (seed=${SEED})"
