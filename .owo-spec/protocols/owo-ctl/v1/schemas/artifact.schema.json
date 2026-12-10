@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/artifact.schema.json",
+  "title": "owo-ctl ArtifactRef Control-Plane Handle",
+  "description": "Typed control-plane metadata pointer to a local 0600/0700 artifact file, keeping bulk data off owod.sock (<= 256 KiB cap).",
+  "$ref": "#/$defs/artifactRef",
+  "$defs": {
+    "artifactId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "description": "Opaque artifact identifier (for example art_9f2a4c8e1b0d7f3a)."
+    },
+    "artifactPath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1024,
+      "pattern": "^(?!.*(?:^|/)\\.\\.(?:/|$))/[^\\u0000-\\u001f\\u007f]+$",
+      "description": "Validated absolute local path to a 0600/0700 artifact file (no NUL/control bytes, no '..' path traversal)."
+    },
+    "mimeType": {
+      "type": "string",
+      "pattern": "^[a-z0-9!#$&^_.+-]{1,64}/[a-z0-9!#$&^_.+-]{1,64}$",
+      "description": "Normalized MIME type (for example image/png, model/gltf-binary, application/octet-stream)."
+    },
+    "artifactRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["artifact_id", "path", "mime_type", "byte_len", "sha256"],
+      "properties": {
+        "artifact_id": { "$ref": "#/$defs/artifactId" },
+        "path": { "$ref": "#/$defs/artifactPath" },
+        "mime_type": { "$ref": "#/$defs/mimeType" },
+        "byte_len": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Exact byte length of the local artifact file."
+        },
+        "sha256": {
+          "$ref": "update.schema.json#/$defs/sha256Hex",
+          "description": "Lowercase 64-hex SHA-256 digest of the local artifact file."
+        },
+        "expires_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional UTC epoch millisecond expiry timestamp for ephemeral artifacts."
+        }
+      }
+    }
+  }
+}

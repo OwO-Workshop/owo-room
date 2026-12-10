@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/command.schema.json",
+  "title": "owo-ctl/v1 command.invoke Payloads",
+  "description": "Schemas for unified command.invoke requests and responses evaluated by opt-in mcp-policy.toml (default 'allow') and Pillar 5 Micro-Approval tokens when 'prompt-user' is configured.",
+  "oneOf": [
+    { "$ref": "#/$defs/commandInvokeParams" },
+    { "$ref": "#/$defs/commandInvokeResult" }
+  ],
+  "$defs": {
+    "commandInvokeParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "arguments"],
+      "properties": {
+        "command": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.[a-z][a-z0-9_]{0,63}$",
+          "description": "Namespaced target command (<service_id>.<action>, e.g. mux.open_session, speak.start_dictation)."
+        },
+        "arguments": {
+          "type": "object",
+          "description": "Command arguments matching the target command's Draft 2020-12 input_schema."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 30000,
+          "default": 2500
+        },
+        "approval_token": {
+          "type": "string",
+          "pattern": "^apr_[0-9a-f]{16,64}$",
+          "description": "Single-use Pillar 5 Micro-Approval token minted by owod after human confirmation."
+        }
+      }
+    },
+    "commandInvokeResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["command", "service_id", "output"],
+      "properties": {
+        "command": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.[a-z][a-z0-9_]{0,63}$"
+        },
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "duration_ms": { "type": "integer", "minimum": 0 },
+        "output": {
+          "type": "object",
+          "description": "Bounded JSON result matching the target command's Draft 2020-12 output_schema."
+        }
+      }
+    }
+  }
+}

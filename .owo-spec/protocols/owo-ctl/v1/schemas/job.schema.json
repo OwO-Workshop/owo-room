@@ -1,0 +1,101 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/job.schema.json",
+  "title": "owo-ctl Async Job Progress & Cancellation Payloads",
+  "description": "Schemas for job.status, job.cancel, and <service_id>.job.progress notifications for long-running product commands (> 30 s).",
+  "anyOf": [
+    { "$ref": "#/$defs/jobStatusParams" },
+    { "$ref": "#/$defs/jobStatusResult" },
+    { "$ref": "#/$defs/jobCancelParams" },
+    { "$ref": "#/$defs/jobCancelResult" },
+    { "$ref": "#/$defs/jobProgressParams" }
+  ],
+  "$defs": {
+    "jobId": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$",
+      "description": "Opaque service-scoped async job identifier (for example job_9f2a4c8e1b0d7f3a)."
+    },
+    "jobState": {
+      "type": "string",
+      "enum": ["queued", "running", "succeeded", "failed", "cancelled"],
+      "description": "Canonical lifecycle state of an asynchronous job."
+    },
+    "jobStatusParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "job_id"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "job_id": { "$ref": "#/$defs/jobId" }
+      }
+    },
+    "jobStatusResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["service_id", "job_id", "state"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "job_id": { "$ref": "#/$defs/jobId" },
+        "state": { "$ref": "#/$defs/jobState" },
+        "progress_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "result_ref": { "$ref": "artifact.schema.json#/$defs/artifactRef" },
+        "error": { "$ref": "error.schema.json" },
+        "updated_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "jobCancelParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "job_id"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "job_id": { "$ref": "#/$defs/jobId" }
+      }
+    },
+    "jobCancelResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["service_id", "job_id", "cancelled", "state"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "job_id": { "$ref": "#/$defs/jobId" },
+        "cancelled": { "type": "boolean" },
+        "state": { "$ref": "#/$defs/jobState" }
+      }
+    },
+    "jobProgressParams": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["job_id", "state"],
+      "properties": {
+        "job_id": { "$ref": "#/$defs/jobId" },
+        "state": { "$ref": "#/$defs/jobState" },
+        "progress_pct": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "result_ref": { "$ref": "artifact.schema.json#/$defs/artifactRef" },
+        "error": { "$ref": "error.schema.json" }
+      }
+    }
+  }
+}

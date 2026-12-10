@@ -1,0 +1,212 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/component-manifest.schema.json",
+  "title": "OwO Drop-In Component Manifest (owo-component.json)",
+  "description": "Self-describing drop-in component manifest (Contents/Resources/owo-component.json for signed .app casks; share/owo/components/<service_id>.json for libexec/ formulae) discovered by OwO Control (owo / owod) for dynamic CLI dispatch, One Master UI Shell mounting, MCP policy defaults, cold-start activation, and generic Tier-2 purge.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "service_id",
+    "display_name",
+    "binary_path",
+    "purge_metadata"
+  ],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Component manifest schema version. Must be 1."
+    },
+    "protocol_version": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Optional strict SemVer 2.0.0 owo-ctl wire protocol version supported by this component (e.g. '2.0.0') for offline fleet compatibility checks in owo doctor / owo status."
+    },
+    "min_protocol_version": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Optional minimum SemVer 2.0.0 owo-ctl wire protocol version accepted by this component."
+    },
+    "spec_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional owo-spec release tag or commit identifier this component was built against."
+    },
+    "service_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+      "description": "Canonical lowercase service identifier matching the component's owo-ctl/v1 namespace and <service_id>.toml overlay."
+    },
+    "display_name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Human-readable product name shown in OwO Control and the One Master UI Shell sidebar."
+    },
+    "binary_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "not": {
+        "pattern": "(^|/)\\.\\.(/|$)"
+      },
+      "description": "Path to the signed component executable inside the .app bundle or Homebrew libexec/ prefix. Must not contain '..' path traversal."
+    },
+    "direct_socket": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 103,
+      "not": {
+        "pattern": "(^|/)\\.\\.(/|$)"
+      },
+      "description": "Optional direct standalone AF_UNIX control socket path (<= 103 B SUN_LEN; e.g. ~/Library/Application Support/owo/<service_id>/control.sock). Must not contain '..' path traversal."
+    },
+    "config_file": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.toml$",
+      "description": "Optional per-product TOML config filename under ~/.config/owo/ (e.g. print.toml)."
+    },
+    "config_schema_path": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 512,
+      "not": {
+        "pattern": "(^|/)\\.\\.(/|$)"
+      },
+      "description": "Optional path to the component's Draft 2020-12 JSON Schema for validating config_file. Must not contain '..' path traversal."
+    },
+    "ui_surface": {
+      "$ref": "#/$defs/uiSurface"
+    },
+    "csp_opt_in": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "enum": ["wasm-unsafe-eval"]
+      },
+      "uniqueItems": true,
+      "maxItems": 1,
+      "default": [],
+      "description": "Optional scoped Content-Security-Policy directive opt-ins for the component's mounted `owo ui` surface. Strictly limited to 'wasm-unsafe-eval'; JS 'unsafe-eval' and 'unsafe-inline' are forbidden. Omitted or empty defaults to strict default-deny `script-src 'self'` (zero opt-in needed under OwO Mux Docked Metal Stage)."
+    },
+    "supports_mux_metal_stage": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, the component supports docking a native 120 Hz Metal viewport surface inside OwO Mux (Path B Mux Metal Stage) without WebView WASM or CSP relaxation."
+    },
+    "default_policy_tier": {
+      "$ref": "#/$defs/policyTier",
+      "default": "allow",
+      "description": "Optional default MCP capability tier for this component when not explicitly overridden in mcp-policy.toml. Defaults to 'allow' (start-free)."
+    },
+    "purge_metadata": {
+      "$ref": "#/$defs/purgeMetadata"
+    },
+    "cold_start": {
+      "$ref": "#/$defs/coldStart"
+    }
+  },
+  "$defs": {
+    "policyTier": {
+      "type": "string",
+      "enum": ["allow", "read-only", "prompt-user", "deny"],
+      "description": "Capability tier: 'allow' (default), 'read-only', 'prompt-user', or 'deny'."
+    },
+    "uiSurface": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["surface", "title", "description", "bundle_dir"],
+      "description": "Panel descriptor mounted into the One Master UI Shell (owo ui).",
+      "properties": {
+        "surface": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "Surface route slug addressable via `owo ui <surface>[/<path>]`."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Display title shown in the One Master UI Shell sidebar and panel header."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Short summary of the component UI surface."
+        },
+        "bundle_dir": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          },
+          "description": "Relative or verified static asset directory mounted into the One Master UI Shell (`owo ui`). Must not contain '..' path traversal."
+        },
+        "icon": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "not": {
+            "pattern": "(^|/)\\.\\.(/|$)"
+          },
+          "description": "Optional canonical product icon slug or relative SVG path within the verified bundle."
+        }
+      }
+    },
+    "purgeMetadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runtime_dir"],
+      "description": "Generic Tier-2 uninstall metadata consumed by `owo uninstall <product> --purge-data`.",
+      "properties": {
+        "runtime_dir": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
+          "description": "Component runtime directory name relative to ~/Library/Application Support/owo/."
+        },
+        "bundle_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$",
+          "description": "Optional macOS reverse-DNS bundle identifier used for `tccutil reset All <bundle_id>`."
+        },
+        "keychain_service": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional macOS Keychain service name crypto-shredded first during Tier-2 purge."
+        },
+        "tcc_reset": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, Tier-2 purge resets TCC grants for bundle_id via `tccutil reset All`."
+        }
+      }
+    },
+    "coldStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "description": "Optional activation hint for cold-starting an installed-but-stopped component.",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["launchd", "app_bundle", "libexec"],
+          "description": "Cold-start mechanism: launchd socket activation, LaunchServices .app bundle open, or libexec helper spawn."
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Optional launchd LaunchAgent label or bundle identifier associated with activation."
+        }
+      }
+    }
+  }
+}

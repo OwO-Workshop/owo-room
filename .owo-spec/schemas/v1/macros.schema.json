@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/macros.schema.json",
+  "title": "OwO Macros Overlay Configuration (macros.toml)",
+  "description": "Configuration at ~/.config/owo/macros.toml (mode 0600) governing OwO Macros global hotkeys, keypad profiles, F13 Hop routing, and F16-F18 / macro_1..macro_8 actions.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "macros": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "keypad_profile": {
+          "type": "string",
+          "enum": ["owo-pad", "wooting-uwu", "custom"],
+          "default": "owo-pad"
+        },
+        "hop_hotkey": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "default": "F13"
+        },
+        "mux_probe_timeout_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 2000,
+          "default": 500,
+          "description": "Bounded timeout when probing OwO Mux control.sock before falling back to iTerm2/Ghostty."
+        },
+        "fallback_terminals": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["iterm2", "ghostty", "terminal"]
+          },
+          "maxItems": 4,
+          "uniqueItems": true,
+          "default": ["ghostty", "iterm2"]
+        },
+        "actions": {
+          "type": "object",
+          "description": "Macro bindings keyed by F16-F18 or macro_1..macro_8. Each entry MUST specify exactly one action key (type, run, or script).",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^(f1[6-8]|macro_[1-8])$": {
+              "$ref": "#/$defs/macroAction"
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "macroAction": {
+      "type": "object",
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "label": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "type": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 1024,
+              "description": "Literal text typed into the active application."
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "required": ["run"],
+          "properties": {
+            "label": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "run": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "items": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "description": "Explicit argv array executed directly without a shell."
+            }
+          }
+        },
+        {
+          "additionalProperties": false,
+          "required": ["script"],
+          "properties": {
+            "label": { "type": "string", "minLength": 1, "maxLength": 64 },
+            "script": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 512,
+              "description": "Path to a user-owned executable script validated against traversal and symlinks."
+            }
+          }
+        }
+      ]
+    }
+  }
+}

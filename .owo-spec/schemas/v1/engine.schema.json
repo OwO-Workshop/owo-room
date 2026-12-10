@@ -1,0 +1,217 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/engine.schema.json",
+  "title": "OwO Engine Configuration (engine.toml)",
+  "description": "Fail-closed local-only Zone B1 configuration at ~/.config/owo/engine.toml (mode 0600) governing OwO Engine (OwO-Workshop/owo-engine, owo engine <action>, owo ui engine, owo mcp --service engine): deterministic fixed-point simulation budgets, retro PS1/N64 render and progressive .lpak streaming caps, optional local Blender 5.2.1 LTS Metal bridge, and opt-in local-only JSONL telemetry.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Configuration schema version. Must be 1."
+    },
+    "local_only": {
+      "const": true,
+      "default": true,
+      "description": "Hard Zone B1 zero-network invariant: libexec/owo-engined runs 100% locally with zero outbound network entitlements, zero cloud asset stores, and zero remote telemetry."
+    },
+    "control_socket_path": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 512,
+      "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+      "not": {
+        "anyOf": [
+          { "pattern": "(^|/)\\.\\.(/|$)" },
+          { "pattern": "//" }
+        ]
+      },
+      "default": "~/Library/Application Support/owo/engine/control.sock",
+      "description": "0600 AF_UNIX Service RPC v1 socket for owo ui engine and owo mcp --service engine (absolute or ~/ path, no '..' traversal, no '//', no control characters, no trailing slash)."
+    },
+    "sim": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Bounded deterministic fixed-point simulation and Rhai (no_float) script sandbox ceilings.",
+      "properties": {
+        "tick_rate_hz": {
+          "type": "integer",
+          "minimum": 15,
+          "maximum": 240,
+          "default": 60,
+          "description": "Fixed deterministic simulation tick rate in Hz (15..=240)."
+        },
+        "max_entities": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 65536,
+          "default": 4096,
+          "description": "Hard upper bound on static Pool<T, N> entity capacity (64..=65536)."
+        },
+        "snapshot_ring_len": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 300,
+          "description": "Number of World snapshots retained in the PIE and agent-play rewind ring buffer (1..=3600)."
+        },
+        "rhai_max_operations": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 1000000,
+          "default": 50000,
+          "description": "Per-tick Rhai (no_float) script operation cap preventing infinite loops (1000..=1000000)."
+        },
+        "rhai_max_call_depth": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 64,
+          "default": 16,
+          "description": "Per-tick Rhai (no_float) call-stack depth ceiling (4..=64)."
+        }
+      }
+    },
+    "render": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Render-only PS1/N64 low-poly stylization, viewport, and progressive .lpak streaming budgets (zero effect on simulation state hashes).",
+      "properties": {
+        "target_fps": {
+          "type": "integer",
+          "minimum": 30,
+          "maximum": 240,
+          "default": 120,
+          "description": "Host editor/viewport frame-rate ceiling in FPS (30..=240; 120 Hz default on Apple Silicon Metal)."
+        },
+        "internal_width": {
+          "type": "integer",
+          "minimum": 160,
+          "maximum": 1920,
+          "default": 640,
+          "description": "Internal retro render pass width in pixels (160..=1920; e.g. 320 or 640)."
+        },
+        "internal_height": {
+          "type": "integer",
+          "minimum": 120,
+          "maximum": 1080,
+          "default": 360,
+          "description": "Internal retro render pass height in pixels (120..=1080; e.g. 240 or 360)."
+        },
+        "max_visible_tris": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 60000,
+          "default": 30000,
+          "description": "PS1/N64 on-screen visible triangle budget per frame (1000..=60000)."
+        },
+        "vertex_snap": {
+          "type": "boolean",
+          "default": true,
+          "description": "Toggleable PS1 clip-space vertex snapping (render-only)."
+        },
+        "bayer_dither": {
+          "type": "boolean",
+          "default": true,
+          "description": "Toggleable 4x4 Bayer dithering and color quantization pass (render-only)."
+        },
+        "stream_cache_mb": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 512,
+          "default": 128,
+          "description": "Progressive chunk_<blake3>.lpak LRU cache ceiling in MiB (16..=512)."
+        },
+        "frame_decode_budget_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8,
+          "default": 2,
+          "description": "Time-sliced lz4_flex chunk decode and GPU upload cap per frame in milliseconds (1..=8)."
+        }
+      }
+    },
+    "blender": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional headless Blender 5.2.1 LTS Metal bridge for local .glb low-poly asset baking (direct argv execution only, zero shell interpolation).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable optional local Blender bridge when Blender is installed."
+        },
+        "metal_gpu": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use native Apple Silicon Metal GPU acceleration for headless Blender operations."
+        },
+        "binary_path": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 512,
+          "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+          "not": {
+            "anyOf": [
+              { "pattern": "(^|/)\\.\\.(/|$)" },
+              { "pattern": "//" }
+            ]
+          },
+          "description": "Optional explicit absolute or ~/ path to local Blender binary (invoked via direct argv only; no '..' traversal, no '//', no control characters)."
+        },
+        "timeout_secs": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 600,
+          "default": 120,
+          "description": "Bounded wall-clock timeout in seconds for a single headless Blender export invocation (5..=600)."
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Opt-in local-only JSONL performance and simulation telemetry (disabled by default; zero outbound network transmission).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Fail-closed default: false. When true, writes local JSONL telemetry only."
+        },
+        "local_only": {
+          "const": true,
+          "default": true,
+          "description": "Hard Zone B1 invariant: telemetry is strictly local JSONL and never leaves the host."
+        },
+        "jsonl_path": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 512,
+          "pattern": "^(~/|/)[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f/]$",
+          "not": {
+            "anyOf": [
+              { "pattern": "(^|/)\\.\\.(/|$)" },
+              { "pattern": "//" }
+            ]
+          },
+          "default": "~/Library/Application Support/owo/engine/telemetry.jsonl",
+          "description": "Local 0600 JSONL output file path when telemetry.enabled is true (absolute or ~/ path, no '..' traversal, no '//', no control characters)."
+        },
+        "max_file_mb": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 32,
+          "description": "Maximum local JSONL file size in MiB before rotation (1..=256)."
+        },
+        "flush_interval_ms": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 60000,
+          "default": 1000,
+          "description": "Local telemetry flush interval in milliseconds (100..=60000)."
+        }
+      }
+    }
+  }
+}

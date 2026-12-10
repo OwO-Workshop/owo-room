@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/approval.schema.json",
+  "title": "owo-ctl Approval Lifecycle Introspection Payloads",
+  "description": "Schemas for peer-scoped approval.status and approval.cancel RPCs observing or cancelling staged Pillar 5 Micro-Approval Cards.",
+  "anyOf": [
+    { "$ref": "#/$defs/approvalStatusParams" },
+    { "$ref": "#/$defs/approvalStatusResult" },
+    { "$ref": "#/$defs/approvalCancelParams" },
+    { "$ref": "#/$defs/approvalCancelResult" }
+  ],
+  "$defs": {
+    "approvalId": {
+      "type": "string",
+      "pattern": "^apr_[0-9a-f]{16,64}$",
+      "description": "Staged Pillar 5 Micro-Approval Card ID or single-use approval token."
+    },
+    "approvalState": {
+      "type": "string",
+      "enum": ["pending", "approved", "denied", "expired", "cancelled"],
+      "description": "Lifecycle state of a staged Micro-Approval Card."
+    },
+    "approvalStatusParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approval_id"],
+      "properties": {
+        "approval_id": { "$ref": "#/$defs/approvalId" }
+      }
+    },
+    "approvalStatusResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["approval_id", "state"],
+      "properties": {
+        "approval_id": { "$ref": "#/$defs/approvalId" },
+        "state": { "$ref": "#/$defs/approvalState" },
+        "command": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.[a-z][a-z0-9_]{0,63}$"
+        },
+        "expires_at_unix_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "approval_token": {
+          "$ref": "#/$defs/approvalId",
+          "description": "Single-use approval token released ONLY to the originating peer's audit_token_hash when state == 'approved'."
+        }
+      }
+    },
+    "approvalCancelParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["approval_id"],
+      "properties": {
+        "approval_id": { "$ref": "#/$defs/approvalId" }
+      }
+    },
+    "approvalCancelResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["approval_id", "cancelled", "state"],
+      "properties": {
+        "approval_id": { "$ref": "#/$defs/approvalId" },
+        "cancelled": { "type": "boolean" },
+        "state": { "$ref": "#/$defs/approvalState" }
+      }
+    }
+  }
+}

@@ -1,0 +1,284 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/update.schema.json",
+  "title": "owo-ctl/v1 update.* and hub.draining Payloads",
+  "description": "Schemas for zero-network Zone B1 update inventory, channel diffs, busy-product prepare checks, graceful drain handshakes, Pillar 5 gated update.apply orchestration, and hub.draining self-update handoff.",
+  "oneOf": [
+    { "$ref": "#/$defs/updateStatusParams" },
+    { "$ref": "#/$defs/updateStatusResult" },
+    { "$ref": "#/$defs/updateCheckParams" },
+    { "$ref": "#/$defs/updateCheckResult" },
+    { "$ref": "#/$defs/updateReadinessParams" },
+    { "$ref": "#/$defs/updatePrepareParams" },
+    { "$ref": "#/$defs/updatePrepareResult" },
+    { "$ref": "#/$defs/updateDrainParams" },
+    { "$ref": "#/$defs/updateDrainResult" },
+    { "$ref": "#/$defs/updateApplyParams" },
+    { "$ref": "#/$defs/updateApplyResult" },
+    { "$ref": "#/$defs/hubDrainingParams" }
+  ],
+  "$defs": {
+    "readinessState": {
+      "type": "string",
+      "enum": ["ready", "busy", "draining"]
+    },
+    "updateSource": {
+      "type": "string",
+      "enum": ["owo-fetch", "homebrew", "none"]
+    },
+    "updateChannel": {
+      "type": "string",
+      "enum": ["release", "homebrew", "dev"],
+      "description": "Configured update channel: signed release, homebrew formula/cask, or optional local dev .play-kit manifest."
+    },
+    "sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase 64-hex SHA-256 artifact digest verified before draining any running app."
+    },
+    "approvalToken": {
+      "type": "string",
+      "pattern": "^apr_[0-9a-f]{16,64}$",
+      "description": "Single-use Pillar 5 Micro-Approval Card token minted by owod after human confirmation."
+    },
+    "updatePlanId": {
+      "type": "string",
+      "pattern": "^upd_[0-9a-f]{16,64}$",
+      "description": "Opaque identifier for an update.apply orchestration plan."
+    },
+    "updateApplyOutcome": {
+      "type": "string",
+      "enum": ["updated", "skipped", "refused_busy", "rolled_back", "planned", "failed"]
+    },
+    "hubDrainingReason": {
+      "type": "string",
+      "enum": ["self_update", "daemon_drain", "version_mismatch", "shutdown"]
+    },
+    "hubHandoffMode": {
+      "type": "string",
+      "enum": ["launchd_fd", "self_bound"]
+    },
+    "componentUpdateRecord": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "installed_version", "readiness", "source"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "installed_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "available_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "checked_at_unix_ms": { "type": "integer", "minimum": 0 },
+        "source": { "$ref": "#/$defs/updateSource" },
+        "readiness": { "$ref": "#/$defs/readinessState" },
+        "busy_reason": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "updateServiceDiff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "service_id",
+        "current_version",
+        "target_version",
+        "channel",
+        "sha256",
+        "requires_restart"
+      ],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "current_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "target_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "channel": { "$ref": "#/$defs/updateChannel" },
+        "sha256": { "$ref": "#/$defs/sha256Hex" },
+        "requires_restart": { "type": "boolean" },
+        "blocked_reason": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "updateStatusParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+      }
+    },
+    "updateStatusResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["components"],
+      "properties": {
+        "components": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/componentUpdateRecord" }
+        }
+      }
+    },
+    "updateCheckParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["cached", "explicit_user"],
+          "description": "cached is pure Zone B1; explicit_user delegates to one-shot Zone B2 owo-fetch only on explicit user action."
+        },
+        "channel": { "$ref": "#/$defs/updateChannel" },
+        "components": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+        }
+      }
+    },
+    "updateCheckResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "checked_at_unix_ms", "updates_available", "components"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["cached", "explicit_user"] },
+        "checked_at_unix_ms": { "type": "integer", "minimum": 0 },
+        "updates_available": { "type": "integer", "minimum": 0 },
+        "channel": { "$ref": "#/$defs/updateChannel" },
+        "components": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/componentUpdateRecord" }
+        },
+        "diffs": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/updateServiceDiff" }
+        }
+      }
+    },
+    "updateReadinessParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "readiness"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "readiness": { "$ref": "#/$defs/readinessState" },
+        "busy_reason": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "updatePrepareParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_version"],
+      "properties": {
+        "target_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "force": { "type": "boolean" }
+      }
+    },
+    "updatePrepareResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ready"],
+      "properties": {
+        "ready": { "type": "boolean" },
+        "busy_reason": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "retry_after_ms": { "type": "integer", "minimum": 100, "maximum": 300000 }
+      }
+    },
+    "updateDrainParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_version"],
+      "oneOf": [
+        { "required": ["deadline_ms"] },
+        { "required": ["timeout_ms"] }
+      ],
+      "properties": {
+        "target_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "deadline_ms": { "type": "integer", "minimum": 500, "maximum": 60000 },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 60000,
+          "description": "Legacy alias for deadline_ms; callers should prefer deadline_ms."
+        },
+        "force": { "type": "boolean" }
+      }
+    },
+    "updateDrainResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ready"],
+      "properties": {
+        "ready": { "type": "boolean" },
+        "flushed": { "type": "boolean" },
+        "exiting": { "type": "boolean" },
+        "busy_reason": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "updateApplyServiceResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id", "from_version", "to_version", "outcome"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "from_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "to_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "outcome": { "$ref": "#/$defs/updateApplyOutcome" },
+        "reason": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "rolled_back": { "type": "boolean" },
+        "verified_sha256": { "$ref": "#/$defs/sha256Hex" }
+      }
+    },
+    "updateApplyParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "components": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+        },
+        "channel": { "$ref": "#/$defs/updateChannel" },
+        "force": { "type": "boolean" },
+        "dry_run": { "type": "boolean" },
+        "confirmed": { "type": "boolean" },
+        "approval_token": { "$ref": "#/$defs/approvalToken" }
+      }
+    },
+    "updateApplyResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["plan_id", "dry_run", "order", "results"],
+      "properties": {
+        "plan_id": { "$ref": "#/$defs/updatePlanId" },
+        "dry_run": { "type": "boolean" },
+        "order": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+        },
+        "results": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/updateApplyServiceResult" }
+        }
+      }
+    },
+    "hubDrainingParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "target_version",
+        "reason",
+        "deadline_ms",
+        "reconnect_after_ms",
+        "handoff_mode"
+      ],
+      "properties": {
+        "target_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "reason": { "$ref": "#/$defs/hubDrainingReason" },
+        "deadline_ms": { "type": "integer", "minimum": 500, "maximum": 30000 },
+        "reconnect_after_ms": { "type": "integer", "minimum": 50, "maximum": 10000 },
+        "handoff_mode": { "$ref": "#/$defs/hubHandoffMode" }
+      }
+    }
+  }
+}

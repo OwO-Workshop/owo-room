@@ -1,0 +1,191 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/mcp-policy.schema.json",
+  "title": "OwO Unified MCP Policy (mcp-policy.toml)",
+  "description": "Opt-in permissions policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing the unified `owo mcp` router and `owo <service> <action>` / `owo-ctl/v1` Service RPC v1 surfaces (`owo_<service>_<action>`). Follows the Start-Free Default (CHARTER.md Pillar 5 & Pillar 6): when mcp-policy.toml is absent or minimal ({ \"schema_version\": 1 }), every service and action resolves to 'allow' with zero approval prompts. Users may opt into stricter tiers ('read-only', 'prompt-user', or 'deny') per-service, per-action, or per-profile. Existing malformed, symlinked (O_NOFOLLOW), or group/world-writable (mode & 0o022 != 0) mcp-policy.toml files fail closed to 'deny' across all services (Pillar 2). Evaluation precedence (highest to lowest): (1) profile.tool_denylist -> (2) profile.actions -> (3) top-level actions / services.<id>.actions (stricter wins if both set: deny > prompt-user > allow) -> (4) profile.services.<id> -> (5) services.<id>.mode -> (6) default_action ('allow').",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version"],
+  "properties": {
+    "schema_version": {
+      "const": 1,
+      "description": "Policy schema version. Must be 1."
+    },
+    "default_action": {
+      "$ref": "#/$defs/serviceTier",
+      "default": "allow",
+      "description": "Optional fallback capability tier for any service not explicitly configured. Defaults to 'allow' (start-free)."
+    },
+    "fail_closed_on_invalid": {
+      "const": true,
+      "default": true,
+      "description": "Pillar 2 host-security invariant: any syntax, schema, symlink (O_NOFOLLOW), or file-permission (mode & 0o022 != 0) error on an existing mcp-policy.toml immediately fails closed to 'deny' across all services. An absent mcp-policy.toml defaults to 'allow'."
+    },
+    "immutable_via_mcp": {
+      "type": "boolean",
+      "default": false,
+      "description": "Opt-in hardening knob (default: false). When true, agent-invoked mutations to mcp-policy.toml require a human-confirmed 'prompt-user' Micro-Approval Card (or Touch ID) before writing."
+    },
+    "services": {
+      "type": "object",
+      "description": "Open-world per-service opt-in MCP policy tables keyed by valid service_id (^[a-z0-9][a-z0-9_-]{0,31}$), covering all core services (control, mux, speak, hardware, macros, print, maker, config, harness, engine, pixel, room) and drop-in components uniformly.",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,31}$": {
+          "$ref": "#/$defs/servicePolicy"
+        }
+      }
+    },
+    "actions": {
+      "type": "object",
+      "description": "Top-level per-action opt-in overrides keyed by canonical MCP wire tool name (^owo_[a-z0-9]+_[a-z0-9_]+$). If both top-level actions.owo_<id>_<action> and services.<id>.actions.<action> are set, the stricter decision wins (deny > prompt-user > allow).",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^owo_[a-z0-9]+_[a-z0-9_]+$": {
+          "$ref": "#/$defs/actionDecision"
+        }
+      }
+    },
+    "profiles": {
+      "type": "object",
+      "description": "Named MCP client profiles selectable via `owo mcp --profile <name>`, including the 4 canonical Persona Suite profiles (`dev`, `maker`, `hardware`, `engine`).",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9_-]{0,31}$": {
+          "$ref": "#/$defs/profilePolicy"
+        }
+      }
+    },
+    "audit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "log_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "default": "~/Library/Application Support/owo/mcp/audit.jsonl"
+        },
+        "redact_arguments": {
+          "type": "boolean",
+          "default": true,
+          "description": "Log tool name, peer PID/UID, decision, and byte lengths without persisting sensitive argument bodies."
+        },
+        "max_file_bytes": {
+          "type": "integer",
+          "minimum": 65536,
+          "maximum": 52428800,
+          "default": 5242880
+        },
+        "retention_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 90,
+          "default": 14
+        }
+      }
+    }
+  },
+  "$defs": {
+    "serviceTier": {
+      "type": "string",
+      "enum": ["allow", "read-only", "prompt-user", "deny"],
+      "description": "Service capability tier: 'allow' (default; executes all service actions directly with zero escalation), 'read-only' (read_only commands execute directly; mutations return POLICY_DENIED), 'prompt-user' (stages a 1-click human Micro-Approval Card or Touch ID confirmation before execution), 'deny' (blocks all actions for the service)."
+    },
+    "actionDecision": {
+      "type": "string",
+      "enum": ["allow", "prompt-user", "deny"],
+      "description": "Per-action permission decision: 'allow' (execute directly), 'prompt-user' (stage a 1-click human Micro-Approval Card), or 'deny' (block action). Strictness ordering when merging conflicting rules: deny > prompt-user > allow."
+    },
+    "canonicalProfile": {
+      "type": "string",
+      "enum": ["dev", "maker", "hardware", "engine"],
+      "description": "Canonical Persona Suite MCP profile names selectable via `owo mcp --profile <name>`."
+    },
+    "servicePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Open-world per-service policy table applied to any valid service_id under services.*. All fields are optional and default to open ('allow' / false).",
+      "properties": {
+        "mode": {
+          "$ref": "#/$defs/serviceTier",
+          "default": "allow",
+          "description": "Opt-in service-wide capability tier (defaults to 'allow')."
+        },
+        "actions": {
+          "type": "object",
+          "description": "Per-action opt-in overrides keyed by action name (^[a-z][a-z0-9_]{0,63}$).",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z][a-z0-9_]{0,63}$": {
+              "$ref": "#/$defs/actionDecision"
+            }
+          }
+        },
+        "require_touch_id": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in hardening knob (default: false). When true, staged prompt-user approvals for this service require LAContext Touch ID confirmation."
+        },
+        "deny_pty_descendants": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in hardening knob (default: false). When true, enforces LOCAL_PEERPID process-tree ancestry checks rejecting agents running inside an OwO Mux PTY with PTY_ANCESTRY_DENIED."
+        }
+      }
+    },
+    "profilePolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Named MCP client profile policy overrides applied when `owo mcp --profile <name>` is active.",
+      "properties": {
+        "description": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "services": {
+          "type": "object",
+          "description": "Per-profile capability tier overrides keyed by valid service_id (^[a-z0-9][a-z0-9_-]{0,31}$).",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9_-]{0,31}$": {
+              "$ref": "#/$defs/serviceTier"
+            }
+          }
+        },
+        "actions": {
+          "type": "object",
+          "description": "Per-profile per-action overrides keyed by canonical MCP wire tool name (^owo_[a-z0-9]+_[a-z0-9_]+$).",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^owo_[a-z0-9]+_[a-z0-9_]+$": {
+              "$ref": "#/$defs/actionDecision"
+            }
+          }
+        },
+        "tool_allowlist": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "pattern": "^owo_[a-z0-9]+_[a-z0-9_]+$"
+          },
+          "description": "Optional explicit underscore-delimited MCP wire tool allowlist (owo_<service>_<action>). When non-empty, tools not in this list are denied (evaluated right after tool_denylist)."
+        },
+        "tool_denylist": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "pattern": "^owo_[a-z0-9]+_[a-z0-9_]+$"
+          },
+          "description": "Optional explicit wire tool denylist (highest precedence; always wins over allowlist and action/service rules)."
+        }
+      }
+    }
+  }
+}

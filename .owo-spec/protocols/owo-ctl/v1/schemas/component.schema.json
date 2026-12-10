@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/component.schema.json",
+  "title": "owo-ctl Component Lifecycle Payloads",
+  "description": "Schemas for component.list, component.start, component.stop, and component.restart backed by component-manifest cold_start metadata and gated by mcp-policy.toml.",
+  "oneOf": [
+    { "$ref": "#/$defs/componentListParams" },
+    { "$ref": "#/$defs/componentListResult" },
+    { "$ref": "#/$defs/componentActionParams" },
+    { "$ref": "#/$defs/componentActionResult" }
+  ],
+  "$defs": {
+    "componentState": {
+      "type": "string",
+      "enum": ["running", "stopped", "starting", "stopping", "failed", "not_installed"],
+      "description": "Observed runtime lifecycle state of a discovered OwO component."
+    },
+    "componentInfo": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["service_id", "display_name", "state", "cold_start_supported"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "state": { "$ref": "#/$defs/componentState" },
+        "version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "cold_start_supported": { "type": "boolean" },
+        "manifest_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "componentListParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "include_stopped": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "componentListResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["components"],
+      "properties": {
+        "components": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/componentInfo" }
+        }
+      }
+    },
+    "componentActionParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["service_id"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 60000
+        },
+        "force": {
+          "type": "boolean",
+          "default": false
+        },
+        "approval_token": {
+          "$ref": "approval.schema.json#/$defs/approvalId"
+        }
+      }
+    },
+    "componentActionResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["service_id", "state"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "state": { "$ref": "#/$defs/componentState" },
+        "pid": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "previous_state": { "$ref": "#/$defs/componentState" }
+      }
+    }
+  }
+}

@@ -1,0 +1,46 @@
+# cargo-deny configuration for OwO Room (OwO-Workshop/owo-room)
+# Enforces zero-cloud direct P2P discipline (.owo-spec/products/owo-room.md)
+# and Apache-2.0-compatible OSI-permissive licensing across all workspace crates.
+
+[graph]
+targets = ["aarch64-apple-darwin"]
+all-features = true
+
+[advisories]
+ignore = []
+
+[licenses]
+unused-allowed-license = "allow"
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+# Ban general outbound HTTP/cloud client crates to preserve zero_cloud_relay = true.
+deny = [
+    { crate = "reqwest", reason = "zero-cloud direct P2P policy: outbound HTTP cloud clients are banned" },
+    { crate = "ureq", reason = "zero-cloud direct P2P policy: outbound HTTP cloud clients are banned" },
+    { crate = "curl", reason = "zero-cloud direct P2P policy: libcurl bindings are banned" },
+    { crate = "curl-sys", reason = "zero-cloud direct P2P policy: libcurl bindings are banned" },
+    { crate = "surf", reason = "zero-cloud direct P2P policy: outbound HTTP cloud clients are banned" },
+    { crate = "isahc", reason = "zero-cloud direct P2P policy: outbound HTTP cloud clients are banned" },
+    { crate = "attohttpc", reason = "zero-cloud direct P2P policy: outbound HTTP cloud clients are banned" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

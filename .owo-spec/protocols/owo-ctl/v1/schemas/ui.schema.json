@@ -1,0 +1,81 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/ui.schema.json",
+  "title": "owo-ctl Hub UI Deep-Link & Active Surface Payloads",
+  "description": "Schemas for ui.open and ui.active_surface hub RPCs across OwO Mux WKWebView and ephemeral loopback browser modes.",
+  "oneOf": [
+    { "$ref": "#/$defs/uiOpenParams" },
+    { "$ref": "#/$defs/uiOpenResult" },
+    { "$ref": "#/$defs/uiActiveSurfaceParams" },
+    { "$ref": "#/$defs/uiActiveSurfaceResult" }
+  ],
+  "$defs": {
+    "uiMode": {
+      "type": "string",
+      "enum": ["mux_webview", "loopback_browser", "standalone"],
+      "description": "Host surface rendering mode."
+    },
+    "uiSurfacePath": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$",
+      "maxLength": 64
+    },
+    "uiQueryMap": {
+      "type": "object",
+      "maxProperties": 32,
+      "propertyNames": {
+        "minLength": 1,
+        "maxLength": 64
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 256
+      },
+      "description": "Bounded flat string query parameters passed to the target UI surface route."
+    },
+    "uiOpenParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["surface"],
+      "properties": {
+        "surface": { "$ref": "abilities.schema.json#/$defs/surfaceId" },
+        "path": { "$ref": "#/$defs/uiSurfacePath" },
+        "query": { "$ref": "#/$defs/uiQueryMap" }
+      }
+    },
+    "uiOpenResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["opened", "surface", "mode"],
+      "properties": {
+        "opened": { "type": "boolean" },
+        "surface": { "$ref": "abilities.schema.json#/$defs/surfaceId" },
+        "path": { "$ref": "#/$defs/uiSurfacePath" },
+        "query": { "$ref": "#/$defs/uiQueryMap" },
+        "mode": { "$ref": "#/$defs/uiMode" },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      }
+    },
+    "uiActiveSurfaceParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {}
+    },
+    "uiActiveSurfaceResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["active"],
+      "properties": {
+        "active": { "type": "boolean" },
+        "surface": { "$ref": "abilities.schema.json#/$defs/surfaceId" },
+        "path": { "$ref": "#/$defs/uiSurfacePath" },
+        "query": { "$ref": "#/$defs/uiQueryMap" },
+        "mode": { "$ref": "#/$defs/uiMode" }
+      }
+    }
+  }
+}

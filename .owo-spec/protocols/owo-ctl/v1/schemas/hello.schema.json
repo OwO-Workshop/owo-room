@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/hello.schema.json",
+  "title": "owo-ctl SemVer 2.0.0 hello & register Payloads",
+  "description": "Schemas for mandatory SemVer 2.0.0 hello version negotiation and product register Ability Manifest payloads.",
+  "oneOf": [
+    { "$ref": "#/$defs/helloParams" },
+    { "$ref": "#/$defs/helloResult" },
+    { "$ref": "#/$defs/registerParams" },
+    { "$ref": "#/$defs/registerResult" }
+  ],
+  "$defs": {
+    "semver": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)$",
+      "description": "Strict SemVer 2.0.0 MAJOR.MINOR.PATCH string with no leading zeros or pre-release suffix."
+    },
+    "semverOrLegacy": {
+      "type": "string",
+      "maxLength": 32,
+      "pattern": "^((0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)|1\\.0\\.0-legacy)$",
+      "description": "Strict SemVer 2.0.0 MAJOR.MINOR.PATCH string or the 1-release legacy bridge sentinel '1.0.0-legacy'."
+    },
+    "protocolCompat": {
+      "type": "string",
+      "enum": ["current", "minor_behind", "minor_ahead", "legacy_v1", "incompatible", "unknown"],
+      "description": "Fleet protocol compatibility verdict between a peer/manifest and owod."
+    },
+    "protocolTransport": {
+      "type": "string",
+      "enum": ["owod", "legacy_control_sock", "offline"],
+      "description": "Transport path by which a service is currently reachable or discovered."
+    },
+    "capability": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_.-]{1,63}$"
+    },
+    "clientIdentity": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["version", "pid", "instance_id"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "pid": { "type": "integer", "minimum": 1 },
+        "instance_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+      }
+    },
+    "helloParams": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["protocol", "protocol_version", "min_protocol_version", "role", "client"],
+      "properties": {
+        "protocol": { "const": "owo-ctl" },
+        "protocol_version": { "$ref": "#/$defs/semver" },
+        "min_protocol_version": { "$ref": "#/$defs/semver" },
+        "spec_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "max_frame_bytes": {
+          "type": "integer",
+          "minimum": 4096,
+          "maximum": 262144,
+          "default": 262144
+        },
+        "role": {
+          "type": "string",
+          "enum": ["product", "client"]
+        },
+        "client": { "$ref": "#/$defs/clientIdentity" },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/capability" }
+        }
+      }
+    },
+    "helloSnapshot": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["theme_preset", "config_rev"],
+      "properties": {
+        "theme_preset": { "$ref": "theme-config.schema.json#/$defs/themePreset" },
+        "config_rev": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "helloResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "protocol",
+        "negotiated_protocol_version",
+        "server_protocol_version",
+        "server_min_protocol_version",
+        "daemon_version",
+        "session_id",
+        "max_frame_bytes",
+        "ping_interval_ms",
+        "idle_timeout_ms",
+        "capabilities",
+        "snapshot"
+      ],
+      "properties": {
+        "protocol": { "const": "owo-ctl" },
+        "negotiated_protocol_version": { "$ref": "#/$defs/semver" },
+        "server_protocol_version": { "$ref": "#/$defs/semver" },
+        "server_min_protocol_version": { "$ref": "#/$defs/semver" },
+        "protocol_compat": { "$ref": "#/$defs/protocolCompat" },
+        "daemon_version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "session_id": { "type": "string", "pattern": "^ses_[0-9a-f]{16,64}$" },
+        "max_frame_bytes": { "type": "integer", "minimum": 4096, "maximum": 262144 },
+        "ping_interval_ms": { "type": "integer", "minimum": 1000, "maximum": 60000 },
+        "idle_timeout_ms": { "type": "integer", "minimum": 3000, "maximum": 300000 },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/capability" }
+        },
+        "snapshot": { "$ref": "#/$defs/helloSnapshot" }
+      }
+    },
+    "registerParams": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["service_id", "version", "pid", "capabilities", "abilities"],
+      "properties": {
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "version": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "pid": { "type": "integer", "minimum": 1 },
+        "direct_socket_path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 103
+        },
+        "capabilities": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "#/$defs/capability" }
+        },
+        "abilities": { "$ref": "abilities.schema.json" }
+      }
+    },
+    "registerResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["registered", "service_id", "registry_rev"],
+      "properties": {
+        "registered": { "const": true },
+        "service_id": { "$ref": "abilities.schema.json#/$defs/serviceId" },
+        "registry_rev": { "type": "integer", "minimum": 1 }
+      }
+    }
+  }
+}

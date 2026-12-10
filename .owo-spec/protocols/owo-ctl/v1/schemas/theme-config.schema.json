@@ -1,0 +1,204 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/theme-config.schema.json",
+  "title": "owo-ctl theme.set, config.get, config.set, config.validate & config.changed Payloads",
+  "description": "Schemas for live theme synchronization, policy-gated config.get/set/validate operations, and ~/.config/owo/*.toml change fan-out.",
+  "anyOf": [
+    { "$ref": "#/$defs/themeSetParams" },
+    { "$ref": "#/$defs/themeSetResult" },
+    { "$ref": "#/$defs/configGetParams" },
+    { "$ref": "#/$defs/configGetResult" },
+    { "$ref": "#/$defs/configSetParams" },
+    { "$ref": "#/$defs/configSetResult" },
+    { "$ref": "#/$defs/configValidateParams" },
+    { "$ref": "#/$defs/configValidateResult" },
+    { "$ref": "#/$defs/configChangedParams" }
+  ],
+  "$defs": {
+    "themePreset": {
+      "type": "string",
+      "enum": [
+        "owo_brass",
+        "midnight",
+        "nord",
+        "gruvbox",
+        "catppuccin",
+        "tokyo_night",
+        "monochrome_dark",
+        "slate_light",
+        "monochrome_light"
+      ],
+      "description": "Canonical 9-preset theme enum matching owo-spec/themes/themes.json."
+    },
+    "configFile": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]{0,31}\\.toml$",
+      "description": "Open-world ~/.config/owo/<name>.toml filename (owo.toml, mcp-policy.toml, or any drop-in <service_id>.toml overlay)."
+    },
+    "blake3Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "themeSetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset"],
+      "properties": {
+        "preset": { "$ref": "#/$defs/themePreset" },
+        "follow_system": { "type": "boolean" },
+        "accent_hex": {
+          "type": "string",
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "generation": { "type": "integer", "minimum": 0 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" }
+      }
+    },
+    "themeSetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["preset", "generation", "notified_services"],
+      "properties": {
+        "preset": { "$ref": "#/$defs/themePreset" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "notified_services": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+        }
+      }
+    },
+    "configGetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" }
+      }
+    },
+    "configGetResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "generation", "blake3", "config"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "config": {
+          "type": "object",
+          "description": "Non-secret parsed TOML configuration as a JSON object (RULE-036-scanned)."
+        }
+      }
+    },
+    "configSetParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file"],
+      "oneOf": [
+        { "required": ["patch"] },
+        { "required": ["config"] }
+      ],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "patch": {
+          "type": "object",
+          "description": "RFC 7396 JSON Merge Patch applied to the existing TOML configuration (mutually exclusive with 'config')."
+        },
+        "config": {
+          "type": "object",
+          "description": "Full replacement non-secret configuration object (mutually exclusive with 'patch')."
+        },
+        "dry_run": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, validates and computes changed_keys without writing to disk or fanning out."
+        },
+        "approval_token": {
+          "$ref": "approval.schema.json#/$defs/approvalId",
+          "description": "Single-use Pillar 5 Micro-Approval token when mcp-policy.toml requires prompt-user."
+        }
+      }
+    },
+    "configSetResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["file", "generation", "blake3", "changed_keys", "dry_run"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "generation": { "type": "integer", "minimum": 0 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "changed_keys": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        },
+        "dry_run": { "type": "boolean" },
+        "notified_services": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "$ref": "abilities.schema.json#/$defs/serviceId" }
+        }
+      }
+    },
+    "configValidateParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "config"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "config": {
+          "type": "object",
+          "description": "Candidate non-secret TOML configuration object validated read-only against config_schema_path and RULE-036."
+        }
+      }
+    },
+    "configValidationIssue": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["path", "code", "message"],
+      "properties": {
+        "path": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "code": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 512 }
+      }
+    },
+    "configValidateResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["file", "valid", "errors"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "valid": { "type": "boolean" },
+        "errors": {
+          "type": "array",
+          "maxItems": 128,
+          "items": { "$ref": "#/$defs/configValidationIssue" }
+        }
+      }
+    },
+    "configChangedParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "generation", "blake3", "changed_keys"],
+      "properties": {
+        "file": { "$ref": "#/$defs/configFile" },
+        "generation": { "type": "integer", "minimum": 1 },
+        "blake3": { "$ref": "#/$defs/blake3Hex" },
+        "changed_keys": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          }
+        }
+      }
+    }
+  }
+}
