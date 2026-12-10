@@ -5,6 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
+CALLER_PWD="$(pwd -P)"
 
 DRY_RUN="0"
 VERSION=""
@@ -14,6 +15,7 @@ LINT_BIN=""
 LINT_XML=""
 VERIFY_TARBALL=""
 WORK_DIR=""
+FALLBACK_TMP_BASE=""
 
 # Canonical scoped-p2p forbidden entitlements regex (matches OwO-Workshop/homebrew-owo#46
 # scripts/verify-release-artifact.sh:248).
@@ -23,6 +25,9 @@ cleanup() {
   if [ -n "${WORK_DIR:-}" ] && [ -e "$WORK_DIR" ]; then
     chmod -R u+w -- "$WORK_DIR" 2>/dev/null || true
     rm -rf -- "$WORK_DIR" 2>/dev/null || true
+  fi
+  if [ -n "${FALLBACK_TMP_BASE:-}" ] && [ -d "$FALLBACK_TMP_BASE" ]; then
+    rmdir -- "$FALLBACK_TMP_BASE" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT INT TERM
@@ -51,6 +56,14 @@ Options:
 EOF
 }
 
+resolve_caller_path() {
+  local p="$1"
+  case "$p" in
+    /*) printf '%s\n' "$p" ;;
+    *) printf '%s/%s\n' "$CALLER_PWD" "$p" ;;
+  esac
+}
+
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run)
@@ -64,12 +77,12 @@ while [ "$#" -gt 0 ]; do
       ;;
     --binary)
       [ "$#" -ge 2 ] || die "--binary requires a path"
-      BINARY_PATH="$2"
+      BINARY_PATH="$(resolve_caller_path "$2")"
       shift 2
       ;;
     --out-dir)
       [ "$#" -ge 2 ] || die "--out-dir requires a directory"
-      OUT_DIR="$2"
+      OUT_DIR="$(resolve_caller_path "$2")"
       shift 2
       ;;
     --lint-entitlements)
@@ -118,7 +131,11 @@ lint_binary_entitlements() {
 
 if [ -n "$LINT_XML" ]; then
   [ -f "$LINT_XML" ] || die "entitlements plist not found: ${LINT_XML}"
-  XML_CONTENT="$(cat -- "$LINT_XML")"
+  plutil -lint -- "$LINT_XML" >/dev/null 2>&1 || die "malformed entitlements plist: ${LINT_XML}"
+  XML_CONTENT="$(plutil -convert xml1 -o - -- "$LINT_XML")" \
+    || die "failed to convert entitlements plist to XML: ${LINT_XML}"
+  grep -qE '<dict([[:space:]]|/|>)' <<< "$XML_CONTENT" \
+    || die "entitlements plist must contain a root <dict>: ${LINT_XML}"
   lint_entitlements_content "$LINT_XML" "$XML_CONTENT"
   printf 'OK: scoped-p2p entitlements lint passed for %s\n' "$LINT_XML"
   exit 0
@@ -147,7 +164,15 @@ PY
 }
 
 make_work_dir() {
-  local tmp_base="${OWO_PACKAGE_TMPDIR:-${RUNNER_TEMP:-${ROOT_DIR}/.package-tmp}}"
+  local tmp_base=""
+  if [ -n "${OWO_PACKAGE_TMPDIR:-}" ]; then
+    tmp_base="$OWO_PACKAGE_TMPDIR"
+  elif [ -n "${RUNNER_TEMP:-}" ]; then
+    tmp_base="$RUNNER_TEMP"
+  else
+    tmp_base="${ROOT_DIR}/.package-tmp"
+    FALLBACK_TMP_BASE="$tmp_base"
+  fi
   mkdir -p -- "$tmp_base"
   WORK_DIR="$(umask 077 && mktemp -d "${tmp_base%/}/owo-room-pkg.XXXXXX")"
   chmod 700 "$WORK_DIR"
@@ -182,13 +207,13 @@ verify_tarball() {
       *"/._"*|._*|*".DS_Store"*|*"__MACOSX"*)
         die "tarball contains macOS resource fork / metadata entry: ${entry}"
         ;;
+      ..|../*|*/..|*/../*)
+        die "tarball contains path traversal entry: ${entry}"
+        ;;
+      bin/owo-room|*/bin/owo-room)
+        die "tarball contains forbidden stray bin/owo-room (One-CLI PATH policy): ${entry}"
+        ;;
     esac
-    if grep -qE '(^|/)\.\.(/|$)' <<< "$entry"; then
-      die "tarball contains path traversal entry: ${entry}"
-    fi
-    if grep -qE '(^|/)bin/owo-room$' <<< "$entry"; then
-      die "tarball contains forbidden stray bin/owo-room (One-CLI PATH policy): ${entry}"
-    fi
   done <<< "$listing"
 
   local extract_dir="${WORK_DIR}/verify-extract"
@@ -215,7 +240,9 @@ verify_tarball() {
 
   local ver_out
   ver_out="$("$bin" --version)" || die "libexec/owo-roomd --version failed"
-  grep -qF "$version" <<< "$ver_out" || die "libexec/owo-roomd --version (${ver_out}) does not match ${version}"
+  if [ "$ver_out" != "owo-roomd ${version}" ]; then
+    die "libexec/owo-roomd --version (${ver_out}) does not equal 'owo-roomd ${version}'"
+  fi
   "$bin" --help >/dev/null || die "libexec/owo-roomd --help failed"
 
   local plist="${root}/launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl"
@@ -243,6 +270,7 @@ verify_tarball() {
   for ui_req in "index.html" "app.js" "styles.css" "bundle-manifest.json"; do
     [ -f "${ui_dir}/${ui_req}" ] && [ -s "${ui_dir}/${ui_req}" ] \
       || die "missing or empty required UI bundle file: share/owo/ui/room/${ui_req}"
+    check_mode "${ui_dir}/${ui_req}" "644"
   done
 
   python3 - "$comp_json" "$schema_json" "${ui_dir}/bundle-manifest.json" <<'PY'
@@ -312,6 +340,9 @@ cp scripts/uninstall.sh "${STAGE}/uninstall.sh"
 cp LICENSE "${STAGE}/LICENSE"
 cp README.md "${STAGE}/README.md"
 
+# Normalize staged directory and file permissions regardless of caller umask.
+find "$STAGE" -type d -exec chmod 0755 {} +
+find "${STAGE}/share/owo/ui/room" -type f -exec chmod 0644 {} +
 chmod 0755 \
   "${STAGE}/libexec/owo-roomd" \
   "${STAGE}/uninstall.sh"

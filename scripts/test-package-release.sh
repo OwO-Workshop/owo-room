@@ -8,15 +8,25 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd -P)"
 PKG_SCRIPT="${ROOT_DIR}/scripts/package-release.sh"
 
-TMP_BASE="${OWO_TEST_TMPDIR:-${RUNNER_TEMP:-${ROOT_DIR}/.test-package-tmp}}"
+FALLBACK_TMP_BASE=""
+if [ -n "${OWO_TEST_TMPDIR:-}" ]; then
+  TMP_BASE="$OWO_TEST_TMPDIR"
+elif [ -n "${RUNNER_TEMP:-}" ]; then
+  TMP_BASE="$RUNNER_TEMP"
+else
+  TMP_BASE="${ROOT_DIR}/.test-package-tmp"
+  FALLBACK_TMP_BASE="$TMP_BASE"
+fi
 mkdir -p -- "$TMP_BASE"
-umask 077
-WORK_DIR="$(mktemp -d "${TMP_BASE%/}/test-pkg.XXXXXX")"
+WORK_DIR="$(umask 077 && mktemp -d "${TMP_BASE%/}/test-pkg.XXXXXX")"
 chmod 700 "$WORK_DIR"
 
 cleanup() {
   if [ -n "${WORK_DIR:-}" ] && [ -e "$WORK_DIR" ]; then
     rm -rf -- "$WORK_DIR"
+  fi
+  if [ -n "${FALLBACK_TMP_BASE:-}" ] && [ -d "$FALLBACK_TMP_BASE" ]; then
+    rmdir -- "$FALLBACK_TMP_BASE" 2>/dev/null || true
   fi
 }
 trap cleanup EXIT INT TERM
@@ -63,6 +73,10 @@ cat <<'EOF' > "$CLEAN_PLIST"
 <plist version="1.0"><dict></dict></plist>
 EOF
 assert_ok "entitlements lint allows empty plist" /bin/bash "$PKG_SCRIPT" --lint-entitlements-xml "$CLEAN_PLIST"
+
+BAD_XML="${WORK_DIR}/malformed.plist"
+printf 'not-a-valid-plist\n' > "$BAD_XML"
+assert_fail "entitlements lint rejects malformed plist" /bin/bash "$PKG_SCRIPT" --lint-entitlements-xml "$BAD_XML"
 
 FORBIDDEN_KEYS=(
   "com.apple.security.device.camera"
