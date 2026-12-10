@@ -178,6 +178,8 @@ pub struct StartRoomParams {
     pub ice_servers: Vec<IceServer>,
     /// Optional standalone `0600` JSON fallback directory for Pillar 5 Micro-Approval Cards.
     pub approval_fallback_dir: Option<PathBuf>,
+    /// Optional Phase 3 `/ws/pty/{session_id}` router mounted onto the ephemeral guest plane.
+    pub pty_router: Option<Router>,
 }
 
 impl StartRoomParams {
@@ -198,7 +200,15 @@ impl StartRoomParams {
             heartbeat: HeartbeatConfig::default(),
             ice_servers: resolve_ice_servers(None, &[]),
             approval_fallback_dir: None,
+            pty_router: None,
         }
+    }
+
+    /// Mounts an optional Phase 3 `/ws/pty/{session_id}` router onto this ephemeral listener.
+    #[must_use]
+    pub fn with_pty_router(mut self, router: Router) -> Self {
+        self.pty_router = Some(router);
+        self
     }
 }
 
@@ -388,7 +398,7 @@ impl RoomServer {
             ws_tasks: Arc::clone(&ws_tasks),
         };
 
-        let app = build_router(state);
+        let app = build_router(state, params.pty_router);
         let server_task = tokio::spawn(async move {
             let service = app.into_make_service_with_connect_info::<SocketAddr>();
             let _ = axum::serve(listener, service)
@@ -486,17 +496,20 @@ fn take_ws_tasks(ws_tasks: &Arc<Mutex<JoinSet<()>>>) -> JoinSet<()> {
     }
 }
 
-fn build_router(state: AppState) -> Router {
-    Router::new()
+fn build_router(state: AppState, pty_router: Option<Router>) -> Router {
+    let mut router = Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/r/{id}", get(room_spa_handler))
         .route("/ws", get(ws_upgrade_handler))
         .route("/assets/{*path}", get(static_asset_handler))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            rate_limit_and_headers_middleware,
-        ))
-        .with_state(state)
+        .with_state(state.clone());
+    if let Some(pty) = pty_router {
+        router = router.merge(pty);
+    }
+    router.layer(middleware::from_fn_with_state(
+        state,
+        rate_limit_and_headers_middleware,
+    ))
 }
 
 async fn rate_limit_and_headers_middleware(
@@ -528,7 +541,7 @@ async fn rate_limit_and_headers_middleware(
 }
 
 fn is_sensitive_route(path: &str) -> bool {
-    path == "/healthz" || path == "/ws" || path.starts_with("/r/")
+    path == "/healthz" || path == "/ws" || path.starts_with("/ws/pty/") || path.starts_with("/r/")
 }
 
 fn too_many_requests_response(wait: Duration) -> Response {
@@ -812,7 +825,7 @@ mod tests {
             ws_shutdown_tx,
             ws_tasks: Arc::new(Mutex::new(JoinSet::new())),
         };
-        let app = build_router(state);
+        let app = build_router(state, None);
         let task = tokio::spawn(async move {
             let _ = axum::serve(
                 listener,

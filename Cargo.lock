@@ -569,6 +569,8 @@ dependencies = [
 name = "owo-roomd"
 version = "0.1.0"
 dependencies = [
+ "axum",
+ "base64",
  "futures-util",
  "libc",
  "owo-ctl",

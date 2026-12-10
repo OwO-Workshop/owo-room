@@ -3,9 +3,10 @@
 //! [`crate::policy::RoomPolicy`] and `#5`'s unified [`AdmitApprovalStore`].
 
 use std::collections::BTreeMap;
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
     CommandInvokeParams, CommandInvokeResult, ErrorCode, ErrorObject, PROTOCOL_VERSION,
@@ -29,12 +30,17 @@ use zeroize::Zeroizing;
 
 use crate::ctl_client::to_map as ctl_to_map;
 use crate::daemon::{ActiveCallPermit, SessionGuard};
+use crate::kill_switch::{KillSwitch, KillSwitchReport};
 use crate::mux_sync::MuxSyncHandle;
 use crate::parity::{
     PARITY_TOOLS, StartRoomIngress, StartRoomIngressError, lookup_tool, parse_start_room_ingress,
 };
 use crate::policy::{
     CallerContext, CallerTransport, ClaimedActor, PolicyDecision, PolicyError, RoomPolicy,
+};
+use crate::pty_audit::{PtyAuditEvent, PtyAuditLogger};
+use crate::pty_grants::{
+    MAX_PTY_GRANT_TTL_SECS, PtyGrantError, PtyGrantRequest, PtyGrantStore, PtyGrantSummary, PtyMode,
 };
 use crate::room_state::RoomMuxSignals;
 use crate::speak_watcher::{
@@ -208,6 +214,9 @@ pub struct ControlRpcDispatcher {
     speak_state: SpeakStateHandle,
     speak_bridge: Arc<SpeakBridgeConfig>,
     mux_sync: MuxSyncHandle,
+    pty_grants: Arc<PtyGrantStore>,
+    kill_switch: Arc<KillSwitch>,
+    pty_audit: Option<Arc<PtyAuditLogger>>,
     state: Arc<Mutex<ControlRpcState>>,
 }
 
@@ -255,6 +264,57 @@ impl ControlRpcDispatcher {
         self
     }
 
+    /// Attaches a shared [`PtyGrantStore`] for Phase 3 scoped terminal co-working.
+    #[must_use]
+    pub fn with_pty_grants(mut self, pty_grants: Arc<PtyGrantStore>) -> Self {
+        self.pty_grants = pty_grants;
+        self
+    }
+
+    /// Attaches a shared global [`KillSwitch`] for Phase 3 scoped terminal co-working.
+    #[must_use]
+    pub fn with_kill_switch(mut self, kill_switch: Arc<KillSwitch>) -> Self {
+        self.kill_switch = kill_switch;
+        self
+    }
+
+    /// Attaches a hardened [`PtyAuditLogger`] for Phase 3 terminal co-working events.
+    #[must_use]
+    pub fn with_pty_audit(mut self, pty_audit: Arc<PtyAuditLogger>) -> Self {
+        self.pty_audit = Some(pty_audit);
+        self
+    }
+
+    /// Returns the shared [`PtyGrantStore`].
+    #[must_use]
+    pub fn pty_grants(&self) -> &Arc<PtyGrantStore> {
+        &self.pty_grants
+    }
+
+    /// Returns the shared global [`KillSwitch`].
+    #[must_use]
+    pub fn kill_switch(&self) -> &Arc<KillSwitch> {
+        &self.kill_switch
+    }
+
+    /// Triggers the global terminal co-working [`KillSwitch`] (wired to `owo ui room`
+    /// in-window kill-switch control/shortcut and `OwO Mux.app` workspace keybinding),
+    /// revoking all grants, clearing shared terminals, and syncing `OwO Mux` status.
+    #[must_use]
+    pub fn trigger_kill_switch(&self) -> KillSwitchReport {
+        let report = self
+            .kill_switch
+            .trigger(&self.pty_grants, self.pty_audit.as_deref());
+        if let Ok(mut guard) = self.state.lock() {
+            guard.shared_terminals.clear();
+            let seq = next_mux_seq(&mut guard);
+            let signals = self.derive_signals(&guard);
+            drop(guard);
+            self.mux_sync.sync_state_at(seq, signals);
+        }
+        report
+    }
+
     /// Pushes the current derived room + `OwO Speak` recording state to `OwO Mux`.
     pub fn sync_mux_state(&self) {
         let Ok(mut guard) = self.state.lock() else {
@@ -271,14 +331,17 @@ impl ControlRpcDispatcher {
         let guest_knocking = state.approvals.list().iter().any(|card| {
             card.action == "owo_room_admit_peer" && card.state == ApprovalCardState::Pending
         });
-        let drive_share_alert = state
-            .shared_terminals
-            .values()
-            .any(|term| term.remote_input_granted);
-        let watch_share_active = state
-            .shared_terminals
-            .values()
-            .any(|term| !term.remote_input_granted);
+        let (grant_drive, grant_watch) = self.pty_grants.active_mode_flags(Instant::now());
+        let drive_share_alert = grant_drive
+            || state
+                .shared_terminals
+                .values()
+                .any(|term| term.remote_input_granted);
+        let watch_share_active = grant_watch
+            || state
+                .shared_terminals
+                .values()
+                .any(|term| !term.remote_input_granted);
         RoomMuxSignals {
             room_active: state.active_room.is_some(),
             ice_dropped: false,
@@ -302,6 +365,9 @@ impl ControlRpcDispatcher {
             speak_state: SpeakStateHandle::inert(),
             speak_bridge: Arc::new(SpeakBridgeConfig::default()),
             mux_sync: MuxSyncHandle::disabled(),
+            pty_grants: Arc::new(PtyGrantStore::new()),
+            kill_switch: Arc::new(KillSwitch::new()),
+            pty_audit: None,
             state: Arc::new(Mutex::new(ControlRpcState {
                 approvals,
                 policy,
@@ -492,6 +558,7 @@ impl ControlRpcDispatcher {
         // Parse & validate action parameters once before staging or consuming approvals.
         let parsed_action = parse_action_params(tool.action, &params)?;
 
+        let mut verified_approval_id: Option<ApprovalId> = None;
         if decision == PolicyDecision::PromptUser {
             let canonical_payload = canonicalize_json(&Value::Object(params))?;
             match (approval_id_raw, approval_token_raw) {
@@ -538,6 +605,7 @@ impl ControlRpcDispatcher {
                         &canonical_payload,
                         Instant::now(),
                     )?;
+                    verified_approval_id = Some(approval_id);
                 }
                 _ => {
                     return Err(RpcCallError::InvalidParams(
@@ -546,6 +614,8 @@ impl ControlRpcDispatcher {
                     ));
                 }
             }
+        } else if let Some(id_str) = approval_id_raw {
+            verified_approval_id = Some(ApprovalId::parse(&id_str)?);
         }
 
         if matches!(
@@ -583,7 +653,8 @@ impl ControlRpcDispatcher {
             }));
         }
 
-        let (out, mux_effect) = self.execute_action(&mut guard, parsed_action)?;
+        let (out, mux_effect) =
+            self.execute_action(&mut guard, parsed_action, verified_approval_id)?;
         drop(guard);
         match mux_effect {
             MuxPostEffect::None => {}
@@ -608,6 +679,7 @@ impl ControlRpcDispatcher {
         &self,
         state: &mut ControlRpcState,
         action: ParsedAction,
+        verified_approval_id: Option<ApprovalId>,
     ) -> Result<(Map<String, Value>, MuxPostEffect), RpcCallError> {
         let mut mux_effect = MuxPostEffect::None;
         let val = match action {
@@ -667,8 +739,16 @@ impl ControlRpcDispatcher {
             ParsedAction::ListSharedTerminals => {
                 let terminals: Vec<&SharedTerminalSummary> =
                     state.shared_terminals.values().collect();
+                let grants: Vec<PtyGrantSummary> = self
+                    .pty_grants
+                    .active_grants(Instant::now())
+                    .iter()
+                    .map(PtyGrantSummary::from)
+                    .collect();
                 json!({
                     "terminals": terminals,
+                    "grants": grants,
+                    "kill_switch_active": self.kill_switch.is_triggered(),
                     "allow_unapproved_remote_input": ALLOW_UNAPPROVED_REMOTE_INPUT,
                 })
             }
@@ -698,6 +778,8 @@ impl ControlRpcDispatcher {
                 }
                 state.peers.clear();
                 state.shared_terminals.clear();
+                let _ = self.pty_grants.revoke_all("room_restarted");
+                self.kill_switch.reset();
                 let room_id_for_mux = summary.room_id.clone();
                 state.active_room = Some(summary.clone());
                 mux_effect = MuxPostEffect::Started {
@@ -725,11 +807,83 @@ impl ControlRpcDispatcher {
                     "peer": entry,
                 })
             }
-            ParsedAction::ShareTerminal { pane_id } => {
+            ParsedAction::ShareTerminal {
+                pane_id,
+                peer_id,
+                peer_label,
+                mode,
+                ttl_secs,
+            } => {
+                const { assert!(!ALLOW_UNAPPROVED_REMOTE_INPUT) };
+                let now = Instant::now();
+                let mut issued_grant: Option<PtyGrantSummary> = None;
+
+                if let Ok(raw_sid) = pane_id.parse::<u64>()
+                    && let Some(mux_session_id) = NonZeroU64::new(raw_sid)
+                    && let Some(target_peer) = peer_id
+                {
+                    let approval_id = match verified_approval_id {
+                        Some(id) => id,
+                        None => {
+                            if mode == PtyMode::Drive {
+                                return Err(RpcCallError::InvalidParams(
+                                    "drive mode requires a Pillar 5 approval_id (allow_unapproved_remote_input = false)"
+                                        .to_owned(),
+                                ));
+                            }
+                            ApprovalId::generate()
+                                .map_err(|err| RpcCallError::Internal(err.to_string()))?
+                        }
+                    };
+                    let ttl = Duration::from_secs(ttl_secs);
+                    let grant = if mode == PtyMode::Drive
+                        && self
+                            .pty_grants
+                            .lookup_active(&target_peer, mux_session_id, now)
+                            .is_some()
+                    {
+                        self.pty_grants.elevate_to_drive(
+                            &target_peer,
+                            mux_session_id,
+                            ttl,
+                            approval_id,
+                            now,
+                        )
+                    } else {
+                        self.pty_grants.issue_grant(
+                            PtyGrantRequest {
+                                peer_id: target_peer,
+                                mux_session_id,
+                                mode,
+                                ttl,
+                                approval_id,
+                                peer_label,
+                            },
+                            now,
+                        )
+                    }
+                    .map_err(map_pty_grant_err)?;
+
+                    if let Some(ref logger) = self.pty_audit {
+                        let _ = logger.record(&PtyAuditEvent::GrantIssued {
+                            peer_id: grant.peer_id.clone(),
+                            mux_session_id: grant.mux_session_id.get(),
+                            mode: grant.mode,
+                            expires_at_unix_ms: grant.expires_at_unix_ms,
+                        });
+                    }
+                    issued_grant = Some(PtyGrantSummary::from(&grant));
+                } else if mode == PtyMode::Drive {
+                    return Err(RpcCallError::InvalidParams(
+                        "drive mode requires numeric NonZeroU64 pane_id, peer_id, and Pillar 5 approval_id"
+                            .to_owned(),
+                    ));
+                }
+
                 let entry = SharedTerminalSummary {
                     pane_id: pane_id.clone(),
-                    read_only: true,
-                    remote_input_granted: ALLOW_UNAPPROVED_REMOTE_INPUT,
+                    read_only: mode == PtyMode::Watch,
+                    remote_input_granted: mode == PtyMode::Drive,
                     shared_at_unix_ms: current_unix_ms(),
                 };
                 state.shared_terminals.insert(pane_id, entry.clone());
@@ -740,6 +894,7 @@ impl ControlRpcDispatcher {
                 json!({
                     "status": "shared",
                     "terminal": entry,
+                    "grant": issued_grant,
                 })
             }
             ParsedAction::ConfigWrite { key, value } => {
@@ -755,6 +910,9 @@ impl ControlRpcDispatcher {
                 state.active_call_permit = None;
                 state.peers.clear();
                 state.shared_terminals.clear();
+                let _ = self
+                    .kill_switch
+                    .trigger(&self.pty_grants, self.pty_audit.as_deref());
                 mux_effect = MuxPostEffect::Stopped {
                     seq: next_mux_seq(state),
                 };
@@ -766,6 +924,16 @@ impl ControlRpcDispatcher {
             }
             ParsedAction::KickPeer { peer_id } => {
                 let removed = state.peers.remove(&peer_id).is_some();
+                let revoked_grants = self.pty_grants.revoke_peer(&peer_id, "peer_kicked");
+                if let Some(ref logger) = self.pty_audit {
+                    for grant in &revoked_grants {
+                        let _ = logger.record(&PtyAuditEvent::GrantRevoked {
+                            peer_id: grant.peer_id.clone(),
+                            mux_session_id: grant.mux_session_id.get(),
+                            reason: "peer_kicked".to_owned(),
+                        });
+                    }
+                }
                 mux_effect = MuxPostEffect::Sync {
                     seq: next_mux_seq(state),
                     signals: self.derive_signals(state),
@@ -774,19 +942,58 @@ impl ControlRpcDispatcher {
                     "status": "kicked",
                     "peer_id": peer_id,
                     "was_present": removed,
+                    "revoked_grant_count": revoked_grants.len(),
                 })
             }
-            ParsedAction::RevokeTerminalShare { pane_id } => {
-                let removed = state.shared_terminals.remove(&pane_id).is_some();
-                mux_effect = MuxPostEffect::Sync {
-                    seq: next_mux_seq(state),
-                    signals: self.derive_signals(state),
-                };
-                json!({
-                    "status": "revoked",
-                    "pane_id": pane_id,
-                    "was_shared": removed,
-                })
+            ParsedAction::RevokeTerminalShare { pane_id, all } => {
+                if all || pane_id == "*" {
+                    let report = self
+                        .kill_switch
+                        .trigger(&self.pty_grants, self.pty_audit.as_deref());
+                    let cleared = !state.shared_terminals.is_empty();
+                    state.shared_terminals.clear();
+                    mux_effect = MuxPostEffect::Sync {
+                        seq: next_mux_seq(state),
+                        signals: self.derive_signals(state),
+                    };
+                    json!({
+                        "status": "revoked",
+                        "pane_id": pane_id,
+                        "was_shared": cleared || report.revoked_grant_count > 0,
+                        "kill_switch_triggered": true,
+                        "revoked_grant_count": report.revoked_grant_count,
+                        "severed_stream_count": report.severed_stream_count,
+                        "elapsed_ms": report.elapsed_ms,
+                    })
+                } else {
+                    let removed = state.shared_terminals.remove(&pane_id).is_some();
+                    let revoked_grants = if let Ok(raw_sid) = pane_id.parse::<u64>()
+                        && let Some(sid) = NonZeroU64::new(raw_sid)
+                    {
+                        self.pty_grants.revoke_session(sid, "revoke_terminal_share")
+                    } else {
+                        Vec::new()
+                    };
+                    if let Some(ref logger) = self.pty_audit {
+                        for grant in &revoked_grants {
+                            let _ = logger.record(&PtyAuditEvent::GrantRevoked {
+                                peer_id: grant.peer_id.clone(),
+                                mux_session_id: grant.mux_session_id.get(),
+                                reason: "revoke_terminal_share".to_owned(),
+                            });
+                        }
+                    }
+                    mux_effect = MuxPostEffect::Sync {
+                        seq: next_mux_seq(state),
+                        signals: self.derive_signals(state),
+                    };
+                    json!({
+                        "status": "revoked",
+                        "pane_id": pane_id,
+                        "was_shared": removed || !revoked_grants.is_empty(),
+                        "revoked_grant_count": revoked_grants.len(),
+                    })
+                }
             }
             ParsedAction::SpeakMeetingStart | ParsedAction::SpeakMeetingStop => {
                 return Err(RpcCallError::Internal(
@@ -840,6 +1047,10 @@ enum ParsedAction {
     },
     ShareTerminal {
         pane_id: String,
+        peer_id: Option<String>,
+        peer_label: Option<String>,
+        mode: PtyMode,
+        ttl_secs: u64,
     },
     ConfigWrite {
         key: String,
@@ -851,6 +1062,7 @@ enum ParsedAction {
     },
     RevokeTerminalShare {
         pane_id: String,
+        all: bool,
     },
     SpeakMeetingStart,
     SpeakMeetingStop,
@@ -902,9 +1114,23 @@ fn parse_action_params(
         }
         "share_terminal" => {
             let pane_id = require_non_empty_string(params, "pane_id")?;
+            let mode = match params.get("mode") {
+                None | Some(Value::Null) => PtyMode::Watch,
+                Some(Value::String(raw)) => PtyMode::parse(raw).ok_or_else(|| {
+                    RpcCallError::InvalidParams(
+                        "parameter 'mode' must be \"watch\" or \"drive\"".to_owned(),
+                    )
+                })?,
+                Some(_) => {
+                    return Err(RpcCallError::InvalidParams(
+                        "parameter 'mode' must be a string".to_owned(),
+                    ));
+                }
+            };
             if let Some(ro) = params.get("read_only") {
                 match ro.as_bool() {
                     Some(true) => {}
+                    Some(false) if mode == PtyMode::Drive => {}
                     Some(false) => {
                         return Err(RpcCallError::InvalidParams(
                             "share_terminal cannot disable read_only (allow_unapproved_remote_input = false)"
@@ -918,11 +1144,73 @@ fn parse_action_params(
                     }
                 }
             }
-            Ok(ParsedAction::ShareTerminal { pane_id })
+            let peer_id = match params.get("peer_id") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(RpcCallError::InvalidParams(
+                            "parameter 'peer_id' must not be empty".to_owned(),
+                        ));
+                    }
+                    Some(trimmed.to_owned())
+                }
+                Some(_) => {
+                    return Err(RpcCallError::InvalidParams(
+                        "parameter 'peer_id' must be a string".to_owned(),
+                    ));
+                }
+            };
+            let peer_label = match params.get("peer_label") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(raw.clone()),
+                Some(_) => {
+                    return Err(RpcCallError::InvalidParams(
+                        "parameter 'peer_label' must be a string".to_owned(),
+                    ));
+                }
+            };
+            let ttl_secs = match params.get("ttl_secs") {
+                None | Some(Value::Null) => 300,
+                Some(Value::Number(n)) => {
+                    let secs = n.as_u64().ok_or_else(|| {
+                        RpcCallError::InvalidParams(
+                            "parameter 'ttl_secs' must be a positive integer".to_owned(),
+                        )
+                    })?;
+                    if secs == 0 || secs > MAX_PTY_GRANT_TTL_SECS {
+                        return Err(RpcCallError::InvalidParams(format!(
+                            "parameter 'ttl_secs' must be between 1 and {MAX_PTY_GRANT_TTL_SECS}"
+                        )));
+                    }
+                    secs
+                }
+                Some(_) => {
+                    return Err(RpcCallError::InvalidParams(
+                        "parameter 'ttl_secs' must be an integer".to_owned(),
+                    ));
+                }
+            };
+            Ok(ParsedAction::ShareTerminal {
+                pane_id,
+                peer_id,
+                peer_label,
+                mode,
+                ttl_secs,
+            })
         }
         "revoke_terminal_share" => {
             let pane_id = require_non_empty_string(params, "pane_id")?;
-            Ok(ParsedAction::RevokeTerminalShare { pane_id })
+            let all = match params.get("all") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => {
+                    return Err(RpcCallError::InvalidParams(
+                        "parameter 'all' must be a boolean".to_owned(),
+                    ));
+                }
+            };
+            Ok(ParsedAction::RevokeTerminalShare { pane_id, all })
         }
         "kick_peer" => {
             let peer_id = require_non_empty_string(params, "peer_id")?;
@@ -940,6 +1228,16 @@ fn parse_action_params(
         other => Err(RpcCallError::PolicyDenied(format!(
             "unknown room action '{other}'"
         ))),
+    }
+}
+
+fn map_pty_grant_err(err: PtyGrantError) -> RpcCallError {
+    match err {
+        PtyGrantError::ApprovalReplay
+        | PtyGrantError::ApprovalBindingMismatch
+        | PtyGrantError::InvalidApprovalId => RpcCallError::PolicyDenied(err.to_string()),
+        PtyGrantError::LockPoisoned => RpcCallError::Internal(err.to_string()),
+        other => RpcCallError::InvalidParams(other.to_string()),
     }
 }
 

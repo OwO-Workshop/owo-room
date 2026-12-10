@@ -201,6 +201,10 @@ impl ParityTool {
                 "type": "object",
                 "properties": {
                     "pane_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "peer_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "peer_label": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "mode": { "type": "string", "enum": ["watch", "drive"], "default": "watch" },
+                    "ttl_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 300 },
                     "read_only": { "type": "boolean", "default": true },
                     "approval_id": {
                         "type": "string",
@@ -242,7 +246,8 @@ impl ParityTool {
             "revoke_terminal_share" => json!({
                 "type": "object",
                 "properties": {
-                    "pane_id": { "type": "string", "minLength": 1, "maxLength": 128 }
+                    "pane_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "all": { "type": "boolean", "default": false }
                 },
                 "required": ["pane_id"],
                 "additionalProperties": false
