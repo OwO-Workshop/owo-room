@@ -16,4 +16,6 @@ name = "owo-roomd"
 path = "src/main.rs"
 
 [dependencies]
+libc.workspace = true
 owo-room-core.workspace = true
+thiserror.workspace = true

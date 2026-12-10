@@ -1,5 +1,8 @@
 //! Core domain types and binding Pillar 2 / Pillar 5 architectural invariants for OwO Room.
 
+pub mod config;
+pub mod paths;
+
 /// Canonical service identifier for OwO Control / `owo mcp --service room`.
 pub const SERVICE_ID: &str = "room";
 

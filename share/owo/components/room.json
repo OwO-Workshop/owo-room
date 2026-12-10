@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "protocol_version": "2.0.0",
+  "min_protocol_version": "2.0.0",
+  "service_id": "room",
+  "display_name": "OwO Room",
+  "binary_path": "libexec/owo-roomd",
+  "direct_socket": "~/Library/Application Support/owo/room/control.sock",
+  "config_file": "room.toml",
+  "config_schema_path": "share/owo/schemas/room.schema.json",
+  "csp_opt_in": [],
+  "supports_mux_metal_stage": false,
+  "default_policy_tier": "read-only",
+  "purge_metadata": {
+    "runtime_dir": "room",
+    "bundle_id": "dev.constdecimalserrno.owo-room",
+    "keychain_service": "dev.constdecimalserrno.owo-room",
+    "tcc_reset": false
+  },
+  "cold_start": {
+    "kind": "launchd",
+    "label": "dev.constdecimalserrno.owo-roomd"
+  }
+}
