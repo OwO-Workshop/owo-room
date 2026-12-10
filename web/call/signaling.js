@@ -212,6 +212,12 @@ export class SignalingClient {
       case 'recording_state':
         if (typeof h.onRecordingState === 'function') h.onRecordingState(msg);
         break;
+      case 'terminal_grant':
+        if (typeof h.onTerminalGrant === 'function') h.onTerminalGrant(msg);
+        break;
+      case 'terminal_revoked':
+        if (typeof h.onTerminalRevoked === 'function') h.onTerminalRevoked(msg);
+        break;
       case 'error': {
         const terminal = mapServerErrorToUiState(msg.code, msg.message);
         if (terminal && typeof h.onTerminalState === 'function') {

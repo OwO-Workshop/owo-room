@@ -13,7 +13,8 @@ use owo_room_server::heartbeat::{
     HeartbeatConfig, MAX_WS_MESSAGE_BYTES, WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG,
 };
 use owo_room_server::listener::{
-    GUEST_CSP_HEADER, GUEST_PERMISSIONS_POLICY_HEADER, RoomServer, StartRoomParams,
+    GUEST_CSP_HEADER, GUEST_PERMISSIONS_POLICY_HEADER, GUEST_ROOM_ENTRY_CSP_HEADER, RoomServer,
+    StartRoomParams,
 };
 use owo_room_server::rate_limit::{MAX_CONCURRENT_SOCKETS, RateLimitConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -157,12 +158,26 @@ async fn listener_zero_idle_ports_routes_headers_and_fast_teardown_1001() -> Tes
     assert_eq!(spa_ok.status, 200);
     assert!(spa_ok.body.contains("OwO Room"));
     assert_eq!(
+        spa_ok
+            .headers
+            .get("content-security-policy")
+            .map(String::as_str),
+        Some(GUEST_ROOM_ENTRY_CSP_HEADER)
+    );
+    assert_eq!(
         spa_ok.headers.get("cache-control").map(String::as_str),
         Some("no-store")
     );
 
     let wrong_id = RoomId::generate()?.encode();
     let spa_wrong = send_http_get(addr, &format!("/r/{wrong_id}"), &[]).await?;
+    assert_eq!(
+        spa_wrong
+            .headers
+            .get("content-security-policy")
+            .map(String::as_str),
+        Some(GUEST_CSP_HEADER)
+    );
     assert_eq!(spa_wrong.status, 404);
 
     let spa_bad = send_http_get(addr, "/r/not-valid-base64!!!", &[]).await?;

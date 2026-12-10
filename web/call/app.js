@@ -8,6 +8,7 @@ import {
   SignalingClient,
   extractAndScrubFragmentToken,
 } from './signaling.js';
+import { TerminalCoWorkPane } from './terminal/TerminalCoWorkPane.js';
 
 window.owoRoomReady = true;
 
@@ -27,7 +28,9 @@ const dom = {
   lobbyWaiting: document.getElementById('lobby-waiting-status'),
   knockSubmitBtn: document.getElementById('knock-submit-btn'),
   callView: document.getElementById('call-view'),
+  callWorkspace: document.getElementById('call-workspace'),
   peerGrid: document.getElementById('peer-grid'),
+  terminalMount: document.getElementById('terminal-cowork-mount'),
   btnToggleMic: document.getElementById('btn-toggle-mic'),
   btnToggleCam: document.getElementById('btn-toggle-cam'),
   btnToggleScreen: document.getElementById('btn-toggle-screen'),
@@ -49,6 +52,50 @@ const state = {
   media: new MediaManager(),
   signaling: null,
   mesh: null,
+  terminalPane: null,
+};
+
+async function openTerminalGrant(grant) {
+  if (!grant || !grant.session_id) {
+    return null;
+  }
+  closeTerminalGrant();
+  const sessionId = grant.session_id;
+  const mode = grant.mode || 'watch';
+  const expiresAtUnixMs = Number(grant.expires_at_unix_ms || 0);
+
+  dom.terminalMount.classList.remove('is-hidden');
+  dom.callWorkspace.dataset.terminalOpen = 'true';
+
+  const pane = new TerminalCoWorkPane({
+    mountEl: dom.terminalMount,
+    sessionId,
+    initialMode: mode,
+    initialExpiresAtUnixMs: expiresAtUnixMs,
+    onClosed: (snap) => {
+      if (snap && (snap.status === 'revoked' || snap.status === 'expired')) {
+        dom.terminalMount.dataset.terminalClosed = snap.status;
+      }
+    },
+  });
+  state.terminalPane = pane;
+  await pane.open();
+  return pane;
+}
+
+function closeTerminalGrant() {
+  if (state.terminalPane) {
+    state.terminalPane.destroy();
+    state.terminalPane = null;
+  }
+  dom.terminalMount.classList.add('is-hidden');
+  delete dom.terminalMount.dataset.terminalClosed;
+  dom.callWorkspace.dataset.terminalOpen = 'false';
+}
+
+window.owoRoomTerminal = {
+  open: openTerminalGrant,
+  close: closeTerminalGrant,
 };
 
 function showView(name) {
@@ -58,6 +105,7 @@ function showView(name) {
 }
 
 function showTerminalStatus(info) {
+  closeTerminalGrant();
   if (state.mesh) {
     state.mesh.closeAll();
     state.mesh = null;
@@ -297,6 +345,12 @@ function connectAndAuthenticate(displayName) {
     },
     onRecordingState: (msg) => {
       setRecordingState(Boolean(msg.recording));
+    },
+    onTerminalGrant: (msg) => {
+      openTerminalGrant(msg).catch(() => {});
+    },
+    onTerminalRevoked: () => {
+      closeTerminalGrant();
     },
     onError: (err) => {
       dom.knockSubmitBtn.disabled = false;

@@ -16,6 +16,8 @@ const WEB_CALL_DIR = path.resolve(__dirname, '../call');
 
 const SPA_CSP_HEADER =
   "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+const SPA_ROOM_ENTRY_CSP_HEADER =
+  "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
 const SPA_PERMISSIONS_POLICY =
   'camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=(), usb=()';
 
@@ -23,6 +25,7 @@ const MIME_BY_EXT = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
+  '.wasm': 'application/wasm',
   '.woff2': 'font/woff2',
   '.txt': 'text/plain; charset=utf-8',
   '.svg': 'image/svg+xml',
@@ -153,6 +156,7 @@ function startHarnessServer() {
 
     const parsed = new URL(req.url || '/', 'http://127.0.0.1');
     if (parsed.pathname === `/r/${roomId}`) {
+      res.setHeader('Content-Security-Policy', SPA_ROOM_ENTRY_CSP_HEADER);
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Type', 'text/html; charset=utf-8');
       res.end(fs.readFileSync(path.join(WEB_CALL_DIR, 'index.html')));
@@ -180,6 +184,9 @@ function startHarnessServer() {
     res.end('not found');
   });
 
+  const ptySockets = [];
+  const ptyStdinFrames = [];
+
   server.on('upgrade', (req, socket) => {
     httpRequests.push(`WS:${req.url || ''}`);
     const key = req.headers['sec-websocket-key'];
@@ -195,6 +202,21 @@ function startHarnessServer() {
     );
 
     const ws = new MiniWs(socket);
+    if ((req.url || '').startsWith('/ws/pty/')) {
+      ptySockets.push(ws);
+      ws.sendJson({ type: 'resize', cols: 120, rows: 36 });
+      ws.sendJson({
+        type: 'output',
+        data: Buffer.from('\x1b[32mowo-mux$ \x1b[0mready\r\n', 'utf8').toString('base64'),
+      });
+      ws.on('message', (raw) => {
+        const frame = JSON.parse(raw);
+        if (frame.type === 'stdin') {
+          ptyStdinFrames.push(Buffer.from(frame.data, 'base64').toString('utf8'));
+        }
+      });
+      return;
+    }
     let peerId = null;
 
     ws.on('message', (raw) => {
@@ -325,6 +347,8 @@ function startHarnessServer() {
         setForceCloseMode: (m) => {
           forceCloseMode = m;
         },
+        ptySockets,
+        ptyStdinFrames,
         close: () => new Promise((r) => server.close(r)),
       });
     });
@@ -377,7 +401,7 @@ async function run() {
     );
     assert.equal(resp.status(), 200);
     const csp = resp.headers()['content-security-policy'];
-    assert.equal(csp, SPA_CSP_HEADER);
+    assert.equal(csp, SPA_ROOM_ENTRY_CSP_HEADER);
     assert.ok(!csp.includes('wss:') && !csp.includes('ws:') && csp.includes("connect-src 'self'"));
     assert.equal(resp.headers()['x-content-type-options'], 'nosniff');
     assert.equal(resp.headers()['referrer-policy'], 'no-referrer');
@@ -496,6 +520,52 @@ async function run() {
 
     // Verify REC banner remains visible across viewport resizes
     await host.page.setViewportSize({ width: 640, height: 480 });
+    assert.equal(await host.page.isVisible('#rec-banner'), true);
+
+    // 4b. Phase 3 Terminal Co-Working Pane E2E smoke (Watch -> Drive -> Kill-Switch)
+    await host.page.setViewportSize({ width: 1280, height: 800 });
+    await host.page.evaluate(async () => {
+      await window.owoRoomTerminal.open({
+        session_id: 42,
+        mode: 'watch',
+        expires_at_unix_ms: Date.now() + 120_000,
+      });
+    });
+    await host.page.waitForSelector('[data-testid="terminal-cowork-pane"]', { timeout: 5000 });
+    assert.equal(await host.page.textContent('[data-testid="pty-mode-pill"]'), 'WATCH (Read-Only)');
+    assert.equal(await host.page.textContent('[data-testid="pty-dims"]'), '120 × 36');
+    assert.ok((await host.page.textContent('[data-testid="pty-buffer"]')).includes('owo-mux$ ready'));
+
+    // Typing in WATCH mode must emit zero WS stdin frames.
+    await host.page.click('.pty-surface');
+    await host.page.keyboard.type('blocked');
+    assert.equal(harness.ptyStdinFrames.length, 0);
+
+    // Elevate live to DRIVE via grant_updated and confirm stdin flows.
+    const ptyWs = harness.ptySockets[harness.ptySockets.length - 1];
+    ptyWs.sendJson({
+      type: 'grant_updated',
+      mode: 'drive',
+      expires_at_unix_ms: Date.now() + 300_000,
+    });
+    await host.page.waitForFunction(
+      () => document.querySelector('[data-testid="pty-mode-pill"]')?.textContent === 'DRIVE (Interactive)',
+      { timeout: 5000 },
+    );
+    await host.page.click('.pty-surface');
+    await host.page.keyboard.type('ls');
+    const deadline = Date.now() + 2000;
+    while (!harness.ptyStdinFrames.join('').includes('ls') && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    assert.ok(harness.ptyStdinFrames.join('').includes('ls'));
+
+    // Host Kill-Switch closes PTY pane immediately while WebRTC call & REC banner stay active.
+    ptyWs.close(1001, 'kill_switch');
+    await host.page.waitForSelector('[data-testid="pty-status-banner"]:not(.is-hidden)', {
+      timeout: 5000,
+    });
+    assert.equal(await host.page.isVisible('#call-view'), true);
     assert.equal(await host.page.isVisible('#rec-banner'), true);
 
     // 5. Explicit error states: invalid_token, lobby_full (16/16), room_full (5/5), room_ended
