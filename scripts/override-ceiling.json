@@ -1,0 +1,5 @@
+{
+  "max_unsafe_prod": 65,
+  "max_silent_drops": 9,
+  "max_dup_vendor_css_loc": 1634
+}
