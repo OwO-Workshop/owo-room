@@ -4,6 +4,7 @@ pub mod config;
 pub mod lifecycle;
 pub mod paths;
 pub mod token;
+pub mod turn;
 
 /// Canonical service identifier for OwO Control / `owo mcp --service room`.
 pub const SERVICE_ID: &str = "room";
