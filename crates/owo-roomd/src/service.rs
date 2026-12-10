@@ -9,13 +9,12 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    CommandInvokeParams, CommandInvokeResult, ErrorCode, ErrorObject, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ServiceHealthStatus, UpdateDrainParams,
-    UpdatePrepareParams, VerifiedPeer, wait_ready,
+    CommandInvokeParams, ErrorCode, ErrorObject, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    PeerAuthPolicy, PollInterest, ServiceHealthStatus, UpdateDrainParams, UpdatePrepareParams,
+    VerifiedPeer, wait_ready,
 };
-use owo_room_core::config::RoomConfig;
-use owo_room_core::{SERVICE_ID, ZERO_IDLE_PORTS, version};
-use serde::Serialize;
+use owo_room_core::config::{ConfigError, RoomConfig};
+use owo_room_core::{ZERO_IDLE_PORTS, version};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -26,6 +25,7 @@ use crate::control::{
 };
 use crate::ctl_client::{
     CtlClientConfig, CtlClientHandle, evaluate_update_drain, evaluate_update_prepare,
+    handle_room_command, to_map as ctl_to_map,
 };
 use crate::ctl_manifest::build_ability_manifest;
 use crate::daemon::{
@@ -43,6 +43,10 @@ pub enum ServiceError {
     #[error(transparent)]
     Control(#[from] ControlError),
 
+    /// Explicit `--config` file failed fail-closed loading/validation.
+    #[error("config error: {0}")]
+    Config(#[from] ConfigError),
+
     /// OS I/O error (spawning threads, configuring timeouts, etc.).
     #[error("service I/O error: {0}")]
     Io(#[from] io::Error),
@@ -57,8 +61,12 @@ pub struct RoomServiceConfig {
     pub config_path: PathBuf,
     /// Optional `owod.sock` path for outbound control-plane registration.
     pub owod_socket_path: Option<PathBuf>,
-    /// When `true`, adopts `control.sock` from `launchd` instead of binding a new path.
+    /// When `true`, strictly requires adopting `control.sock` from `launchd`.
     pub launchd: bool,
+    /// When `true`, `--socket <path>` was explicitly supplied (skip auto `launchd` probe).
+    pub explicit_socket: bool,
+    /// When `true`, `--config <path>` was explicitly supplied (fail closed on load error).
+    pub explicit_config: bool,
     /// Per-connection I/O timeout on `control.sock`.
     pub io_timeout: Duration,
     /// Maximum concurrent `control.sock` clients (default `16`).
@@ -76,6 +84,8 @@ impl RoomServiceConfig {
             config_path,
             owod_socket_path: None,
             launchd: false,
+            explicit_socket: false,
+            explicit_config: false,
             io_timeout: CONNECTION_IO_TIMEOUT,
             max_connections: MAX_CONNECTIONS,
             peer_policy: PeerAuthPolicy::default(),
@@ -172,63 +182,36 @@ impl ControlHandler for RoomService {
                 });
                 value_to_map(status)
             }
-            "abilities.get" => to_map(&build_ability_manifest()),
+            "abilities.get" => {
+                ctl_to_map(&build_ability_manifest()).map_err(|e| e.to_error_object())
+            }
             "update.prepare" => {
                 let req: UpdatePrepareParams = serde_json::from_value(Value::Object(params))
                     .map_err(|err| {
-                        make_error(ErrorCode::InvalidParams, format!("update.prepare: {err}"))
+                        ErrorObject::new(ErrorCode::InvalidParams, format!("update.prepare: {err}"))
                     })?;
                 let res = evaluate_update_prepare(&req, &self.session_guard)?;
-                to_map(&res)
+                ctl_to_map(&res).map_err(|e| e.to_error_object())
             }
             "update.drain" => {
                 let req: UpdateDrainParams = serde_json::from_value(Value::Object(params))
                     .map_err(|err| {
-                        make_error(ErrorCode::InvalidParams, format!("update.drain: {err}"))
+                        ErrorObject::new(ErrorCode::InvalidParams, format!("update.drain: {err}"))
                     })?;
                 let (res, should_drain) = evaluate_update_drain(&req, &self.session_guard)?;
                 if should_drain {
                     self.request_shutdown();
                 }
-                to_map(&res)
+                ctl_to_map(&res).map_err(|e| e.to_error_object())
             }
             "command.invoke" => {
                 let req: CommandInvokeParams = serde_json::from_value(Value::Object(params))
                     .map_err(|err| {
-                        make_error(ErrorCode::InvalidParams, format!("command.invoke: {err}"))
+                        ErrorObject::new(ErrorCode::InvalidParams, format!("command.invoke: {err}"))
                     })?;
-                req.validate().map_err(|err| err.to_error_object())?;
-                let output = match req.command.as_str() {
-                    "room.version" => json!({
-                        "service": SERVICE_ID,
-                        "version": version(),
-                        "pid": std::process::id(),
-                        "protocol_semver": PROTOCOL_VERSION.to_string(),
-                    }),
-                    "room.health" | "room.status" => json!({
-                        "service": SERVICE_ID,
-                        "version": version(),
-                        "uptime_secs": self.uptime_secs(),
-                        "active_call": self.session_guard.has_active_call(),
-                        "active_calls": self.session_guard.active_calls(),
-                        "zero_idle_ports": ZERO_IDLE_PORTS,
-                    }),
-                    other => {
-                        return Err(make_error(
-                            ErrorCode::MethodNotFound,
-                            format!("command '{other}' is not implemented in daemon skeleton"),
-                        ));
-                    }
-                };
-                let result = CommandInvokeResult {
-                    command: req.command,
-                    service_id: SERVICE_ID.to_owned(),
-                    duration_ms: Some(0),
-                    output: value_to_map(output)?,
-                };
-                to_map(&result)
+                handle_room_command(&req, &self.session_guard, self.uptime_secs())
             }
-            other => Err(make_error(
+            other => Err(ErrorObject::new(
                 ErrorCode::MethodNotFound,
                 format!("unsupported control method '{other}'"),
             )),
@@ -252,14 +235,39 @@ pub fn run_daemon(
 
     let listener = if cfg.launchd {
         ControlListener::adopt_launchd(LAUNCHD_CONTROL_SOCKET_NAME, cfg.peer_policy.clone())?
+    } else if !cfg.explicit_socket
+        && let Some(adopted) = ControlListener::adopt_launchd_if_present(
+            LAUNCHD_CONTROL_SOCKET_NAME,
+            cfg.peer_policy.clone(),
+        )?
+    {
+        adopted
     } else {
         ControlListener::bind_with_policy(&cfg.socket_path, cfg.peer_policy.clone())?
     };
     listener.set_nonblocking(true)?;
 
-    let initial_cfg = RoomConfig::load_from_path(&cfg.config_path).unwrap_or_default();
+    let initial_cfg = match RoomConfig::load_from_path(&cfg.config_path) {
+        Ok(loaded) => loaded,
+        Err(ConfigError::Io { ref source, .. })
+            if !cfg.explicit_config && source.kind() == io::ErrorKind::NotFound =>
+        {
+            RoomConfig::default()
+        }
+        Err(err) if cfg.explicit_config => return Err(ServiceError::Config(err)),
+        Err(err) => {
+            eprintln!("owo-roomd: config load failed (using defaults): {err}");
+            RoomConfig::default()
+        }
+    };
     let config_watcher = if cfg.config_path.parent().is_some_and(|p| p.exists()) {
-        ConfigWatcher::start(cfg.config_path.clone(), initial_cfg).ok()
+        match ConfigWatcher::start(cfg.config_path.clone(), initial_cfg) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                eprintln!("owo-roomd: config watcher disabled: {err}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -296,7 +304,16 @@ pub fn run_daemon(
             ACCEPT_POLL_SLICE,
         ) {
             Ok(r) => r,
-            Err(_) => continue,
+            Err(owo_ctl::CtlError::Io { ref source, .. })
+                if source.raw_os_error() == Some(libc::EBADF) =>
+            {
+                break;
+            }
+            Err(err) => {
+                eprintln!("owo-roomd: listener wait_ready error: {err}");
+                thread::sleep(ACCEPT_POLL_SLICE);
+                continue;
+            }
         };
         if !ready.readable {
             continue;
@@ -332,12 +349,20 @@ pub fn run_daemon(
                     }
 
                     let svc = Arc::clone(&service);
+                    let peer_shutdown = Arc::clone(&shutdown);
+                    let peer_timeout = cfg.io_timeout;
                     match thread::Builder::new()
                         .name(format!("owo-room-ctl-peer-{}", peer.pid))
                         .spawn(move || {
                             let _permit = permit;
                             let _ = set_current_thread_utility_qos();
-                            if let Err(err) = serve_control_connection(stream, peer, svc.as_ref()) {
+                            if let Err(err) = serve_control_connection(
+                                stream,
+                                peer,
+                                svc.as_ref(),
+                                peer_shutdown.as_ref(),
+                                peer_timeout,
+                            ) {
                                 eprintln!("owo-roomd: control peer closed: {err}");
                             }
                         }) {
@@ -374,26 +399,12 @@ pub fn run_daemon(
     Ok(())
 }
 
-fn make_error(code: ErrorCode, message: String) -> ErrorObject {
-    ErrorObject::new(code, message)
-}
-
-fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, ErrorObject> {
-    let val = serde_json::to_value(value).map_err(|err| {
-        make_error(
-            ErrorCode::InternalError,
-            format!("serialize response: {err}"),
-        )
-    })?;
-    value_to_map(val)
-}
-
 fn value_to_map(val: Value) -> Result<Map<String, Value>, ErrorObject> {
     match val {
         Value::Object(map) => Ok(map),
-        _ => Err(make_error(
+        _ => Err(ErrorObject::new(
             ErrorCode::InternalError,
-            "expected JSON object".to_owned(),
+            "expected JSON object",
         )),
     }
 }

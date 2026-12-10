@@ -4,23 +4,165 @@
 use std::env;
 use std::ffi::OsString;
 use std::io::{self, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread;
-use std::time::Duration;
+use std::thread::{self, JoinHandle};
 
 use owo_room_core::paths::RoomPaths;
 use owo_room_core::{DAEMON_BIN_NAME, ZERO_IDLE_PORTS, version};
 use owo_roomd::daemon::{SessionGuard, set_current_thread_utility_qos};
 use owo_roomd::service::{RoomServiceConfig, run_daemon};
 
-/// Global signal flag set from the async-signal-safe `SIGTERM` / `SIGINT` handler.
-static SIGNAL_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+const SIGNAL_STOP_IDENT: usize = 1;
 
-extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
-    SIGNAL_SHUTDOWN.store(true, Ordering::Relaxed);
+/// Zero-idle-CPU macOS `kqueue` (`EVFILT_SIGNAL`) waiter for `SIGTERM` and `SIGINT`.
+struct SignalWatcher {
+    kq: Arc<OwnedFd>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl SignalWatcher {
+    fn start(shutdown: Arc<AtomicBool>) -> io::Result<Self> {
+        // Ignore default disposition so `EVFILT_SIGNAL` receives SIGTERM/SIGINT cleanly.
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: `SIG_IGN` is a valid POSIX signal disposition for `SIGTERM`/`SIGINT`.
+            if unsafe { libc::signal(sig, libc::SIG_IGN) } == libc::SIG_ERR {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        // SAFETY: `kqueue()` takes no pointers and returns a new fd or -1.
+        let raw_kq = unsafe { libc::kqueue() };
+        if raw_kq < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw_kq` is a newly created valid file descriptor.
+        let kq = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_kq) });
+        // SAFETY: `kq` is a valid open file descriptor.
+        if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let changes = [
+            libc::kevent {
+                ident: libc::SIGTERM as usize,
+                filter: libc::EVFILT_SIGNAL,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+            libc::kevent {
+                ident: libc::SIGINT as usize,
+                filter: libc::EVFILT_SIGNAL,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+            libc::kevent {
+                ident: SIGNAL_STOP_IDENT,
+                filter: libc::EVFILT_USER,
+                flags: libc::EV_ADD | libc::EV_ENABLE | libc::EV_CLEAR,
+                fflags: 0,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            },
+        ];
+
+        // SAFETY: `changes` is a valid slice of kevent structs and `kq` is open.
+        if unsafe {
+            libc::kevent(
+                kq.as_raw_fd(),
+                changes.as_ptr(),
+                changes.len() as libc::c_int,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+
+        let kq_worker = Arc::clone(&kq);
+        let handle = thread::Builder::new()
+            .name("owo-room-signal-kqueue".to_owned())
+            .spawn(move || {
+                let _ = set_current_thread_utility_qos();
+                let mut ev = libc::kevent {
+                    ident: 0,
+                    filter: 0,
+                    flags: 0,
+                    fflags: 0,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                };
+                loop {
+                    // Pure blocking kernel wait (0% idle CPU, zero polling).
+                    // SAFETY: `ev` is a valid mutable stack kevent and `kq_worker` is open.
+                    let n = unsafe {
+                        libc::kevent(
+                            kq_worker.as_raw_fd(),
+                            std::ptr::null(),
+                            0,
+                            &raw mut ev,
+                            1,
+                            std::ptr::null(),
+                        )
+                    };
+                    if n < 0 {
+                        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                            continue;
+                        }
+                        break;
+                    }
+                    if n == 0 {
+                        continue;
+                    }
+                    if ev.filter == libc::EVFILT_SIGNAL {
+                        shutdown.store(true, Ordering::Release);
+                        break;
+                    }
+                    if ev.filter == libc::EVFILT_USER && ev.ident == SIGNAL_STOP_IDENT {
+                        break;
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            kq,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop(mut self) {
+        let trigger = libc::kevent {
+            ident: SIGNAL_STOP_IDENT,
+            filter: libc::EVFILT_USER,
+            flags: 0,
+            fflags: libc::NOTE_TRIGGER,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: `trigger` is a valid stack kevent and `self.kq` is open.
+        unsafe {
+            let _ = libc::kevent(
+                self.kq.as_raw_fd(),
+                &raw const trigger,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            );
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,29 +266,6 @@ fn help_text() -> String {
     )
 }
 
-fn install_signal_handlers() -> io::Result<()> {
-    SIGNAL_SHUTDOWN.store(false, Ordering::SeqCst);
-
-    // SAFETY: `sigaction` is a plain C struct; zero-initializing it and setting `sa_sigaction`
-    // to our async-signal-safe `extern "C" fn` handler is valid on POSIX/macOS.
-    let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
-    sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
-    sa.sa_flags = 0;
-
-    // SAFETY: `sa.sa_mask` is a valid `sigset_t` field inside `sa`.
-    if unsafe { libc::sigemptyset(&raw mut sa.sa_mask) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    for sig in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: `sa` points to a valid initialized `libc::sigaction` struct.
-        if unsafe { libc::sigaction(sig, &raw const sa, std::ptr::null_mut()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok(())
-}
-
 fn run<I, S, W, E>(args: I, mut out: W, mut err: E) -> ExitCode
 where
     I: IntoIterator<Item = S>,
@@ -175,24 +294,31 @@ where
             const { assert!(ZERO_IDLE_PORTS) };
             let _ = set_current_thread_utility_qos();
 
-            if let Err(sig_err) = install_signal_handlers() {
-                let _ = writeln!(err, "{DAEMON_BIN_NAME}: signal setup failed: {sig_err}");
-                return ExitCode::FAILURE;
-            }
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let sig_watcher = match SignalWatcher::start(Arc::clone(&shutdown)) {
+                Ok(w) => w,
+                Err(sig_err) => {
+                    let _ = writeln!(err, "{DAEMON_BIN_NAME}: signal setup failed: {sig_err}");
+                    return ExitCode::FAILURE;
+                }
+            };
 
             let paths = match RoomPaths::from_env() {
                 Ok(p) => p,
                 Err(path_err) => {
+                    sig_watcher.stop();
                     let _ = writeln!(err, "{DAEMON_BIN_NAME}: path resolution failed: {path_err}");
                     return ExitCode::FAILURE;
                 }
             };
 
+            let explicit_socket = socket.is_some();
             let socket_path = match socket {
                 Some(explicit) => explicit,
                 None => match paths.control_socket_path() {
                     Ok(p) => p,
                     Err(path_err) => {
+                        sig_watcher.stop();
                         let _ = writeln!(
                             err,
                             "{DAEMON_BIN_NAME}: control socket path failed: {path_err}"
@@ -202,37 +328,18 @@ where
                 },
             };
 
+            let explicit_config = config.is_some();
             let config_path = config.unwrap_or_else(|| paths.config_file());
             let owod_socket_path = owo_ctl::resolve_socket_path().ok();
 
             let mut svc_cfg = RoomServiceConfig::new(socket_path, config_path);
             svc_cfg.launchd = launchd;
+            svc_cfg.explicit_socket = explicit_socket;
+            svc_cfg.explicit_config = explicit_config;
             svc_cfg.owod_socket_path = owod_socket_path;
 
-            let shutdown = Arc::new(AtomicBool::new(false));
-            let shutdown_bridge = Arc::clone(&shutdown);
-            let bridge_stop = Arc::new(AtomicBool::new(false));
-            let bridge_stop_worker = Arc::clone(&bridge_stop);
-
-            let sig_thread = thread::Builder::new()
-                .name("owo-room-signal-bridge".to_owned())
-                .spawn(move || {
-                    let _ = set_current_thread_utility_qos();
-                    while !bridge_stop_worker.load(Ordering::Acquire) {
-                        if SIGNAL_SHUTDOWN.load(Ordering::Relaxed) {
-                            shutdown_bridge.store(true, Ordering::Release);
-                            break;
-                        }
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                });
-
             let result = run_daemon(svc_cfg, Arc::clone(&shutdown), SessionGuard::new());
-
-            bridge_stop.store(true, Ordering::Release);
-            if let Ok(handle) = sig_thread {
-                let _ = handle.join();
-            }
+            sig_watcher.stop();
 
             match result {
                 Ok(()) => ExitCode::SUCCESS,

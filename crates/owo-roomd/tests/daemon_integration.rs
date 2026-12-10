@@ -220,16 +220,22 @@ fn control_socket_peertoken_handshake_and_oversized_deep_frame_rejection()
         }
     }
 
-    // 4. Daemon is still healthy after rejecting malformed peers.
-    let mut check_client = CtlClient::connect(&sock, Duration::from_secs(2))?;
-    let _ = check_client.handshake(&test_hello_params())?;
-    let _ = check_client.call("ping", Map::new())?;
-    drop(check_client);
+    // 4. Daemon is still healthy after rejecting malformed peers, AND an idle connected peer
+    // must not stall daemon shutdown (regression for 30 s read_frame block).
+    let mut idle_client = CtlClient::connect(&sock, Duration::from_secs(2))?;
+    let _ = idle_client.handshake(&test_hello_params())?;
+    let _ = idle_client.call("ping", Map::new())?;
 
+    let stop_start = Instant::now();
     shutdown.store(true, Ordering::Release);
     daemon_thread
         .join()
         .map_err(|_| "daemon thread panicked")??;
+    assert!(
+        stop_start.elapsed() < Duration::from_secs(2),
+        "idle control.sock peer must not stall shutdown"
+    );
+    drop(idle_client);
     Ok(())
 }
 

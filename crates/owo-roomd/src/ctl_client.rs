@@ -18,7 +18,7 @@ use owo_ctl::{
     UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, read_frame,
     wait_ready, write_frame,
 };
-use owo_room_core::{SERVICE_ID, version};
+use owo_room_core::{SERVICE_ID, ZERO_IDLE_PORTS, version};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -229,6 +229,7 @@ fn run_ctl_client_loop(
     phase: Arc<AtomicU8>,
     shutdown: Arc<AtomicBool>,
 ) {
+    let started = Instant::now();
     let mut reconnect = ReconnectMachine::new(config.backoff, config.rng_seed);
     let mut watcher = config
         .owod_socket_path
@@ -332,15 +333,29 @@ fn run_ctl_client_loop(
 
         let max_frame_bytes = client.max_frame_bytes().min(MAX_FRAME_BYTES);
         let mut stream = client.into_inner();
-        let drained = serve_owod_session(
+        let exit = serve_owod_session(
             &mut stream,
             max_frame_bytes,
             &session_guard,
+            started,
             &phase,
             &shutdown,
         );
 
-        if drained || shutdown.load(Ordering::Acquire) {
+        match exit {
+            SessionExit::Drained => break,
+            SessionExit::HubDraining => {
+                // Back off before reconnecting so a draining hub does not cause a tight spin.
+                wait_backoff_or_dir_event(
+                    &mut reconnect,
+                    &mut watcher,
+                    &config.owod_socket_path,
+                    &shutdown,
+                );
+            }
+            SessionExit::Disconnected => {}
+        }
+        if shutdown.load(Ordering::Acquire) {
             break;
         }
     }
@@ -394,20 +409,26 @@ fn wait_backoff_or_dir_event(
     }
 }
 
-/// Serves an active `owod.sock` session until EOF, error, `update.drain`, or `shutdown`.
-///
-/// Returns `true` if `update.drain` initiated a graceful daemon shutdown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionExit {
+    Drained,
+    HubDraining,
+    Disconnected,
+}
+
+/// Serves an active `owod.sock` session until EOF, error, `hub.draining`, `update.drain`, or `shutdown`.
 fn serve_owod_session(
     stream: &mut std::os::unix::net::UnixStream,
     max_frame_bytes: usize,
     session_guard: &SessionGuard,
+    started: Instant,
     phase: &Arc<AtomicU8>,
     shutdown: &Arc<AtomicBool>,
-) -> bool {
+) -> SessionExit {
     while !shutdown.load(Ordering::Acquire) {
         let ready = match wait_ready(stream.as_raw_fd(), PollInterest::Readable, POLL_SLICE) {
             Ok(r) => r,
-            Err(_) => return false,
+            Err(_) => return SessionExit::Disconnected,
         };
         if !ready.readable && !ready.hangup {
             continue;
@@ -415,7 +436,7 @@ fn serve_owod_session(
 
         let frame = match read_frame(stream, max_frame_bytes) {
             Ok(env) => env,
-            Err(_) => return false,
+            Err(_) => return SessionExit::Disconnected,
         };
 
         match frame {
@@ -426,6 +447,7 @@ fn serve_owod_session(
                     stream,
                     max_frame_bytes,
                     session_guard,
+                    started.elapsed().as_secs(),
                     phase,
                     shutdown,
                 );
@@ -434,34 +456,40 @@ fn serve_owod_session(
                     Err(error) => Envelope::ResErr { id, error },
                 };
                 if write_frame(stream, &env, max_frame_bytes).is_err() {
-                    return should_exit;
+                    return if should_exit {
+                        SessionExit::Drained
+                    } else {
+                        SessionExit::Disconnected
+                    };
                 }
                 if should_exit {
-                    return true;
+                    return SessionExit::Drained;
                 }
             }
             Envelope::Notify { method, .. } => {
                 if method == "hub.draining" {
-                    return false;
+                    return SessionExit::HubDraining;
                 }
             }
             Envelope::Ping { ts_ms } => {
                 if write_frame(stream, &Envelope::Pong { ts_ms }, max_frame_bytes).is_err() {
-                    return false;
+                    return SessionExit::Disconnected;
                 }
             }
             Envelope::ResOk { .. } | Envelope::ResErr { .. } | _ => {}
         }
     }
-    false
+    SessionExit::Disconnected
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_owod_request(
     method: &str,
     raw_params: Map<String, Value>,
     stream: &mut std::os::unix::net::UnixStream,
     max_frame_bytes: usize,
     session_guard: &SessionGuard,
+    uptime_secs: u64,
     phase: &Arc<AtomicU8>,
     shutdown: &Arc<AtomicBool>,
 ) -> (Result<Map<String, Value>, ErrorObject>, bool) {
@@ -473,7 +501,7 @@ fn dispatch_owod_request(
             let res = match parsed {
                 Ok(params) => evaluate_update_prepare(&params, session_guard)
                     .and_then(|r| to_map(&r).map_err(|e| e.to_error_object())),
-                Err(err) => Err(make_error(
+                Err(err) => Err(ErrorObject::new(
                     ErrorCode::InvalidParams,
                     format!("update.prepare: {err}"),
                 )),
@@ -487,7 +515,7 @@ fn dispatch_owod_request(
                 Ok(p) => p,
                 Err(err) => {
                     return (
-                        Err(make_error(
+                        Err(ErrorObject::new(
                             ErrorCode::InvalidParams,
                             format!("update.drain: {err}"),
                         )),
@@ -527,8 +555,8 @@ fn dispatch_owod_request(
             let parsed: Result<CommandInvokeParams, _> =
                 serde_json::from_value(Value::Object(raw_params));
             let res = match parsed {
-                Ok(params) => handle_room_command(&params, session_guard),
-                Err(err) => Err(make_error(
+                Ok(params) => handle_room_command(&params, session_guard, uptime_secs),
+                Err(err) => Err(ErrorObject::new(
                     ErrorCode::InvalidParams,
                     format!("command.invoke: {err}"),
                 )),
@@ -536,7 +564,7 @@ fn dispatch_owod_request(
             (res, false)
         }
         other => (
-            Err(make_error(
+            Err(ErrorObject::new(
                 ErrorCode::MethodNotFound,
                 format!("unsupported method '{other}'"),
             )),
@@ -545,9 +573,12 @@ fn dispatch_owod_request(
     }
 }
 
-fn handle_room_command(
+/// Shared `command.invoke` dispatcher for both `control.sock` and `owod.sock` so both
+/// transports return identical `room.*` payloads.
+pub(crate) fn handle_room_command(
     params: &CommandInvokeParams,
     session_guard: &SessionGuard,
+    uptime_secs: u64,
 ) -> Result<Map<String, Value>, ErrorObject> {
     params.validate().map_err(|err| err.to_error_object())?;
     let output_val = match params.command.as_str() {
@@ -560,11 +591,13 @@ fn handle_room_command(
         "room.health" | "room.status" => json!({
             "service": SERVICE_ID,
             "version": version(),
+            "uptime_secs": uptime_secs,
             "active_call": session_guard.has_active_call(),
             "active_calls": session_guard.active_calls(),
+            "zero_idle_ports": ZERO_IDLE_PORTS,
         }),
         other => {
-            return Err(make_error(
+            return Err(ErrorObject::new(
                 ErrorCode::MethodNotFound,
                 format!("command '{other}' is not implemented in daemon skeleton"),
             ));
@@ -583,11 +616,7 @@ fn handle_room_command(
     to_map(&result).map_err(|e| e.to_error_object())
 }
 
-fn make_error(code: ErrorCode, message: String) -> ErrorObject {
-    ErrorObject::new(code, message)
-}
-
-fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, CtlError> {
+pub(crate) fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, CtlError> {
     match serde_json::to_value(value)
         .map_err(|err| CtlError::InvalidFrame(format!("serialize value: {err}")))?
     {

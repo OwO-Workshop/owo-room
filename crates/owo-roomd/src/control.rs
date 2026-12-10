@@ -7,13 +7,15 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
     AuditToken, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject,
-    HelloSnapshot, MAX_FRAME_BYTES, MAX_JSON_DEPTH, PeerAuthPolicy, ServerConfig, ThemePreset,
-    VerifiedPeer, check_json_depth, read_frame, set_nosigpipe, validate_audit_token_fields,
-    validate_frame_len, verify_peer_with_policy, write_frame,
+    HANDSHAKE_TIMEOUT_MS, HelloSnapshot, MAX_FRAME_BYTES, MAX_JSON_DEPTH, PeerAuthPolicy,
+    PollInterest, ServerConfig, ThemePreset, VerifiedPeer, check_json_depth, read_frame,
+    set_nosigpipe, validate_audit_token_fields, validate_frame_len, verify_peer_with_policy,
+    wait_ready, write_frame,
 };
 use owo_room_core::version;
 use serde_json::{Map, Value};
@@ -90,6 +92,23 @@ impl ControlListener {
         // owned exclusively by this process.
         let listener = unsafe { UnixListener::from_raw_fd(raw_fd) };
         Ok(Self::Launchd { listener, policy })
+    }
+
+    /// Probes macOS `launchd` for a pre-bound socket descriptor, returning `Ok(None)` when the
+    /// process was not launched by `launchd` (`ESRCH` / `ENOENT`).
+    pub fn adopt_launchd_if_present(
+        socket_name: &str,
+        policy: PeerAuthPolicy,
+    ) -> Result<Option<Self>, ControlError> {
+        match activate_launchd_socket_raw(socket_name)? {
+            Some(raw_fd) => {
+                // SAFETY: `activate_launchd_socket_raw` returns a valid, newly adopted listening
+                // socket fd with `FD_CLOEXEC` set.
+                let listener = unsafe { UnixListener::from_raw_fd(raw_fd) };
+                Ok(Some(Self::Launchd { listener, policy }))
+            }
+            None => Ok(None),
+        }
     }
 
     /// Returns the raw file descriptor for `kqueue` readiness polling.
@@ -171,16 +190,49 @@ pub fn control_server_config() -> ServerConfig {
     }
 }
 
+/// Poll slice used to keep `serve_control_connection` responsive to daemon shutdown.
+const PEER_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Waits for `fd` to become readable within `timeout`, returning `Ok(false)` if `shutdown` fires.
+fn wait_readable_or_shutdown(
+    fd: RawFd,
+    timeout: Duration,
+    shutdown: &AtomicBool,
+) -> Result<bool, ControlError> {
+    let deadline = Instant::now() + timeout;
+    while !shutdown.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ControlError::Ctl(CtlError::Timeout(
+                "timed out waiting for peer frame".to_owned(),
+            )));
+        }
+        let slice = (deadline - now).min(PEER_POLL_SLICE);
+        let ready = wait_ready(fd, PollInterest::Readable, slice)?;
+        if ready.readable || ready.hangup {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Serves a single verified `control.sock` peer speaking `owo-ctl`.
 ///
 /// Enforces mandatory frame #1 `hello` negotiation, `<= 256 KiB` frames, and JSON nesting
-/// depth `<= 64`. Oversized or overly-deep frames return a structured `owo-ctl` `ResErr`
-/// before closing cleanly without panicking.
+/// depth `<= 64`. Exits promptly when `shutdown` is set so idle peers never stall teardown.
+/// Oversized or overly-deep frames return a structured `owo-ctl` `ResErr` before closing cleanly.
 pub fn serve_control_connection<H: ControlHandler>(
     stream: UnixStream,
     peer: VerifiedPeer,
     handler: &H,
+    shutdown: &AtomicBool,
+    io_timeout: Duration,
 ) -> Result<(), ControlError> {
+    let handshake_timeout = Duration::from_millis(HANDSHAKE_TIMEOUT_MS).min(io_timeout);
+    if !wait_readable_or_shutdown(stream.as_raw_fd(), handshake_timeout, shutdown)? {
+        return Ok(());
+    }
+
     let mut session = CtlServerSession::new(stream, peer);
     let session_id = format!(
         "ses_{:08x}{:016x}",
@@ -218,6 +270,10 @@ pub fn serve_control_connection<H: ControlHandler>(
     let mut stream = session.into_inner();
 
     loop {
+        if !wait_readable_or_shutdown(stream.as_raw_fd(), io_timeout, shutdown)? {
+            return Ok(());
+        }
+
         let frame = match read_frame(&mut stream, max_frame_bytes) {
             Ok(env) => env,
             Err(err) if is_clean_eof(&err) => {
@@ -295,6 +351,17 @@ fn is_clean_eof(err: &CtlError) -> bool {
 
 #[cfg(target_os = "macos")]
 fn activate_launchd_socket(socket_name: &str) -> Result<RawFd, ControlError> {
+    match activate_launchd_socket_raw(socket_name)? {
+        Some(fd) => Ok(fd),
+        None => Err(ControlError::LaunchdActivation {
+            name: socket_name.to_owned(),
+            reason: "process is not managed by launchd or socket name not found".to_owned(),
+        }),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn activate_launchd_socket_raw(socket_name: &str) -> Result<Option<RawFd>, ControlError> {
     unsafe extern "C" {
         fn launch_activate_socket(
             name: *const libc::c_char,
@@ -315,6 +382,9 @@ fn activate_launchd_socket(socket_name: &str) -> Result<RawFd, ControlError> {
     // out-pointers populated by `launch_activate_socket`. On success, `fds` is heap-allocated
     // by libSystem and freed below with `libc::free`.
     let rc = unsafe { launch_activate_socket(c_name.as_ptr(), &mut fds, &mut cnt) };
+    if rc == libc::ESRCH || rc == libc::ENOENT {
+        return Ok(None);
+    }
     if rc != 0 {
         return Err(ControlError::LaunchdActivation {
             name: socket_name.to_owned(),
@@ -353,7 +423,20 @@ fn activate_launchd_socket(socket_name: &str) -> Result<RawFd, ControlError> {
             reason: "launch_activate_socket returned negative descriptor".to_owned(),
         });
     }
-    Ok(primary_fd)
+
+    // Prevent future child processes from inheriting the adopted launchd listener fd.
+    // SAFETY: `primary_fd` is a valid open file descriptor owned by this process.
+    if unsafe { libc::fcntl(primary_fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        let err = io::Error::last_os_error();
+        // SAFETY: closing `primary_fd` on setup failure avoids leaking the descriptor.
+        unsafe { libc::close(primary_fd) };
+        return Err(ControlError::LaunchdActivation {
+            name: socket_name.to_owned(),
+            reason: format!("fcntl(FD_CLOEXEC) failed: {err}"),
+        });
+    }
+
+    Ok(Some(primary_fd))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -362,6 +445,11 @@ fn activate_launchd_socket(socket_name: &str) -> Result<RawFd, ControlError> {
         name: socket_name.to_owned(),
         reason: "launchd socket activation is only supported on macOS".to_owned(),
     })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn activate_launchd_socket_raw(_socket_name: &str) -> Result<Option<RawFd>, ControlError> {
+    Ok(None)
 }
 
 #[cfg(test)]

@@ -354,6 +354,14 @@ pub fn build_ability_manifest() -> AbilityManifest {
 /// - any nested key matching raw media, PTY, credential, or PII indicators,
 /// - serialized JSON payloads exceeding [`MAX_METADATA_EVENT_BYTES`] (`4_096` bytes).
 pub fn validate_metadata_event(topic: &str, payload: &Map<String, Value>) -> Result<(), CtlError> {
+    serialize_metadata_event(topic, payload).map(|_| ())
+}
+
+/// Validates and serializes a metadata-only `room.*` event payload to compact JSON bytes.
+pub fn serialize_metadata_event(
+    topic: &str,
+    payload: &Map<String, Value>,
+) -> Result<Vec<u8>, CtlError> {
     if !is_valid_event_topic(topic) || !topic.starts_with("room.") {
         return Err(CtlError::InvalidParams(format!(
             "invalid room event topic '{topic}' (must start with 'room.')"
@@ -371,17 +379,7 @@ pub fn validate_metadata_event(topic: &str, payload: &Map<String, Value>) -> Res
         });
     }
 
-    Ok(())
-}
-
-/// Validates and serializes a metadata-only `room.*` event payload to compact JSON bytes.
-pub fn serialize_metadata_event(
-    topic: &str,
-    payload: &Map<String, Value>,
-) -> Result<Vec<u8>, CtlError> {
-    validate_metadata_event(topic, payload)?;
-    serde_json::to_vec(payload)
-        .map_err(|err| CtlError::InvalidFrame(format!("serialize room event: {err}")))
+    Ok(encoded)
 }
 
 fn scan_metadata_only_map(map: &Map<String, Value>) -> Result<(), CtlError> {
