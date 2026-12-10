@@ -8,11 +8,10 @@
 //! - Structured RFC 3339 UTC timestamps.
 //! - Zero raw secrets, capability tokens, approval tokens, or raw stdin bytes ever logged.
 
-use std::ffi::CString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -183,54 +182,32 @@ impl PtyAuditLogger {
 }
 
 fn open_append_0600_nofollow(path: &Path) -> Result<File, PtyAuditError> {
-    let c_path =
-        CString::new(path.as_os_str().as_bytes()).map_err(|_| PtyAuditError::InvalidPath {
-            path: path.to_path_buf(),
+    let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // `O_NONBLOCK` prevents blocking on a pre-planted FIFO before `meta.is_file()`.
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(flags)
+        .mode(0o600)
+        .open(path)
+        .map_err(|err| match err.raw_os_error() {
+            Some(libc::ELOOP) => PtyAuditError::SymlinkRejected {
+                path: path.to_path_buf(),
+            },
+            Some(libc::ENXIO) => PtyAuditError::NotRegularFile {
+                path: path.to_path_buf(),
+            },
+            _ => PtyAuditError::Io {
+                path: path.to_path_buf(),
+                source: err,
+            },
         })?;
 
-    let flags = libc::O_WRONLY
-        | libc::O_CREAT
-        | libc::O_APPEND
-        | libc::O_NOFOLLOW
-        | libc::O_NONBLOCK
-        | libc::O_CLOEXEC;
-    // SAFETY: `c_path` is a valid NUL-terminated C string and `mode` is passed as `c_uint`
-    // for `O_CREAT` on Darwin/POSIX. `O_NONBLOCK` prevents blocking on a pre-planted FIFO.
-    let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags, 0o600 as libc::c_uint) };
-    if raw_fd < 0 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return Err(PtyAuditError::SymlinkRejected {
-                path: path.to_path_buf(),
-            });
-        }
-        if err.raw_os_error() == Some(libc::ENXIO) {
-            return Err(PtyAuditError::NotRegularFile {
-                path: path.to_path_buf(),
-            });
-        }
-        return Err(PtyAuditError::Io {
-            path: path.to_path_buf(),
-            source: err,
-        });
-    }
-
-    // SAFETY: `raw_fd` was just returned by `libc::open` and is owned exclusively here.
-    let file = unsafe { File::from_raw_fd(raw_fd) };
-
-    // SAFETY: `libc::stat` is a plain C struct of integer/timespec scalars; all-zero bytes
-    // is a valid bit pattern before `fstat` overwrites it.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `file.as_raw_fd()` is an open descriptor and `st` is a valid mutable `libc::stat`.
-    let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
-    if rc != 0 {
-        return Err(PtyAuditError::Io {
-            path: path.to_path_buf(),
-            source: io::Error::last_os_error(),
-        });
-    }
-
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+    let meta = file.metadata().map_err(|source| PtyAuditError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if !meta.file_type().is_file() {
         return Err(PtyAuditError::NotRegularFile {
             path: path.to_path_buf(),
         });
@@ -252,14 +229,14 @@ fn open_append_0600_nofollow(path: &Path) -> Result<File, PtyAuditError> {
 
     // SAFETY: `geteuid` has no preconditions and always succeeds.
     let expected_uid = unsafe { libc::geteuid() };
-    if st.st_uid != expected_uid {
+    if meta.uid() != expected_uid {
         return Err(PtyAuditError::OwnerMismatch {
             expected: expected_uid,
-            found: st.st_uid,
+            found: meta.uid(),
         });
     }
 
-    let mode = u32::from(st.st_mode) & 0o777;
+    let mode = meta.mode() & 0o777;
     if mode != 0o600 {
         return Err(PtyAuditError::InsecurePermissions {
             path: path.to_path_buf(),
@@ -307,7 +284,9 @@ const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CString;
     use std::fs;
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::sync::atomic::{AtomicU64, Ordering};
 

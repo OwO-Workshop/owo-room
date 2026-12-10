@@ -26,7 +26,7 @@ rust-embed = "8"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "net", "rt", "signal", "sync", "time"] }
 toml.workspace = true
 zeroize.workspace = true
 
