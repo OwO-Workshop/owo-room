@@ -337,6 +337,8 @@ where
             svc_cfg.explicit_socket = explicit_socket;
             svc_cfg.explicit_config = explicit_config;
             svc_cfg.owod_socket_path = owod_socket_path;
+            svc_cfg.speak_socket_path =
+                owo_roomd::speak_watcher::default_speak_control_socket_path();
             svc_cfg.approvals_dir = Some(paths.runtime_dir().join("approvals"));
             svc_cfg.policy_path = Some(paths.config_dir().join("mcp-policy.toml"));
 

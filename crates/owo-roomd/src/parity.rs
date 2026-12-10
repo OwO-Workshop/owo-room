@@ -124,7 +124,9 @@ impl ParityTool {
             | "get_recording_state"
             | "list_shared_terminals"
             | "list_approvals"
-            | "stop_room" => json!({
+            | "stop_room"
+            | "speak_meeting_start"
+            | "speak_meeting_stop" => json!({
                 "type": "object",
                 "properties": {},
                 "required": [],
@@ -395,7 +397,7 @@ pub const PARITY_TOOLS: &[ParityTool] = &[
         idempotent: false,
         cli_flags: &[],
     },
-    // AllowSafety (3 actions — instant kill-switches, never blocked by approval prompts)
+    // AllowSafety (5 actions — instant kill-switches and host-only Speak controls)
     ParityTool {
         action: "stop_room",
         cli_subcommand: "stop_room",
@@ -423,6 +425,26 @@ pub const PARITY_TOOLS: &[ParityTool] = &[
         mcp_tool: "owo_room_revoke_terminal_share",
         tier: ParityTier::AllowSafety,
         description: "Kill-switch: immediately stop streaming a shared terminal pane and revoke all remote input grants.",
+        idempotent: true,
+        cli_flags: &[],
+    },
+    ParityTool {
+        action: "speak_meeting_start",
+        cli_subcommand: "speak_meeting_start",
+        ctl_command: "room.speak_meeting_start",
+        mcp_tool: "owo_room_speak_meeting_start",
+        tier: ParityTier::AllowSafety,
+        description: "Host-only 1-click bridge: start OwO Speak Meeting Mode recording via owod.sock with Pillar 1 control.sock fallback.",
+        idempotent: true,
+        cli_flags: &[],
+    },
+    ParityTool {
+        action: "speak_meeting_stop",
+        cli_subcommand: "speak_meeting_stop",
+        ctl_command: "room.speak_meeting_stop",
+        mcp_tool: "owo_room_speak_meeting_stop",
+        tier: ParityTier::AllowSafety,
+        description: "Host-only 1-click bridge: stop OwO Speak Meeting Mode recording via owod.sock with Pillar 1 control.sock fallback.",
         idempotent: true,
         cli_flags: &[],
     },
@@ -617,13 +639,18 @@ mod tests {
             .filter(|t| t.tier == ParityTier::AllowSafety)
             .map(|t| t.action)
             .collect();
-        let expected_allow_safety: HashSet<&str> =
-            ["stop_room", "kick_peer", "revoke_terminal_share"]
-                .into_iter()
-                .collect();
+        let expected_allow_safety: HashSet<&str> = [
+            "stop_room",
+            "kick_peer",
+            "revoke_terminal_share",
+            "speak_meeting_start",
+            "speak_meeting_stop",
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(allow_safety, expected_allow_safety);
 
-        assert_eq!(PARITY_TOOLS.len(), 16);
+        assert_eq!(PARITY_TOOLS.len(), 18);
     }
 
     #[test]

@@ -34,6 +34,8 @@ pub enum CallerTransport {
     OwodControlPlane,
     /// Untrusted/agent MCP transport (`owo mcp --service room`).
     Mcp,
+    /// Remote guest transport (strictly forbidden from invoking host control-plane actions).
+    RemoteGuest,
 }
 
 /// Actor identity claimed by the caller.
@@ -404,6 +406,13 @@ impl RoomPolicy {
         action_name: &str,
         caller: &CallerContext,
     ) -> Result<PolicyDecision, PolicyError> {
+        if caller.transport == CallerTransport::RemoteGuest {
+            return Ok(PolicyDecision::Deny {
+                reason: "remote guests are unauthorized to invoke host control-plane actions"
+                    .to_owned(),
+            });
+        }
+
         if caller.transport == CallerTransport::Mcp && caller.claimed_actor == ClaimedActor::Human {
             return Err(PolicyError::SpoofedHumanActor);
         }
@@ -413,6 +422,22 @@ impl RoomPolicy {
                 reason: format!("unknown room action '{action_name}' (fail-closed)"),
             });
         };
+
+        // Host-only OwO Speak 1-click meeting controls are restricted strictly to the local host
+        // control plane (`DirectControlSock` / `OwodControlPlane`); reject MCP/remote callers.
+        if matches!(tool.action, "speak_meeting_start" | "speak_meeting_stop")
+            && !matches!(
+                caller.transport,
+                CallerTransport::DirectControlSock | CallerTransport::OwodControlPlane
+            )
+        {
+            return Ok(PolicyDecision::Deny {
+                reason: format!(
+                    "host-only action '{}': only local host control plane may control OwO Speak recording",
+                    tool.action
+                ),
+            });
+        }
 
         // Emergency kill-switches execute immediately without approval prompts even under
         // restricted or fail-closed policy states.

@@ -24,7 +24,7 @@ use crate::control::{
     ControlError, ControlHandler, ControlListener, LAUNCHD_CONTROL_SOCKET_NAME,
     serve_control_connection,
 };
-use crate::control_rpc::ControlRpcDispatcher;
+use crate::control_rpc::{ControlRpcDispatcher, SpeakBridgeConfig};
 use crate::ctl_client::{
     CtlClientConfig, CtlClientHandle, evaluate_update_drain, evaluate_update_prepare,
     to_map as ctl_to_map,
@@ -35,6 +35,7 @@ use crate::daemon::{
     set_current_thread_utility_qos,
 };
 use crate::policy::{CallerContext, ClaimedActor, RoomPolicy};
+use crate::speak_watcher::{SpeakWatcher, SpeakWatcherConfig};
 
 /// Accept-loop poll slice so `SIGTERM` / `SIGINT` / `update.drain` exit promptly.
 const ACCEPT_POLL_SLICE: Duration = Duration::from_millis(50);
@@ -64,6 +65,8 @@ pub struct RoomServiceConfig {
     pub config_path: PathBuf,
     /// Optional `owod.sock` path for outbound control-plane registration.
     pub owod_socket_path: Option<PathBuf>,
+    /// Optional Pillar 1 fallback `speak/control.sock` path (defaults to `~/Library/Application Support/owo/speak/control.sock`).
+    pub speak_socket_path: Option<PathBuf>,
     /// Optional standalone `0600` directory for persisted Pillar 5 `apr_<hex>.json` approval cards.
     pub approvals_dir: Option<PathBuf>,
     /// Optional `mcp-policy.toml` path for fail-closed policy enforcement.
@@ -90,6 +93,7 @@ impl RoomServiceConfig {
             socket_path,
             config_path,
             owod_socket_path: None,
+            speak_socket_path: None,
             approvals_dir: None,
             policy_path: None,
             launchd: false,
@@ -348,7 +352,22 @@ pub fn run_daemon(
         Some(dir) => AdmitApprovalStore::with_fallback_dir(dir),
         None => AdmitApprovalStore::new(),
     };
-    let dispatcher = match cfg.policy_path.clone() {
+    let speak_watcher = if cfg.owod_socket_path.is_some() || cfg.speak_socket_path.is_some() {
+        let mut watch_cfg =
+            SpeakWatcherConfig::new(cfg.owod_socket_path.clone(), cfg.speak_socket_path.clone());
+        watch_cfg.peer_policy = cfg.peer_policy.clone();
+        match SpeakWatcher::start(watch_cfg) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                eprintln!("owo-roomd: speak watcher disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let base_dispatcher = match cfg.policy_path.clone() {
         Some(policy_path) => {
             ControlRpcDispatcher::with_policy_path(session_guard.clone(), approvals, policy_path)
         }
@@ -357,6 +376,17 @@ pub fn run_daemon(
             approvals,
             RoomPolicy::standard_loaded(),
         ),
+    };
+    let speak_bridge = SpeakBridgeConfig {
+        owod_socket_path: cfg.owod_socket_path.clone(),
+        speak_socket_path: cfg.speak_socket_path.clone(),
+        peer_policy: cfg.peer_policy.clone(),
+    };
+    let dispatcher = match speak_watcher.as_ref() {
+        Some(watcher) => base_dispatcher
+            .with_speak_state(watcher.handle())
+            .with_speak_bridge(speak_bridge),
+        None => base_dispatcher.with_speak_bridge(speak_bridge),
     };
 
     let ctl_handle = if let Some(owod_sock) = cfg.owod_socket_path.clone() {
@@ -481,6 +511,9 @@ pub fn run_daemon(
 
     if let Some(handle) = ctl_handle {
         handle.stop();
+    }
+    if let Some(watcher) = speak_watcher {
+        watcher.stop();
     }
 
     for worker in workers {

@@ -5,7 +5,7 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,7 +18,7 @@ use owo_ctl::{
 };
 use owo_room_core::approval::{AdmitApprovalStore, ApprovalId};
 use owo_roomd::control::{ControlListener, serve_control_connection};
-use owo_roomd::control_rpc::ControlRpcDispatcher;
+use owo_roomd::control_rpc::{ControlRpcDispatcher, SpeakBridgeConfig};
 use owo_roomd::daemon::{ConnectionGate, SessionGuard};
 use owo_roomd::parity::PARITY_TOOLS;
 use owo_roomd::service::RoomService;
@@ -169,7 +169,7 @@ fn service_rpc_v1_end_to_end_parity_approval_and_ingress_roundtrip()
 
     let server = RunningControlServer::start(sock.clone(), approvals_dir.clone(), policy_path)?;
 
-    // 1. Service RPC v1 `service/describe` exposes all 16 PARITY_TOOLS entries.
+    // 1. Service RPC v1 `service/describe` exposes all 18 PARITY_TOOLS entries.
     let mut stream = UnixStream::connect(&server.socket_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -467,5 +467,203 @@ fn allow_safety_kill_switches_execute_immediately_under_restricted_and_missing_p
         Some("revoked")
     );
 
+    Ok(())
+}
+
+#[test]
+fn host_speak_meeting_bridge_and_remote_guest_rejection() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = TestDir::new("speak-auth")?;
+    let sock = dir.path().join("control.sock");
+    let speak_sock = dir.path().join("speak.sock");
+    let approvals_dir = dir.path().join("approvals");
+    let policy_path = dir.path().join("mcp-policy.toml");
+    write_policy(
+        &policy_path,
+        "schema_version = 1\n[services.room]\nmode = \"allow\"\n",
+    )?;
+
+    // Mock Pillar 1 `speak/control.sock` accepting direct `meeting.start` / `meeting.stop`
+    // after returning unsupported on `command.invoke` (verifying both fallback steps).
+    let speak_listener = UnixListener::bind(&speak_sock)?;
+    fs::set_permissions(&speak_sock, fs::Permissions::from_mode(0o600))?;
+    let speak_calls = Arc::new(AtomicU64::new(0));
+    let speak_calls_bg = Arc::clone(&speak_calls);
+    let speak_stop = Arc::new(AtomicBool::new(false));
+    let speak_stop_bg = Arc::clone(&speak_stop);
+    speak_listener.set_nonblocking(true)?;
+    let speak_server = thread::spawn(move || {
+        while !speak_stop_bg.load(Ordering::Acquire) {
+            match speak_listener.accept() {
+                Ok((mut s, _)) => {
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let Ok(cloned) = s.try_clone() else {
+                        continue;
+                    };
+                    let mut r = BufReader::new(cloned);
+                    let mut line = String::new();
+                    if r.read_line(&mut line).is_ok()
+                        && let Ok(val) = serde_json::from_str::<Value>(&line)
+                    {
+                        let op = val.get("op").and_then(Value::as_str).unwrap_or("");
+                        let reply = match op {
+                            "command.invoke" => {
+                                "{\"ok\":false,\"error\":{\"code\":\"unknown_op\",\"message\":\"unsupported\"}}\n"
+                            }
+                            "meeting.start" => {
+                                speak_calls_bg.fetch_add(1, Ordering::AcqRel);
+                                "{\"ok\":true,\"data\":{\"active\":true,\"elapsed_secs\":0}}\n"
+                            }
+                            "meeting.stop" => {
+                                speak_calls_bg.fetch_add(1, Ordering::AcqRel);
+                                "{\"ok\":true,\"data\":{\"active\":false,\"elapsed_secs\":12}}\n"
+                            }
+                            _ => {
+                                "{\"ok\":false,\"error\":{\"code\":\"bad_op\",\"message\":\"bad\"}}\n"
+                            }
+                        };
+                        let _ = s.write_all(reply.as_bytes());
+                        let _ = s.flush();
+                    }
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    let session_guard = SessionGuard::new();
+    let approvals = AdmitApprovalStore::with_fallback_dir(approvals_dir);
+    let dispatcher =
+        ControlRpcDispatcher::with_policy_path(session_guard.clone(), approvals, policy_path)
+            .with_speak_bridge(SpeakBridgeConfig {
+                owod_socket_path: None,
+                speak_socket_path: Some(speak_sock),
+                peer_policy: owo_ctl::PeerAuthPolicy::default(),
+            });
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let service = Arc::new(RoomService::with_dispatcher(
+        session_guard,
+        ConnectionGate::new(16),
+        dispatcher,
+        Arc::clone(&shutdown),
+        None,
+    ));
+
+    let listener = ControlListener::bind(&sock)?;
+    listener.set_nonblocking(true)?;
+    let svc_bg = Arc::clone(&service);
+    let stop_bg = Arc::clone(&shutdown);
+    let server_handle = thread::spawn(move || {
+        let mut workers = Vec::new();
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept_verified() {
+                Ok((stream, peer)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let s = Arc::clone(&svc_bg);
+                    let sh = Arc::clone(&stop_bg);
+                    workers.push(thread::spawn(move || {
+                        let _ = serve_control_connection(
+                            stream,
+                            peer,
+                            s.as_ref(),
+                            sh.as_ref(),
+                            Duration::from_secs(5),
+                        );
+                    }));
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        for w in workers {
+            let _ = w.join();
+        }
+    });
+
+    let mut stream = UnixStream::connect(&sock)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    // 1. Remote guest attempting `speak_meeting_start` / `speak_meeting_stop` is rejected with zero side effects.
+    for (id, action, transport) in [
+        (1, "speak_meeting_start", "guest"),
+        (2, "speak_meeting_stop", "remote_guest"),
+        (3, "speak_meeting_start", "mcp"),
+    ] {
+        let resp = rpc_roundtrip(
+            &mut stream,
+            &mut reader,
+            id,
+            "ctl/call",
+            json!({
+                "name": action,
+                "arguments": {},
+                "transport": transport,
+                "caller_id": "guest:remote"
+            }),
+        )?;
+        assert!(
+            resp.get("error").is_some(),
+            "expected unauthorized error for {action} over {transport}: {resp}"
+        );
+    }
+    assert_eq!(
+        speak_calls.load(Ordering::Acquire),
+        0,
+        "rejected callers must cause zero side effects on speak/control.sock"
+    );
+
+    // 2. Host call over direct control plane succeeds and updates live recording state.
+    let start_resp = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        10,
+        "ctl/call",
+        json!({ "name": "speak_meeting_start", "arguments": {} }),
+    )?;
+    assert_eq!(
+        start_resp
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str),
+        Some("started")
+    );
+    assert_eq!(
+        start_resp
+            .get("result")
+            .and_then(|r| r.get("active"))
+            .and_then(Value::as_bool),
+        Some(true)
+    );
+
+    let stop_resp = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        11,
+        "ctl/call",
+        json!({ "name": "speak_meeting_stop", "arguments": {} }),
+    )?;
+    assert_eq!(
+        stop_resp
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str),
+        Some("stopped")
+    );
+    assert_eq!(
+        stop_resp
+            .get("result")
+            .and_then(|r| r.get("active"))
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(speak_calls.load(Ordering::Acquire), 2);
+
+    shutdown.store(true, Ordering::Release);
+    speak_stop.store(true, Ordering::Release);
+    let _ = server_handle.join();
+    let _ = speak_server.join();
     Ok(())
 }

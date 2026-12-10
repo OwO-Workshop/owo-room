@@ -1,6 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { extractAndScrubFragmentToken, mapCloseEventToUiState } from '../call/signaling.js';
+import {
+  SignalingClient,
+  extractAndScrubFragmentToken,
+  mapCloseEventToUiState,
+} from '../call/signaling.js';
 
 test('extractAndScrubFragmentToken extracts #k= guest token and scrubs hash via replaceState', () => {
   const replaced = [];
@@ -41,4 +45,21 @@ test('mapCloseEventToUiState maps capacity, auth, denial, kick, and room_ended c
   assert.equal(mapCloseEventToUiState(4003, 'admission denied').state, 'denied');
   assert.equal(mapCloseEventToUiState(4008, 'kicked by host').state, 'kicked');
   assert.equal(mapCloseEventToUiState(1001, 'room closed').state, 'room_ended');
+});
+
+test('SignalingClient dispatches recording_status true, join snapshot, and false', () => {
+  const seen = [];
+  const client = new SignalingClient({
+    onRecordingState: (msg) => seen.push(msg),
+  });
+
+  client._dispatch({ type: 'recording_status', recording: true });
+  client._dispatch({ type: 'recording_status', recording: false });
+  client._dispatch({ type: 'recording_status', recording: true });
+
+  assert.deepEqual(seen, [
+    { type: 'recording_status', recording: true },
+    { type: 'recording_status', recording: false },
+    { type: 'recording_status', recording: true },
+  ]);
 });

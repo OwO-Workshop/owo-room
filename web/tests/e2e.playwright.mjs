@@ -222,7 +222,7 @@ function startHarnessServer() {
           peers: existing,
         });
         if (recording) {
-          ws.sendJson({ type: 'recording_state', recording: true, source: 'owo_speak' });
+          ws.sendJson({ type: 'recording_status', recording: true });
         }
         for (const [id, other] of admitted.entries()) {
           if (id !== peerId) other.ws.sendJson({ type: 'peer_joined', peer: summary });
@@ -285,7 +285,7 @@ function startHarnessServer() {
         peers: existing,
       });
       if (recording) {
-        entry.ws.sendJson({ type: 'recording_state', recording: true, source: 'owo_speak' });
+        entry.ws.sendJson({ type: 'recording_status', recording: true });
       }
       for (const [id, other] of admitted.entries()) {
         if (id !== peerId) other.ws.sendJson({ type: 'peer_joined', peer: summary });
@@ -296,7 +296,7 @@ function startHarnessServer() {
   function setRecording(next) {
     recording = next;
     for (const peer of admitted.values()) {
-      peer.ws.sendJson({ type: 'recording_state', recording, source: 'owo_speak' });
+      peer.ws.sendJson({ type: 'recording_status', recording });
     }
   }
 

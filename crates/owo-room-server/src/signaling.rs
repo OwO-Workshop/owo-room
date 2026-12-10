@@ -259,7 +259,10 @@ pub enum ServerMessage {
         sdp_m_line_index: Option<u16>,
     },
     /// Mandatory visible `OwO Speak` recording transparency broadcast (`REQUIRE_VISIBLE_REC_INDICATOR`).
-    RecordingState { recording: bool, source: String },
+    ///
+    /// Serializes strictly `{"type":"recording_status","recording":<bool>}` — zero transcripts,
+    /// speaker names, PII, or `record_id`.
+    RecordingStatus { recording: bool },
     /// Typed signaling error frame.
     Error { code: String, message: String },
 }
@@ -314,10 +317,9 @@ impl fmt::Debug for ServerMessage {
                 .field("sdp_mid", sdp_mid)
                 .field("sdp_m_line_index", sdp_m_line_index)
                 .finish(),
-            Self::RecordingState { recording, source } => f
-                .debug_struct("RecordingState")
+            Self::RecordingStatus { recording } => f
+                .debug_struct("RecordingStatus")
                 .field("recording", recording)
-                .field("source", source)
                 .finish(),
             Self::Error { code, message } => f
                 .debug_struct("Error")
@@ -625,10 +627,9 @@ impl SignalingHub {
             peers: existing_peers,
         });
         if st.recording {
-            admitted_entry.sink.send(ServerMessage::RecordingState {
-                recording: true,
-                source: "owo_speak".to_owned(),
-            });
+            admitted_entry
+                .sink
+                .send(ServerMessage::RecordingStatus { recording: true });
         }
 
         for other in st.admitted.values() {
@@ -770,10 +771,7 @@ impl SignalingHub {
         };
         st.recording = recording;
         for peer in st.admitted.values() {
-            peer.sink.send(ServerMessage::RecordingState {
-                recording,
-                source: "owo_speak".to_owned(),
-            });
+            peer.sink.send(ServerMessage::RecordingStatus { recording });
         }
     }
 
@@ -904,10 +902,7 @@ fn handle_host_join(
         peers: existing_peers,
     });
     if st.recording {
-        sink.send(ServerMessage::RecordingState {
-            recording: true,
-            source: "owo_speak".to_owned(),
-        });
+        sink.send(ServerMessage::RecordingStatus { recording: true });
     }
 
     for other in st.admitted.values() {
@@ -1391,15 +1386,20 @@ mod tests {
 
         hub.set_recording_state(true);
         assert!(hub.is_recording());
+        let host_msg = host_rx.try_recv().ok();
         assert_eq!(
-            host_rx.try_recv().ok(),
-            Some(ServerMessage::RecordingState {
-                recording: true,
-                source: "owo_speak".to_owned(),
-            })
+            host_msg,
+            Some(ServerMessage::RecordingStatus { recording: true })
         );
+        if let Some(ref msg) = host_msg {
+            let wire = serde_json::to_string(msg)?;
+            assert_eq!(wire, r#"{"type":"recording_status","recording":true}"#);
+            assert!(!wire.contains("transcript"));
+            assert!(!wire.contains("record_id"));
+            assert!(!wire.contains("source"));
+        }
 
-        // Late-joining guest receives RecordingState immediately upon admission.
+        // Late-joining guest receives RecordingStatus immediately upon admission.
         let (guest_sink, mut guest_rx, _guest_close) = PeerSink::channel();
         let mut guest_peer = None;
         hub.handle_client_message(
@@ -1423,11 +1423,40 @@ mod tests {
         ));
         assert_eq!(
             guest_rx.try_recv().ok(),
-            Some(ServerMessage::RecordingState {
-                recording: true,
-                source: "owo_speak".to_owned(),
-            })
+            Some(ServerMessage::RecordingStatus { recording: true })
+        );
+
+        // Clearing recording broadcasts `{"type":"recording_status","recording":false}` to all peers.
+        assert!(matches!(
+            host_rx.try_recv(),
+            Ok(ServerMessage::PeerJoined { .. })
+        ));
+        hub.set_recording_state(false);
+        assert!(!hub.is_recording());
+        assert_eq!(
+            host_rx.try_recv().ok(),
+            Some(ServerMessage::RecordingStatus { recording: false })
+        );
+        assert_eq!(
+            guest_rx.try_recv().ok(),
+            Some(ServerMessage::RecordingStatus { recording: false })
         );
         Ok(())
+    }
+
+    #[test]
+    fn remote_guest_recording_control_frames_rejected_fail_closed() {
+        for forbidden in [
+            r#"{"type":"speak_meeting_start"}"#,
+            r#"{"type":"speak_meeting_stop"}"#,
+            r#"{"type":"recording_status","recording":true}"#,
+            r#"{"type":"recording_status","recording":false}"#,
+        ] {
+            let parsed: Result<ClientMessage, _> = serde_json::from_str(forbidden);
+            assert!(
+                parsed.is_err(),
+                "remote guest frame must be rejected fail-closed: {forbidden}"
+            );
+        }
     }
 }

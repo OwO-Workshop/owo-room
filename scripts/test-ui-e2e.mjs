@@ -199,6 +199,24 @@ function handleApi(pathname, method, body, backend, res) {
         require_visible_indicator: true,
       });
       return;
+    case 'speak_meeting_start':
+      backend.recording = { speak_available: true, recording: true };
+      sendJson(res, 200, {
+        status: 'started',
+        transport: 'owod',
+        active: true,
+        require_visible_indicator: true,
+      });
+      return;
+    case 'speak_meeting_stop':
+      backend.recording = { speak_available: true, recording: false };
+      sendJson(res, 200, {
+        status: 'stopped',
+        transport: 'owod',
+        active: false,
+        require_visible_indicator: true,
+      });
+      return;
     case 'list_shared_terminals':
       sendJson(res, 200, { terminals: backend.terminals, allow_unapproved_remote_input: false });
       return;
@@ -432,7 +450,8 @@ async function run() {
     await page.click('[data-peer-id="peer-alice"] .owo-btn-danger');
     await page.waitForFunction(() => !document.querySelector('[data-peer-id="peer-alice"]'));
 
-    // 6. OwO Speak REC pill: hidden when speak_available: false, active when recording: true.
+    // 6. OwO Speak REC pill: hidden when speak_available: false, active when recording: true,
+    //    and 1-click toggle invokes speak_meeting_stop / speak_meeting_start.
     let recHidden = await page.$eval('#speak-rec-pill', (el) => el.classList.contains('is-hidden'));
     assert.equal(recHidden, true, 'REC pill must be hidden when speak_available is false');
 
@@ -441,6 +460,22 @@ async function run() {
     await page.waitForFunction(() => !document.getElementById('speak-rec-pill').classList.contains('is-hidden'));
     const recText = await page.textContent('#speak-rec-pill');
     assert.ok(recText.includes('REC ACTIVE'), `expected REC ACTIVE, got ${recText}`);
+
+    // 1-click toggle while active -> speak_meeting_stop -> Speak Ready
+    await page.click('#speak-rec-pill');
+    await page.waitForFunction(() => document.getElementById('speak-rec-pill').textContent.includes('Speak Ready'));
+    assert.ok(
+      backend.calls.some((c) => c.tool === 'speak_meeting_stop'),
+      '1-click REC pill toggle must invoke speak_meeting_stop when active'
+    );
+
+    // 1-click toggle while idle -> speak_meeting_start -> REC ACTIVE
+    await page.click('#speak-rec-pill');
+    await page.waitForFunction(() => document.getElementById('speak-rec-pill').textContent.includes('REC ACTIVE'));
+    assert.ok(
+      backend.calls.some((c) => c.tool === 'speak_meeting_start'),
+      '1-click REC pill toggle must invoke speak_meeting_start when idle'
+    );
 
     // 7. Degraded & capacity states: room at capacity (5/5), ingress unavailable, daemon starting, daemon offline.
     backend.peers = [1, 2, 3, 4, 5].map((n) => ({
