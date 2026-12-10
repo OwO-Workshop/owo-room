@@ -72,7 +72,7 @@ fn emit_signaling_log(
     level: LogLevel,
     room_id: Option<RoomId>,
     event: &str,
-    fields: Map<String, Value>,
+    build_fields: impl FnOnce() -> Map<String, Value>,
 ) {
     let sink: &OwoLogger = match logger {
         Some(l) => l,
@@ -89,7 +89,7 @@ fn emit_signaling_log(
         session_id: session_str.as_deref(),
         request_id: None,
     };
-    if let Err(err) = sink.emit(level, "room::signaling", event, ctx, fields)
+    if let Err(err) = sink.emit(level, "room::signaling", event, ctx, build_fields())
         && !SIGNALING_LOG_IO_WARNED.swap(true, Ordering::Relaxed)
     {
         eprintln!("owo-room-server: structured log sink unavailable (continuing): {err}");
@@ -420,7 +420,7 @@ impl PeerSink {
                         LogLevel::Warn,
                         None,
                         "signaling.outbound_queue_full",
-                        Map::new(),
+                        Map::new,
                     );
                     self.close(4008, "outbound_queue_full");
                 }
@@ -703,19 +703,21 @@ impl SignalingHub {
         }
 
         st.admitted.insert(peer_id, admitted_entry);
-        let mut fields = Map::new();
-        fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-        fields.insert(
-            "approval_id".to_owned(),
-            Value::String(approval_id.to_string()),
-        );
-        fields.insert("role".to_owned(), Value::String("guest".to_owned()));
         emit_signaling_log(
             st.logger.as_deref(),
             LogLevel::Info,
             Some(st.room_id),
             "peer.admitted",
-            fields,
+            || {
+                let mut fields = Map::new();
+                fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+                fields.insert(
+                    "approval_id".to_owned(),
+                    Value::String(approval_id.to_string()),
+                );
+                fields.insert("role".to_owned(), Value::String("guest".to_owned()));
+                fields
+            },
         );
         Ok(peer_id)
     }
@@ -741,18 +743,20 @@ impl SignalingHub {
             entry
                 .sink
                 .close(WS_CLOSE_ADMISSION_DENIED, "admission denied");
-            let mut fields = Map::new();
-            fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-            fields.insert(
-                "approval_id".to_owned(),
-                Value::String(approval_id.to_string()),
-            );
             emit_signaling_log(
                 st.logger.as_deref(),
                 LogLevel::Info,
                 Some(st.room_id),
                 "peer.denied",
-                fields,
+                || {
+                    let mut fields = Map::new();
+                    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+                    fields.insert(
+                        "approval_id".to_owned(),
+                        Value::String(approval_id.to_string()),
+                    );
+                    fields
+                },
             );
         }
         Ok(peer_id)
@@ -779,15 +783,17 @@ impl SignalingHub {
                     reason: PeerLeaveReason::Kicked,
                 });
             }
-            let mut fields = Map::new();
-            fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-            fields.insert("was_admitted".to_owned(), Value::Bool(true));
             emit_signaling_log(
                 st.logger.as_deref(),
                 LogLevel::Info,
                 Some(st.room_id),
                 "peer.kicked",
-                fields,
+                || {
+                    let mut fields = Map::new();
+                    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+                    fields.insert("was_admitted".to_owned(), Value::Bool(true));
+                    fields
+                },
             );
             return Ok(());
         }
@@ -798,15 +804,17 @@ impl SignalingHub {
             let _ = st.approvals.deny(entry.approval_id, Instant::now());
             st.kicked_peers.insert(peer_id);
             entry.sink.close(WS_CLOSE_KICKED, "kicked by host");
-            let mut fields = Map::new();
-            fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-            fields.insert("was_admitted".to_owned(), Value::Bool(false));
             emit_signaling_log(
                 st.logger.as_deref(),
                 LogLevel::Info,
                 Some(st.room_id),
                 "peer.kicked",
-                fields,
+                || {
+                    let mut fields = Map::new();
+                    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+                    fields.insert("was_admitted".to_owned(), Value::Bool(false));
+                    fields
+                },
             );
             return Ok(());
         }
@@ -832,15 +840,17 @@ impl SignalingHub {
         if let Some(entry) = st.lobby.remove(&peer_id) {
             st.approval_to_peer.remove(&entry.approval_id);
             let _ = st.approvals.deny(entry.approval_id, Instant::now());
-            let mut fields = Map::new();
-            fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-            fields.insert("was_admitted".to_owned(), Value::Bool(false));
             emit_signaling_log(
                 st.logger.as_deref(),
                 LogLevel::Info,
                 Some(st.room_id),
                 "peer.disconnected",
-                fields,
+                || {
+                    let mut fields = Map::new();
+                    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+                    fields.insert("was_admitted".to_owned(), Value::Bool(false));
+                    fields
+                },
             );
             return;
         }
@@ -853,15 +863,17 @@ impl SignalingHub {
                     reason: PeerLeaveReason::Disconnected,
                 });
             }
-            let mut fields = Map::new();
-            fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-            fields.insert("was_admitted".to_owned(), Value::Bool(true));
             emit_signaling_log(
                 st.logger.as_deref(),
                 LogLevel::Info,
                 Some(st.room_id),
                 "peer.disconnected",
-                fields,
+                || {
+                    let mut fields = Map::new();
+                    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+                    fields.insert("was_admitted".to_owned(), Value::Bool(true));
+                    fields
+                },
             );
         }
     }
@@ -904,14 +916,16 @@ impl SignalingHub {
         for peer in st.admitted.values() {
             peer.sink.send(ServerMessage::RecordingStatus { recording });
         }
-        let mut fields = Map::new();
-        fields.insert("recording".to_owned(), Value::Bool(recording));
         emit_signaling_log(
             st.logger.as_deref(),
             LogLevel::Info,
             Some(st.room_id),
             "recording.status_changed",
-            fields,
+            || {
+                let mut fields = Map::new();
+                fields.insert("recording".to_owned(), Value::Bool(recording));
+                fields
+            },
         );
     }
 
@@ -992,33 +1006,37 @@ fn handle_host_join(
     }
 
     if !HostSeatToken::parse(raw_token).is_ok_and(|c| st.host_seat_token.verify(&c)) {
-        let mut fields = Map::new();
-        fields.insert(
-            "reason".to_owned(),
-            Value::String("invalid_host_seat_token".to_owned()),
-        );
         emit_signaling_log(
             st.logger.as_deref(),
             LogLevel::Warn,
             Some(st.room_id),
             "peer.host_join_rejected",
-            fields,
+            || {
+                let mut fields = Map::new();
+                fields.insert(
+                    "reason".to_owned(),
+                    Value::String("invalid_host_seat_token".to_owned()),
+                );
+                fields
+            },
         );
         sink.close(WS_CLOSE_UNAUTHORIZED, "invalid host seat token");
         return true;
     }
     if st.host_seat_claimed {
-        let mut fields = Map::new();
-        fields.insert(
-            "reason".to_owned(),
-            Value::String("host_seat_already_occupied".to_owned()),
-        );
         emit_signaling_log(
             st.logger.as_deref(),
             LogLevel::Warn,
             Some(st.room_id),
             "peer.host_join_rejected",
-            fields,
+            || {
+                let mut fields = Map::new();
+                fields.insert(
+                    "reason".to_owned(),
+                    Value::String("host_seat_already_occupied".to_owned()),
+                );
+                fields
+            },
         );
         sink.close(WS_CLOSE_UNAUTHORIZED, "host seat already occupied");
         return true;
@@ -1078,15 +1096,17 @@ fn handle_host_join(
     st.host_seat_claimed = true;
     st.admitted.insert(peer_id, host_entry);
     *conn_peer = Some(peer_id);
-    let mut fields = Map::new();
-    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-    fields.insert("role".to_owned(), Value::String("host".to_owned()));
     emit_signaling_log(
         st.logger.as_deref(),
         LogLevel::Info,
         Some(st.room_id),
         "peer.host_joined",
-        fields,
+        || {
+            let mut fields = Map::new();
+            fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+            fields.insert("role".to_owned(), Value::String("host".to_owned()));
+            fields
+        },
     );
     false
 }
@@ -1116,17 +1136,19 @@ fn handle_knock(
     // Constant-time capability_token verification BEFORE allocating any lobby slot or
     // staging any Pillar 5 approval card (prevents unauthenticated Funnel card-spam DoS).
     if !CapabilityToken::parse(raw_capability_token).is_ok_and(|c| st.capability_token.verify(&c)) {
-        let mut fields = Map::new();
-        fields.insert(
-            "reason".to_owned(),
-            Value::String("invalid_capability_token".to_owned()),
-        );
         emit_signaling_log(
             st.logger.as_deref(),
             LogLevel::Warn,
             Some(st.room_id),
             "peer.knock_rejected",
-            fields,
+            || {
+                let mut fields = Map::new();
+                fields.insert(
+                    "reason".to_owned(),
+                    Value::String("invalid_capability_token".to_owned()),
+                );
+                fields
+            },
         );
         sink.close(WS_CLOSE_UNAUTHORIZED, "invalid capability token");
         return true;
@@ -1187,18 +1209,20 @@ fn handle_knock(
         peer_id,
         approval_id,
     });
-    let mut fields = Map::new();
-    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
-    fields.insert(
-        "approval_id".to_owned(),
-        Value::String(approval_id.to_string()),
-    );
     emit_signaling_log(
         st.logger.as_deref(),
         LogLevel::Info,
         Some(st.room_id),
         "peer.knock_received",
-        fields,
+        || {
+            let mut fields = Map::new();
+            fields.insert("peer_id".to_owned(), Value::String(peer_id.to_string()));
+            fields.insert(
+                "approval_id".to_owned(),
+                Value::String(approval_id.to_string()),
+            );
+            fields
+        },
     );
     false
 }
@@ -1252,16 +1276,18 @@ fn handle_signal_relay<F>(
     };
 
     target.sink.send(build_msg(from_id));
-    let mut fields = Map::new();
-    fields.insert("from".to_owned(), Value::String(from_id.to_string()));
-    fields.insert("to".to_owned(), Value::String(target_id.to_string()));
-    fields.insert("kind".to_owned(), Value::String(kind.to_owned()));
     emit_signaling_log(
         st.logger.as_deref(),
         LogLevel::Debug,
         Some(st.room_id),
         "signaling.relay",
-        fields,
+        || {
+            let mut fields = Map::new();
+            fields.insert("from".to_owned(), Value::String(from_id.to_string()));
+            fields.insert("to".to_owned(), Value::String(target_id.to_string()));
+            fields.insert("kind".to_owned(), Value::String(kind.to_owned()));
+            fields
+        },
     );
 }
 
@@ -1269,33 +1295,37 @@ fn handle_resume(st: &HubState, raw_token: &str, sink: &PeerSink) {
     if let Ok(token) = SessionToken::parse(raw_token) {
         let digest = token.revocation_digest();
         if st.revoked_session_digests.contains(&digest) {
-            let mut fields = Map::new();
-            fields.insert(
-                "reason".to_owned(),
-                Value::String("revoked_session_token".to_owned()),
-            );
             emit_signaling_log(
                 st.logger.as_deref(),
                 LogLevel::Warn,
                 Some(st.room_id),
                 "peer.resume_rejected",
-                fields,
+                || {
+                    let mut fields = Map::new();
+                    fields.insert(
+                        "reason".to_owned(),
+                        Value::String("revoked_session_token".to_owned()),
+                    );
+                    fields
+                },
             );
             sink.close(WS_CLOSE_KICKED, "session token revoked");
             return;
         }
     }
-    let mut fields = Map::new();
-    fields.insert(
-        "reason".to_owned(),
-        Value::String("invalid_session_token".to_owned()),
-    );
     emit_signaling_log(
         st.logger.as_deref(),
         LogLevel::Warn,
         Some(st.room_id),
         "peer.resume_rejected",
-        fields,
+        || {
+            let mut fields = Map::new();
+            fields.insert(
+                "reason".to_owned(),
+                Value::String("invalid_session_token".to_owned()),
+            );
+            fields
+        },
     );
     sink.close(WS_CLOSE_UNAUTHORIZED, "invalid session token");
 }

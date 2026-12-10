@@ -3,31 +3,28 @@
 //! `owo.toml` fallback) for `owo-roomd` (`policies/logging.md`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use owo_ctl::{
     DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, DirWatcher, LogContext, LogLevel, LoggerConfig,
-    OwoLogger, REDACTED, redact_fields,
+    OwoLogger, REDACTED,
 };
 use owo_room_core::SERVICE_ID;
 use owo_room_core::paths::open_dir_nofollow;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
+use crate::config_watch::{file_fingerprint, wait_for_file_change};
 use crate::daemon::set_current_thread_utility_qos;
 
 const MAX_OWO_TOML_BYTES: u64 = 64 * 1024;
-const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
-const DEBOUNCE_WINDOW: Duration = Duration::from_millis(2);
-const MAX_DEBOUNCE_ITERS: usize = 10;
 
 static LOG_IO_WARNED: AtomicBool = AtomicBool::new(false);
 
@@ -57,14 +54,17 @@ pub fn parse_owo_logging_toml(raw: &str) -> Result<OwoHubLoggingSection, toml::d
     Ok(parsed.logging)
 }
 
-/// Loads `[logging]` from `owo.toml` with symlink and size hardening.
+/// Loads `[logging]` from `owo.toml` with ancestor-symlink, FIFO (`O_NONBLOCK`), and 64 KiB
+/// size hardening.
 ///
-/// Returns `None` if the file is missing, is a symlink, exceeds 64 KiB, or fails TOML parsing.
+/// Returns `None` if the file is missing, is a symlink/FIFO, exceeds 64 KiB, or fails parsing.
 #[must_use]
 pub fn load_owo_logging_section(path: &Path) -> Option<OwoHubLoggingSection> {
+    let parent = path.parent()?;
+    open_dir_nofollow(parent).ok()?;
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -75,6 +75,9 @@ pub fn load_owo_logging_section(path: &Path) -> Option<OwoHubLoggingSection> {
     file.take(MAX_OWO_TOML_BYTES + 1)
         .read_to_string(&mut raw)
         .ok()?;
+    if raw.len() as u64 > MAX_OWO_TOML_BYTES {
+        return None;
+    }
     parse_owo_logging_toml(&raw).ok()
 }
 
@@ -117,6 +120,21 @@ pub fn resolve_room_log_level_from_json(payload: &Map<String, Value>) -> Option<
         .and_then(|raw| LogLevel::from_str(raw).ok())
 }
 
+fn room_logger_config(owo_toml_path: Option<&Path>, log_dir: Option<PathBuf>) -> LoggerConfig {
+    let section = owo_toml_path
+        .and_then(load_owo_logging_section)
+        .unwrap_or_default();
+    let mut cfg = LoggerConfig::for_service(SERVICE_ID);
+    cfg.level = resolve_room_log_level(&section);
+    cfg.log_dir = log_dir;
+    cfg.with_max_file_mb(section.max_file_mb.unwrap_or(DEFAULT_MAX_FILE_MB))
+        .with_max_rotated_files(
+            section
+                .max_rotated_files
+                .unwrap_or(DEFAULT_MAX_ROTATED_FILES),
+        )
+}
+
 /// Builds a standalone [`OwoLogger`] for `room`, loading initial `[logging]` settings from
 /// `owo_toml_path` when present.
 pub fn build_room_logger(
@@ -124,20 +142,8 @@ pub fn build_room_logger(
     log_dir: Option<PathBuf>,
     env_override: Option<LogLevel>,
 ) -> io::Result<OwoLogger> {
-    let section = owo_toml_path
-        .and_then(load_owo_logging_section)
-        .unwrap_or_default();
-    let mut cfg = LoggerConfig::for_service(SERVICE_ID);
-    cfg.level = resolve_room_log_level(&section);
-    cfg.log_dir = log_dir;
+    let mut cfg = room_logger_config(owo_toml_path, log_dir);
     cfg.env_override = env_override;
-    cfg = cfg
-        .with_max_file_mb(section.max_file_mb.unwrap_or(DEFAULT_MAX_FILE_MB))
-        .with_max_rotated_files(
-            section
-                .max_rotated_files
-                .unwrap_or(DEFAULT_MAX_ROTATED_FILES),
-        );
     OwoLogger::new(cfg)
 }
 
@@ -146,28 +152,12 @@ pub fn init_room_logger(
     owo_toml_path: Option<&Path>,
     log_dir: Option<PathBuf>,
 ) -> io::Result<&'static OwoLogger> {
-    let section = owo_toml_path
-        .and_then(load_owo_logging_section)
-        .unwrap_or_default();
-    let mut cfg = LoggerConfig::for_service(SERVICE_ID);
-    cfg.level = resolve_room_log_level(&section);
-    cfg.log_dir = log_dir;
-    cfg = cfg
-        .with_max_file_mb(section.max_file_mb.unwrap_or(DEFAULT_MAX_FILE_MB))
-        .with_max_rotated_files(
-            section
-                .max_rotated_files
-                .unwrap_or(DEFAULT_MAX_ROTATED_FILES),
-        );
-    OwoLogger::init_global(cfg)
+    OwoLogger::init_global(room_logger_config(owo_toml_path, log_dir))
 }
 
-/// Applies `ADR-0002` redaction plus room-specific scrubbing (room tokens, BYO TURN fields,
-/// raw SDP/PTY data, and `#<payload>` join URL fragments).
-#[must_use]
-pub fn scrub_room_fields(fields: Map<String, Value>) -> Map<String, Value> {
-    let base = redact_fields(fields);
-    base.into_iter()
+fn scrub_room_fields(fields: Map<String, Value>) -> Map<String, Value> {
+    fields
+        .into_iter()
         .map(|(k, v)| {
             if is_room_sensitive_key(&k) {
                 (k, Value::String(REDACTED.to_owned()))
@@ -185,11 +175,13 @@ fn is_room_sensitive_key(key: &str) -> bool {
         "join_url",
         "sdp",
         "ice_candidate",
+        "ice_pwd",
         "pty_data",
+        "pty_input",
         "pty_output",
         "stdin",
+        "stdout",
         "turn_username",
-        "turn_secret",
     ];
     ROOM_SENSITIVE_KEYS
         .iter()
@@ -248,17 +240,17 @@ pub fn emit_room_log(
     }
 }
 
-/// Updates the global `room` logger's runtime level and logs the reload at `debug`.
-pub fn apply_logging_level(level: LogLevel, source: &str) {
-    if let Some(logger) = OwoLogger::global() {
-        apply_logging_level_to(logger, level, source);
-    }
-}
-
-/// Updates `logger`'s runtime level and emits `logging.reloaded` at `debug`.
-pub fn apply_logging_level_to(logger: &OwoLogger, level: LogLevel, source: &str) {
-    let previous = logger.level();
-    logger.set_level(level);
+/// Updates `logger` (or [`OwoLogger::global()`] when `None`) and emits `logging.reloaded` at `debug`.
+pub fn apply_logging_level(logger: Option<&OwoLogger>, level: LogLevel, source: &str) {
+    let target: &OwoLogger = match logger {
+        Some(l) => l,
+        None => match OwoLogger::global() {
+            Some(g) => g,
+            None => return,
+        },
+    };
+    let previous = target.level();
+    target.set_level(level);
     let mut fields = Map::new();
     fields.insert(
         "previous_level".to_owned(),
@@ -267,11 +259,11 @@ pub fn apply_logging_level_to(logger: &OwoLogger, level: LogLevel, source: &str)
     fields.insert("level".to_owned(), Value::String(level.as_str().to_owned()));
     fields.insert(
         "effective_level".to_owned(),
-        Value::String(logger.effective_level().as_str().to_owned()),
+        Value::String(target.effective_level().as_str().to_owned()),
     );
     fields.insert("source".to_owned(), Value::String(source.to_owned()));
     emit_with_logger(
-        logger,
+        target,
         LogLevel::Debug,
         "room::logging",
         "logging.reloaded",
@@ -280,21 +272,15 @@ pub fn apply_logging_level_to(logger: &OwoLogger, level: LogLevel, source: &str)
     );
 }
 
-/// Applies an `owod` `logging.changed` or `control`/`logging` JSON payload to `logger`.
-pub fn apply_logging_payload_to(
-    logger: &OwoLogger,
+/// Applies an `owod` `logging.changed` or `control`/`logging` JSON payload to `logger`
+/// (or [`OwoLogger::global()`] when `None`).
+pub fn apply_logging_payload(
+    logger: Option<&OwoLogger>,
     payload: &Map<String, Value>,
     source: &str,
 ) -> Option<LogLevel> {
     let level = resolve_room_log_level_from_json(payload)?;
-    apply_logging_level_to(logger, level, source);
-    Some(level)
-}
-
-/// Applies an `owod` `logging.changed` or `control`/`logging` JSON payload to the global logger.
-pub fn apply_logging_payload(payload: &Map<String, Value>, source: &str) -> Option<LogLevel> {
-    let level = resolve_room_log_level_from_json(payload)?;
-    apply_logging_level(level, source);
+    apply_logging_level(logger, level, source);
     Some(level)
 }
 
@@ -305,32 +291,18 @@ pub struct LoggingConfigWatcher {
     handle: Option<JoinHandle<()>>,
 }
 
-enum LoggerTarget {
-    Global,
-    Owned(Arc<OwoLogger>),
-}
-
-impl LoggerTarget {
-    fn apply(&self, level: LogLevel) {
-        match self {
-            Self::Global => apply_logging_level(level, "owo_toml_kqueue"),
-            Self::Owned(logger) => apply_logging_level_to(logger, level, "owo_toml_kqueue"),
-        }
-    }
-}
-
 impl LoggingConfigWatcher {
     /// Starts watching `owo_toml_path` and updating [`OwoLogger::global()`] on `[logging]` edits.
     pub fn start(owo_toml_path: PathBuf) -> io::Result<Self> {
-        Self::start_inner(owo_toml_path, LoggerTarget::Global)
+        Self::start_inner(owo_toml_path, None)
     }
 
     /// Starts watching `owo_toml_path` and updating `logger` directly (used by unit tests).
     pub fn start_for_logger(owo_toml_path: PathBuf, logger: Arc<OwoLogger>) -> io::Result<Self> {
-        Self::start_inner(owo_toml_path, LoggerTarget::Owned(logger))
+        Self::start_inner(owo_toml_path, Some(logger))
     }
 
-    fn start_inner(owo_toml_path: PathBuf, target: LoggerTarget) -> io::Result<Self> {
+    fn start_inner(owo_toml_path: PathBuf, logger: Option<Arc<OwoLogger>>) -> io::Result<Self> {
         let parent = owo_toml_path.parent().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -339,10 +311,10 @@ impl LoggingConfigWatcher {
         })?;
         open_dir_nofollow(parent)
             .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-        let dir_watcher = DirWatcher::new(parent)
+        let mut dir_watcher = DirWatcher::new(parent)
             .map_err(|err| io::Error::other(format!("DirWatcher::new failed: {err}")))?;
 
-        let initial_fp = file_fingerprint(&owo_toml_path);
+        let mut last_fp = file_fingerprint(&owo_toml_path);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
 
@@ -350,13 +322,20 @@ impl LoggingConfigWatcher {
             .name("owo-room-log-watch".to_owned())
             .spawn(move || {
                 let _ = set_current_thread_utility_qos();
-                watch_owo_logging_loop(
-                    dir_watcher,
+                while wait_for_file_change(
+                    &mut dir_watcher,
                     &owo_toml_path,
-                    initial_fp,
-                    &target,
+                    &mut last_fp,
                     &stop_thread,
-                );
+                ) {
+                    if let Some(section) = load_owo_logging_section(&owo_toml_path) {
+                        apply_logging_level(
+                            logger.as_deref(),
+                            resolve_room_log_level(&section),
+                            "owo_toml_kqueue",
+                        );
+                    }
+                }
             })?;
 
         Ok(Self {
@@ -384,74 +363,13 @@ impl Drop for LoggingConfigWatcher {
     }
 }
 
-fn watch_owo_logging_loop(
-    mut dir_watcher: DirWatcher,
-    owo_toml_path: &Path,
-    initial_fp: Option<FileFingerprint>,
-    target: &LoggerTarget,
-    stop: &AtomicBool,
-) {
-    let mut last_fp = initial_fp;
-    while !stop.load(Ordering::Acquire) {
-        match dir_watcher.wait_change(WATCH_WAIT_TIMEOUT) {
-            Ok(true) => {
-                for _ in 0..MAX_DEBOUNCE_ITERS {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match dir_watcher.wait_change(DEBOUNCE_WINDOW) {
-                        Ok(true) => continue,
-                        Ok(false) | Err(_) => break,
-                    }
-                }
-            }
-            Ok(false) => {}
-            Err(_) => {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        }
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-        let current_fp = file_fingerprint(owo_toml_path);
-        if current_fp == last_fp {
-            continue;
-        }
-        last_fp = current_fp;
-        if let Some(section) = load_owo_logging_section(owo_toml_path) {
-            target.apply(resolve_room_log_level(&section));
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
-    ino: u64,
-    size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    is_symlink: bool,
-}
-
-fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    Some(FileFingerprint {
-        ino: meta.ino(),
-        size: meta.size(),
-        mtime: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        is_symlink: meta.file_type().is_symlink(),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::AtomicU64;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     static LOG_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -489,13 +407,11 @@ mod tests {
         let dir = TestDir::new("precedence")?;
         let owo_toml = dir.path().join("owo.toml");
 
-        // 1. Missing owo.toml -> defaults to Info.
         let logger_default =
             build_room_logger(Some(&owo_toml), Some(dir.path().join("logs")), None)?;
         assert_eq!(logger_default.level(), LogLevel::Info);
         assert_eq!(logger_default.effective_level(), LogLevel::Info);
 
-        // 2. Global logging.level = "warn" applies when services.room is absent.
         fs::write(
             &owo_toml,
             "schema_version = 1\n[logging]\nlevel = \"warn\"\n",
@@ -505,7 +421,6 @@ mod tests {
         assert_eq!(logger_global.level(), LogLevel::Warn);
         assert_eq!(logger_global.effective_level(), LogLevel::Warn);
 
-        // 3. logging.services.room overrides logging.level.
         fs::write(
             &owo_toml,
             "schema_version = 1\n[logging]\nlevel = \"warn\"\n[logging.services]\nroom = \"debug\"\n",
@@ -514,7 +429,6 @@ mod tests {
         assert_eq!(logger_svc.level(), LogLevel::Debug);
         assert_eq!(logger_svc.effective_level(), LogLevel::Debug);
 
-        // 4. OWO_LOG env_override beats logging.services.room.
         let logger_env = build_room_logger(
             Some(&owo_toml),
             Some(dir.path().join("logs")),
@@ -636,7 +550,6 @@ mod tests {
         let watcher =
             LoggingConfigWatcher::start_for_logger(owo_toml.clone(), Arc::clone(&logger))?;
 
-        // Atomic rename to set logging.services.room = "debug".
         let tmp = dir.path().join("owo.toml.tmp");
         fs::write(
             &tmp,

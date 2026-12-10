@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use owo_ctl::{
     BackoffConfig, CtlServerSession, CtlUnixListener, Envelope, HelloSnapshot, LogLevel,
-    MAX_FRAME_BYTES, ServerConfig, ThemePreset, read_frame, write_frame,
+    MAX_FRAME_BYTES, ServerConfig, StateEntry, StateGetResult, SummaryState, ThemePreset,
+    read_frame, write_frame,
 };
 use owo_room_core::approval::AdmitApprovalStore;
 use owo_room_core::peer::HostSeatToken;
@@ -78,6 +79,7 @@ fn owod_logging_changed_reloads_level_live_with_zero_restart()
     let sock_srv = owod_sock.clone();
     let server_stop = Arc::new(AtomicBool::new(false));
     let stop_srv = Arc::clone(&server_stop);
+    let (push_tx, push_rx) = std::sync::mpsc::channel::<()>();
 
     let mock_owod = thread::spawn(move || -> Result<(), String> {
         let listener = CtlUnixListener::bind(&sock_srv).map_err(|e| e.to_string())?;
@@ -111,18 +113,26 @@ fn owod_logging_changed_reloads_level_live_with_zero_restart()
             other => return Err(format!("expected register, got {other:?}")),
         }
 
-        // 2. state.get (control/logging -> warn)
+        // 2. state.get (typed StateGetResult with canonical `payload` field -> warn)
         match read_frame(&mut raw, MAX_FRAME_BYTES).map_err(|e| e.to_string())? {
             Envelope::Req { id, method, .. } if method == "state.get" => {
-                let mut res = Map::new();
-                res.insert(
-                    "entries".to_owned(),
-                    json!([{
-                        "service_id": "control",
-                        "key": "logging",
-                        "value": { "level": "warn", "services": {} }
-                    }]),
-                );
+                let mut payload = Map::new();
+                payload.insert("level".to_owned(), Value::String("warn".to_owned()));
+                payload.insert("services".to_owned(), Value::Object(Map::new()));
+                let state_res = StateGetResult {
+                    entries: vec![StateEntry {
+                        service_id: "control".to_owned(),
+                        key: "logging".to_owned(),
+                        summary_state: Some(SummaryState::Idle),
+                        updated_at_unix_ms: 1_700_000_000_000,
+                        payload,
+                    }],
+                };
+                let Value::Object(res) =
+                    serde_json::to_value(&state_res).map_err(|e| e.to_string())?
+                else {
+                    return Err("expected StateGetResult object".to_owned());
+                };
                 write_frame(
                     &mut raw,
                     &Envelope::ResOk { id, result: res },
@@ -149,7 +159,8 @@ fn owod_logging_changed_reloads_level_live_with_zero_restart()
             other => return Err(format!("expected event.subscribe, got {other:?}")),
         }
 
-        // 4. Push live logging.changed event upgrading room -> debug.
+        // Wait until the test verifies state.get applied Warn, then push logging.changed -> Debug.
+        let _ = push_rx.recv_timeout(Duration::from_secs(3));
         let mut params = Map::new();
         params.insert(
             "topic".to_owned(),
@@ -200,6 +211,15 @@ fn owod_logging_changed_reloads_level_live_with_zero_restart()
 
     let handle = CtlClientHandle::spawn(cfg, SessionGuard::new(), Arc::clone(&shutdown))?;
 
+    // First verify initial state.get ("control"/"logging" -> Warn) applied live.
+    let warn_deadline = Instant::now() + Duration::from_secs(3);
+    while logger.level() != LogLevel::Warn && Instant::now() < warn_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(logger.level(), LogLevel::Warn);
+
+    // Trigger live logging.changed event and verify upgrade to Debug.
+    let _ = push_tx.send(());
     let deadline = Instant::now() + Duration::from_secs(3);
     while logger.level() != LogLevel::Debug && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(10));

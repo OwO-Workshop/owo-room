@@ -16,8 +16,9 @@ use owo_ctl::{
     ErrorCode, ErrorObject, EventSubscribeParams, HANDSHAKE_TIMEOUT_MS, HelloParams, LogContext,
     LogLevel, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OwoLogger, PROTOCOL_NAME, PROTOCOL_VERSION,
     PeerAuthPolicy, PeerRole, PollInterest, ReadinessState, ReconnectMachine, ReconnectState,
-    StateGetParams, UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
-    UpdateReadinessParams, read_frame, wait_ready, write_frame,
+    StateDeltaParams, StateGetParams, StateGetResult, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, read_frame, wait_ready,
+    write_frame,
 };
 use owo_room_core::approval::AdmitApprovalStore;
 use owo_room_core::{SERVICE_ID, version};
@@ -27,7 +28,7 @@ use serde_json::{Map, Value};
 use crate::control_rpc::ControlRpcDispatcher;
 use crate::ctl_manifest::{ROOM_CAPABILITIES, build_register_params};
 use crate::daemon::{SessionGuard, set_current_thread_utility_qos};
-use crate::logging::{apply_logging_payload, apply_logging_payload_to, emit_room_log};
+use crate::logging::{apply_logging_payload, emit_room_log};
 use crate::policy::{CallerContext, CallerTransport, ClaimedActor, RoomPolicy};
 
 /// Busy reason reported when `update.prepare` or `update.drain` is refused due to an active call.
@@ -394,8 +395,20 @@ fn run_ctl_client_loop(
             Map::new(),
         );
 
-        if config.subscribe_logging {
-            subscribe_owod_logging(&mut client, config.logger.as_deref());
+        if config.subscribe_logging
+            && let Err(err) = subscribe_owod_logging(&mut client, config.logger.as_deref())
+        {
+            if is_security_error(&err) {
+                set_phase(&phase, ClientPhase::SecurityHalted);
+                return;
+            }
+            wait_backoff_or_dir_event(
+                &mut reconnect,
+                &mut watcher,
+                &config.owod_socket_path,
+                &shutdown,
+            );
+            continue;
         }
 
         let max_frame_bytes = client.max_frame_bytes().min(MAX_FRAME_BYTES);
@@ -674,44 +687,36 @@ fn dispatch_owod_request(
     }
 }
 
-fn apply_logging_target(logger: Option<&OwoLogger>, payload: &Map<String, Value>, source: &str) {
-    match logger {
-        Some(target) => {
-            let _ = apply_logging_payload_to(target, payload, source);
-        }
-        None => {
-            let _ = apply_logging_payload(payload, source);
-        }
-    }
-}
-
 fn subscribe_owod_logging(
     client: &mut CtlClient<std::os::unix::net::UnixStream>,
     logger: Option<&OwoLogger>,
-) {
+) -> Result<(), CtlError> {
     let get_params = StateGetParams {
         service_id: Some("control".to_owned()),
         key: Some("logging".to_owned()),
     };
-    if let Ok(map) = to_map(&get_params)
-        && let Ok(res) = client.call("state.get", map)
-        && let Some(entries) = res.get("entries").and_then(Value::as_array)
-    {
-        for entry in entries {
-            if entry.get("service_id").and_then(Value::as_str) == Some("control")
-                && entry.get("key").and_then(Value::as_str) == Some("logging")
-                && let Some(payload) = entry.get("value").and_then(Value::as_object)
-            {
-                apply_logging_target(logger, payload, "owod_state_get");
+    let get_map = to_map(&get_params)?;
+    match client.call("state.get", get_map) {
+        Ok(res) => {
+            if let Ok(parsed) = serde_json::from_value::<StateGetResult>(Value::Object(res)) {
+                for entry in &parsed.entries {
+                    if entry.service_id == "control" && entry.key == "logging" {
+                        let _ = apply_logging_payload(logger, &entry.payload, "owod_state_get");
+                    }
+                }
             }
         }
+        Err(CtlError::Remote(_)) => {}
+        Err(err) => return Err(err),
     }
 
     let sub_params = EventSubscribeParams {
         topics: vec!["logging.changed".to_owned()],
     };
-    if let Ok(map) = to_map(&sub_params) {
-        let _ = client.call("event.subscribe", map);
+    let sub_map = to_map(&sub_params)?;
+    match client.call("event.subscribe", sub_map) {
+        Ok(_) | Err(CtlError::Remote(_)) => Ok(()),
+        Err(err) => Err(err),
     }
 }
 
@@ -723,15 +728,17 @@ fn handle_owod_logging_notify(
     match method {
         "event.emit" if params.get("topic").and_then(Value::as_str) == Some("logging.changed") => {
             if let Some(payload) = params.get("payload").and_then(Value::as_object) {
-                apply_logging_target(logger, payload, "owod_logging_changed");
+                let _ = apply_logging_payload(logger, payload, "owod_logging_changed");
             }
         }
-        "state.delta"
-            if params.get("service_id").and_then(Value::as_str) == Some("control")
-                && params.get("key").and_then(Value::as_str) == Some("logging") =>
-        {
-            if let Some(payload) = params.get("value").and_then(Value::as_object) {
-                apply_logging_target(logger, payload, "owod_state_delta");
+        "state.delta" => {
+            if let Ok(delta) =
+                serde_json::from_value::<StateDeltaParams>(Value::Object(params.clone()))
+                && delta.service_id == "control"
+                && delta.key == "logging"
+                && let Some(payload) = delta.payload.as_ref()
+            {
+                let _ = apply_logging_payload(logger, payload, "owod_state_delta");
             }
         }
         _ => {}

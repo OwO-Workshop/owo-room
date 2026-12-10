@@ -174,40 +174,7 @@ fn watch_loop<F>(
 {
     let mut last_fingerprint = file_fingerprint(config_path);
 
-    while !stop.load(Ordering::Acquire) {
-        match dir_watcher.wait_change(WATCH_WAIT_TIMEOUT) {
-            Ok(true) => {
-                // Coalesce rapid atomic rename/write bursts with a bounded 2 ms trailing debounce.
-                for _ in 0..MAX_DEBOUNCE_ITERS {
-                    if stop.load(Ordering::Acquire) {
-                        return;
-                    }
-                    match dir_watcher.wait_change(DEBOUNCE_WINDOW) {
-                        Ok(true) => continue,
-                        Ok(false) | Err(_) => break,
-                    }
-                }
-            }
-            Ok(false) => {}
-            Err(_) => {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-            }
-        }
-
-        if stop.load(Ordering::Acquire) {
-            break;
-        }
-
-        // Skip unrelated directory events (e.g. sibling configs or pre-rename temp files),
-        // while still detecting in-place writes on timeout wakes.
-        let current_fingerprint = file_fingerprint(config_path);
-        if current_fingerprint == last_fingerprint {
-            continue;
-        }
-        last_fingerprint = current_fingerprint;
-
+    while wait_for_file_change(&mut dir_watcher, config_path, &mut last_fingerprint, stop) {
         match RoomConfig::load_from_path(config_path) {
             Ok(new_cfg) => {
                 let mut guard = match config.write() {
@@ -244,6 +211,51 @@ fn watch_loop<F>(
     }
 }
 
+/// Waits for `target_path`'s [`FileFingerprint`] to change using `dir_watcher` with a
+/// bounded 2 ms trailing debounce. Returns `true` when a change occurred or `false` on `stop`.
+pub(crate) fn wait_for_file_change(
+    dir_watcher: &mut DirWatcher,
+    target_path: &Path,
+    last_fingerprint: &mut Option<FileFingerprint>,
+    stop: &AtomicBool,
+) -> bool {
+    while !stop.load(Ordering::Acquire) {
+        match dir_watcher.wait_change(WATCH_WAIT_TIMEOUT) {
+            Ok(true) => {
+                // Coalesce rapid atomic rename/write bursts with a bounded 2 ms trailing debounce.
+                for _ in 0..MAX_DEBOUNCE_ITERS {
+                    if stop.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    match dir_watcher.wait_change(DEBOUNCE_WINDOW) {
+                        Ok(true) => continue,
+                        Ok(false) | Err(_) => break,
+                    }
+                }
+            }
+            Ok(false) => {}
+            Err(_) => {
+                if stop.load(Ordering::Acquire) {
+                    return false;
+                }
+                thread::sleep(WATCH_WAIT_TIMEOUT);
+            }
+        }
+
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+
+        // Skip unrelated directory events while still detecting in-place writes on timeout wakes.
+        let current_fingerprint = file_fingerprint(target_path);
+        if current_fingerprint != *last_fingerprint {
+            *last_fingerprint = current_fingerprint;
+            return true;
+        }
+    }
+    false
+}
+
 fn log_reload_error(error: &str) {
     let mut fields = Map::new();
     fields.insert("error".to_owned(), Value::String(error.to_owned()));
@@ -257,7 +269,7 @@ fn log_reload_error(error: &str) {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     ino: u64,
     size: u64,
     mtime: i64,
@@ -265,7 +277,7 @@ struct FileFingerprint {
     is_symlink: bool,
 }
 
-fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+pub(crate) fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     let meta = fs::symlink_metadata(path).ok()?;
     Some(FileFingerprint {
         ino: meta.ino(),

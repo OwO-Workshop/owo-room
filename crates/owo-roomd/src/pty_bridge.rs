@@ -398,14 +398,7 @@ async fn run_pty_bridge_session(
             mode: current_grant.mode,
         },
     );
-    emit_pty_lifecycle(
-        LogLevel::Info,
-        "pty.connected",
-        &current_grant.peer_id,
-        current_grant.mux_session_id.get(),
-        Some(current_grant.mode.as_str()),
-        None,
-    );
+    emit_pty_lifecycle("pty.connected", &current_grant, None);
 
     let mut watch_violations: u32 = 0;
     let disconnect_reason: String;
@@ -480,14 +473,7 @@ async fn run_pty_bridge_session(
                             disconnect_reason = "client_write_failed".to_owned();
                             break;
                         }
-                        emit_pty_lifecycle(
-                            LogLevel::Info,
-                            "pty.grant_elevated",
-                            &current_grant.peer_id,
-                            current_grant.mux_session_id.get(),
-                            Some(current_grant.mode.as_str()),
-                            None,
-                        );
+                        emit_pty_lifecycle("pty.grant_elevated", &current_grant, None);
                     }
                     Ok(GrantEvent::Revoked { reason }) => {
                         let _ = send_ws_close(&mut ws_tx, WS_CLOSE_POLICY_VIOLATION, &reason).await;
@@ -663,14 +649,7 @@ async fn run_pty_bridge_session(
         }
     }
 
-    emit_pty_lifecycle(
-        LogLevel::Info,
-        "pty.disconnected",
-        &current_grant.peer_id,
-        current_grant.mux_session_id.get(),
-        Some(current_grant.mode.as_str()),
-        Some(&disconnect_reason),
-    );
+    emit_pty_lifecycle("pty.disconnected", &current_grant, Some(&disconnect_reason));
     record_audit(
         state.audit.as_deref(),
         &PtyAuditEvent::PtyDisconnected {
@@ -693,28 +672,22 @@ fn emit_pty_reject(reason: &str) {
     );
 }
 
-fn emit_pty_lifecycle(
-    level: LogLevel,
-    event: &str,
-    peer_id: &str,
-    mux_session_id: u64,
-    mode: Option<&str>,
-    reason: Option<&str>,
-) {
+fn emit_pty_lifecycle(event: &str, grant: &PtyGrant, reason: Option<&str>) {
     let mut fields = Map::new();
-    fields.insert("peer_id".to_owned(), Value::String(peer_id.to_owned()));
+    fields.insert("peer_id".to_owned(), Value::String(grant.peer_id.clone()));
     fields.insert(
         "mux_session_id".to_owned(),
-        Value::Number(serde_json::Number::from(mux_session_id)),
+        Value::Number(serde_json::Number::from(grant.mux_session_id.get())),
     );
-    if let Some(m) = mode {
-        fields.insert("mode".to_owned(), Value::String(m.to_owned()));
-    }
+    fields.insert(
+        "mode".to_owned(),
+        Value::String(grant.mode.as_str().to_owned()),
+    );
     if let Some(r) = reason {
         fields.insert("reason".to_owned(), Value::String(r.to_owned()));
     }
     emit_room_log(
-        level,
+        LogLevel::Info,
         "room::pty_bridge",
         event,
         LogContext::default(),
