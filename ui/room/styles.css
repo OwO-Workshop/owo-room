@@ -20,11 +20,8 @@
 /* ---------- Shell & 32px 3-Tab Inline Sub-Nav ---------- */
 
 .room-shell {
-  display: grid;
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: var(--owo-topbar-height, 52px) var(--owo-subnav-height, 32px) minmax(0, 1fr);
-  min-height: 100vh;
-  background: var(--owo-bg-window);
 }
 
 html[data-owo-embedded="true"] .room-shell {
@@ -80,12 +77,6 @@ html[data-owo-embedded="true"] .room-shell {
   background: var(--owo-bg-surface-hover);
 }
 
-.room-tab:focus-visible {
-  outline: 2px solid var(--owo-border-accent);
-  outline-offset: 1px;
-}
-
-.room-tab--active,
 .room-tab[aria-selected="true"] {
   color: var(--owo-accent-text);
   background: var(--owo-accent-soft);
@@ -118,10 +109,6 @@ html[data-owo-embedded="true"] .room-main {
   max-width: none;
   margin: 0;
   padding: 10px 12px 12px;
-}
-
-.room-banners:empty {
-  display: none;
 }
 
 .room-tabpanel {
@@ -391,12 +378,6 @@ html[data-owo-embedded="true"] .room-main {
   .room-settings-grid {
     grid-template-columns: minmax(0, 1fr);
   }
-}
-
-.room-panel-card {
-  background: var(--owo-bg-panel);
-  border: 1px solid var(--owo-border-subtle);
-  border-radius: var(--owo-radius-lg, 8px);
 }
 
 .room-section-heading {

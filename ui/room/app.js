@@ -17,8 +17,6 @@
     terminals: [],
     recordings: [],
     recording: { speak_available: false, recording: false, elapsed_label: '' },
-    localMuted: false,
-    localCamOff: false,
     busy: false,
     pollInFlight: false,
     pollSeq: 0,
@@ -168,6 +166,29 @@
     return '';
   }
 
+  function normalizeIngressMode(ingress) {
+    if (ingress && typeof ingress === 'object' && typeof ingress.mode === 'string') {
+      return ingress.mode;
+    }
+    if (typeof ingress === 'string' && ingress.length > 0) {
+      return ingress;
+    }
+    return '';
+  }
+
+  function isPeerSpeaking(peer) {
+    return Boolean(peer && peer.speaking && !peer.muted);
+  }
+
+  function resetDisconnectedState() {
+    state.room = null;
+    state.peers = [];
+    state.knocks = [];
+    state.terminals = [];
+    state.recordings = [];
+    state.recording = { speak_available: false, recording: false, elapsed_label: '' };
+  }
+
   function isSelectedIngressUnavailable() {
     if (!state.ingressStatus || state.ingressStatus.available !== false) {
       return false;
@@ -190,7 +211,6 @@
       const panel = byId(`panel-${tabId}`);
       const active = state.activeTab === tabId;
       if (btn) {
-        btn.classList.toggle('room-tab--active', active);
         btn.setAttribute('aria-selected', active ? 'true' : 'false');
         btn.setAttribute('tabindex', active ? '0' : '-1');
       }
@@ -201,12 +221,17 @@
 
     const e2eePill = byId('subnav-e2ee-pill');
     const recCountPill = byId('subnav-recordings-pill');
-    const ingressMode = (state.room && state.room.ingress) || byId('ingress-select').value || 'funnel';
+    const ingressMode =
+      normalizeIngressMode(state.room && state.room.ingress) ||
+      byId('ingress-select').value ||
+      'funnel';
     const modeLabels = {
       funnel: 'E2EE Funnel',
       serve: 'E2EE Tailnet',
+      private: 'E2EE Tailnet',
       lan: 'E2EE LAN',
       custom: 'E2EE Custom',
+      custom_url: 'E2EE Custom',
     };
     if (e2eePill) {
       setPill(e2eePill, modeLabels[ingressMode] || 'E2EE', state.room ? 'happy' : 'idle');
@@ -219,19 +244,23 @@
   }
 
   function renderBanners() {
+    const bannersWrap = byId('room-banners');
     const daemonBanner = byId('banner-daemon');
     const ingressBanner = byId('banner-ingress');
     const capacityBanner = byId('banner-capacity');
+    let visibleCount = 0;
 
     if (state.daemonState === 'offline') {
       daemonBanner.textContent =
         state.daemonMessage ||
         'OwO Room daemon (owo-roomd) is offline. Start the daemon or run "owo room status" to reconnect.';
       setHidden(daemonBanner, false);
+      visibleCount += 1;
     } else if (state.daemonState === 'starting') {
       daemonBanner.textContent =
         state.daemonMessage || 'OwO Room daemon (owo-roomd) is starting up...';
       setHidden(daemonBanner, false);
+      visibleCount += 1;
     } else {
       daemonBanner.textContent = '';
       setHidden(daemonBanner, true);
@@ -243,6 +272,7 @@
         'Selected ingress is unavailable (Tailscale not logged in or Funnel disabled).';
       ingressBanner.textContent = `Ingress unavailable: ${detail}`;
       setHidden(ingressBanner, false);
+      visibleCount += 1;
     } else {
       ingressBanner.textContent = '';
       setHidden(ingressBanner, true);
@@ -253,10 +283,13 @@
     if (atCapacity) {
       capacityBanner.textContent = `Room at capacity (${state.peers.length}/${maxPeers}). Kick an existing peer or stop the room before admitting more guests.`;
       setHidden(capacityBanner, false);
+      visibleCount += 1;
     } else {
       capacityBanner.textContent = '';
       setHidden(capacityBanner, true);
     }
+
+    setHidden(bannersWrap, visibleCount === 0);
   }
 
   function renderRecordingPill() {
@@ -306,8 +339,6 @@
     const btnStageStop = byId('btn-stage-stop');
     const btnStageCopy = byId('btn-stage-copy-link');
     const btnStageOpenCall = byId('btn-stage-open-call');
-    const btnMute = byId('btn-toggle-mute');
-    const btnCam = byId('btn-toggle-cam');
 
     const maxPeers = (state.room && state.room.max_peers) || DEFAULT_MAX_PEERS;
     const active = Boolean(state.room);
@@ -378,16 +409,6 @@
 
     btnShare.disabled = state.daemonState !== 'online' || !active || state.busy;
     setHidden(customWrap, ingressSelect.value !== 'custom');
-
-    if (btnMute) {
-      btnMute.textContent = state.localMuted ? 'Mic Muted' : 'Mic On';
-      btnMute.setAttribute('aria-pressed', state.localMuted ? 'true' : 'false');
-      btnMute.classList.toggle('owo-btn-danger', state.localMuted);
-    }
-    if (btnCam) {
-      btnCam.textContent = state.localCamOff ? 'Cam Off' : 'Cam On';
-      btnCam.setAttribute('aria-pressed', state.localCamOff ? 'true' : 'false');
-    }
 
     const policyTermMode = byId('policy-terminal-mode');
     if (policyTermMode) {
@@ -494,26 +515,23 @@
 
     const tiles = [];
     const hostSpeaking =
-      Boolean(state.room) &&
-      !state.localMuted &&
-      !state.peers.some((p) => Boolean(p.speaking));
+      Boolean(state.room) && !state.peers.some((p) => isPeerSpeaking(p));
+    const roomIngress = normalizeIngressMode(state.room && state.room.ingress) || 'funnel';
 
     tiles.push({
       id: 'local-host',
       name: 'Host (Local)',
       role: 'host',
       speaking: hostSpeaking,
-      muted: state.localMuted,
-      meta: state.room
-        ? `${state.room.ingress || 'funnel'} · ${state.localCamOff ? 'cam off' : '1080p'}`
-        : 'idle · 0 ports',
-      mediaLabel: state.localMuted ? 'muted' : state.room ? 'mic open' : 'standby',
+      muted: false,
+      meta: state.room ? `${roomIngress} · 1080p` : 'idle · 0 ports',
+      mediaLabel: state.room ? 'mic open' : 'standby',
     });
 
     for (const peer of state.peers) {
       const role = peer.role || 'co-working';
       const muted = Boolean(peer.muted);
-      const speaking = Boolean(peer.speaking) && !muted;
+      const speaking = isPeerSpeaking(peer);
       tiles.push({
         id: peer.peer_id,
         name: peer.display_name || peer.peer_id,
@@ -542,17 +560,17 @@
     const stripEl = byId('card-knocks');
     const stripHead = stripEl ? stripEl.querySelector('.room-knock-strip-head') : null;
     const countPill = byId('knock-count-pill');
-    const emptyEl = byId('knocks-empty');
     const listEl = byId('knocks-list');
 
     const pending = state.knocks.filter((k) => !k.state || k.state === 'pending');
-    setPill(countPill, pending.length > 0 ? `KNOCKING · ${pending.length}` : '0 pending', pending.length > 0 ? 'working' : 'idle');
+    if (pending.length === 0) {
+      setPill(countPill, '0 pending', 'idle');
+    }
     if (stripEl) {
       stripEl.classList.toggle('room-knock-strip--pending', pending.length > 0);
     }
 
     clearElement(listEl);
-    setHidden(emptyEl, pending.length > 0);
     setHidden(stripHead, pending.length > 0);
 
     const maxPeers = (state.room && state.room.max_peers) || DEFAULT_MAX_PEERS;
@@ -656,7 +674,7 @@
       actions.className = 'room-item-actions';
 
       const rolePill = document.createElement('span');
-      if (peer.speaking) {
+      if (isPeerSpeaking(peer)) {
         rolePill.className = 'owo-pill owo-pill--happy';
         rolePill.textContent = 'SPEAKING';
       } else if (peer.role === 'observer') {
@@ -794,8 +812,9 @@
       openBtn.type = 'button';
       openBtn.className = index === 0 ? 'owo-btn owo-btn-primary' : 'owo-btn';
       openBtn.textContent = 'Open Transcript';
+      const recLabel = rec.title || rec.id || `rec-${index}`;
       openBtn.addEventListener('click', () => {
-        window.OwOUI.toast(`Transcript ready in OwO Speak (${rec.title || rec.id})`, 'ok');
+        window.OwOUI.toast(`Transcript ready in OwO Speak (${recLabel})`, 'ok');
       });
       actions.appendChild(openBtn);
 
@@ -838,10 +857,7 @@
           (status.daemon_state === 'offline'
             ? 'OwO Room daemon (owo-roomd) is offline.'
             : 'OwO Room daemon is starting...');
-        state.room = null;
-        state.peers = [];
-        state.knocks = [];
-        state.terminals = [];
+        resetDisconnectedState();
         renderAll();
         return;
       }
@@ -903,10 +919,7 @@
         err && typeof err.message === 'string'
           ? `Daemon offline: ${err.message}`
           : 'OwO Room daemon (owo-roomd) is offline.';
-      state.room = null;
-      state.peers = [];
-      state.knocks = [];
-      state.terminals = [];
+      resetDisconnectedState();
       renderAll();
     } finally {
       if (seq === state.pollSeq) {
@@ -915,6 +928,7 @@
     }
   }
 
+  // shortcut: device selection is display-only until owo-roomd/call-tab syncs preferred device IDs.
   async function populateMediaDevices() {
     const micSelect = byId('mic-select');
     const camSelect = byId('cam-select');
@@ -1015,10 +1029,17 @@
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(link);
       } else {
-        const input = byId('join-link-input');
-        input.focus();
-        input.select();
-        document.execCommand('copy');
+        const tmp = document.createElement('textarea');
+        tmp.value = link;
+        tmp.className = 'room-sr-only';
+        tmp.setAttribute('readonly', '');
+        document.body.appendChild(tmp);
+        tmp.select();
+        const copied = document.execCommand('copy');
+        tmp.remove();
+        if (!copied) {
+          throw new Error('copy command rejected');
+        }
       }
       window.OwOUI.toast('Universal Join Link copied', 'ok');
     } catch (_err) {
@@ -1324,6 +1345,15 @@
           const prev = VALID_TABS[(idx - 1 + VALID_TABS.length) % VALID_TABS.length];
           setActiveTab(prev);
           byId(`tab-${prev}`).focus();
+        } else if (ev.key === 'Home') {
+          ev.preventDefault();
+          setActiveTab(VALID_TABS[0]);
+          byId(`tab-${VALID_TABS[0]}`).focus();
+        } else if (ev.key === 'End') {
+          ev.preventDefault();
+          const last = VALID_TABS[VALID_TABS.length - 1];
+          setActiveTab(last);
+          byId(`tab-${last}`).focus();
         }
       });
     }
@@ -1355,16 +1385,7 @@
     byId('btn-stage-open-call').addEventListener('click', () => {
       handleOpenCallTab();
     });
-    byId('btn-toggle-mute').addEventListener('click', () => {
-      state.localMuted = !state.localMuted;
-      renderTopbarAndSession();
-      renderStage();
-    });
-    byId('btn-toggle-cam').addEventListener('click', () => {
-      state.localCamOff = !state.localCamOff;
-      renderTopbarAndSession();
-      renderStage();
-    });
+    // shortcut: #btn-toggle-mute and #btn-toggle-cam stay disabled until owo-roomd exposes mute_local RPC.
     byId('btn-stage-share-pane').addEventListener('click', () => {
       setActiveTab('people-settings');
       const input = byId('pane-id-input');
@@ -1396,6 +1417,9 @@
 
   async function boot() {
     bootstrapLoopbackToken();
+    if (window.OwOUI && typeof window.OwOUI.syncEmbeddedMode === 'function') {
+      window.OwOUI.syncEmbeddedMode();
+    }
     productBadge = window.OwOUI.mountProductBadge({
       slug: 'owo-room',
       name: 'OwO Room',

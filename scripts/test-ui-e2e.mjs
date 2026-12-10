@@ -226,15 +226,15 @@ function handleApi(pathname, method, body, backend, res) {
       sendJson(res, 200, { approvals: backend.knocks });
       return;
     case 'start_room': {
-      const mode = body.private ? 'serve' : body.lan ? 'lan' : body.url ? 'custom' : 'funnel';
+      const mode = body.private ? 'private' : body.lan ? 'lan' : body.url ? 'custom_url' : 'funnel';
       backend.room = {
         room_id: 'rm_test_01',
-        ingress: mode,
+        ingress: { mode },
         max_peers: body.max_peers || 5,
         join_link: 'https://owoworkshop.dev/room/rm_test_01#cap_secret_fragment',
         host_call_url: 'https://host.example.ts.net/call/rm_test_01#host_cap',
       };
-      backend.ingressStatus = { available: true, mode, reason: '' };
+      backend.ingressStatus = { available: true, mode: body.private ? 'serve' : body.url ? 'custom' : mode, reason: '' };
       sendJson(res, 200, { status: 'started', room: backend.room });
       return;
     }
@@ -555,6 +555,8 @@ async function run() {
     assert.equal(embeddedChrome.hasSpeakingTile, true, 'expected active speaking tile');
     assert.equal(embeddedChrome.hasSpeakingRing, true, 'expected active speaking avatar ring');
     assert.equal(embeddedChrome.recVisible, true, 'REC pill must remain visible in embedded mode');
+    const stageText = await page.textContent('#room-stage-grid');
+    assert.ok(!stageText.includes('[object Object]'), `stage tile must normalize tagged ingress object, got: ${stageText}`);
 
     // Capture visual verification screenshots in OwO Brass and Slate Light across all 3 tabs.
     if (screenshotDir) {
@@ -637,6 +639,17 @@ async function run() {
     await page.click('#btn-refresh');
     await page.waitForFunction(() => document.getElementById('room-status-pill').textContent.includes('Offline'));
     assert.equal(await page.$eval('#banner-daemon', (el) => el.classList.contains('is-hidden')), false);
+    assert.equal(await page.$eval('#speak-rec-pill', (el) => el.classList.contains('is-hidden')), true, 'REC pill must reset when daemon goes offline');
+
+    // Verify ?embedded=1 auto-activates data-owo-embedded="true" via OwOUI.syncEmbeddedMode() on boot.
+    backend.daemonMode = 'online';
+    await page.goto(`http://127.0.0.1:${port}/room?embedded=1#t=${token}`, { waitUntil: 'networkidle' });
+    const autoEmbedded = await page.evaluate(() => ({
+      attr: document.documentElement.dataset.owoEmbedded,
+      topbarDisplay: getComputedStyle(document.querySelector('.owo-topbar')).display,
+    }));
+    assert.equal(autoEmbedded.attr, 'true', '?embedded=1 must auto-set data-owo-embedded="true"');
+    assert.equal(autoEmbedded.topbarDisplay, 'none', '?embedded=1 must auto-hide .owo-topbar');
 
     // Final strict-CSP & page error assertions (allow only Chromium's expected 503 network log from offline probe).
     const unexpectedConsoleErrors = consoleErrors.filter((line) => !line.includes('503 (Service Unavailable)'));
