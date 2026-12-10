@@ -569,13 +569,18 @@ dependencies = [
 name = "owo-roomd"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "libc",
  "owo-ctl",
  "owo-room-core",
+ "owo-room-ingress",
+ "owo-room-server",
  "rust-embed",
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "tokio-tungstenite",
  "toml",
  "zeroize",
 ]
