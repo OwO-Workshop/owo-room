@@ -2,7 +2,7 @@
 //! running on `QOS_CLASS_UTILITY` with atomic-rename detection and last-known-good rollback.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,11 +12,14 @@ use std::time::Duration;
 
 use owo_ctl::error::CtlError;
 use owo_ctl::io_poll::DirWatcher;
+use owo_ctl::{LogContext, LogLevel};
 use owo_room_core::config::RoomConfig;
 use owo_room_core::paths::{PathError, open_dir_nofollow};
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::daemon::set_current_thread_utility_qos;
+use crate::logging::emit_room_log;
 
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(2);
@@ -214,12 +217,24 @@ fn watch_loop<F>(
                 if *guard != new_cfg {
                     *guard = new_cfg.clone();
                     drop(guard);
+                    let mut fields = Map::new();
+                    fields.insert(
+                        "max_peers".to_owned(),
+                        Value::Number(serde_json::Number::from(new_cfg.session.max_peers)),
+                    );
+                    emit_room_log(
+                        LogLevel::Info,
+                        "room::config_watch",
+                        "config.reloaded",
+                        LogContext::default(),
+                        fields,
+                    );
                     on_event(WatchEvent::Reloaded(new_cfg));
                 }
             }
             Err(err) => {
                 let err_msg = err.to_string();
-                log_reload_error(config_path, &err_msg);
+                log_reload_error(&err_msg);
                 on_event(WatchEvent::Rejected {
                     path: config_path.to_path_buf(),
                     error: err_msg,
@@ -229,31 +244,16 @@ fn watch_loop<F>(
     }
 }
 
-fn log_reload_error(path: &Path, error: &str) {
-    let escaped_path = escape_json_str(&path.display().to_string());
-    let escaped_err = escape_json_str(error);
-    let _ = writeln!(
-        io::stderr(),
-        "{{\"level\":\"error\",\"event\":\"config_reload_failed\",\"path\":\"{escaped_path}\",\"error\":\"{escaped_err}\"}}"
+fn log_reload_error(error: &str) {
+    let mut fields = Map::new();
+    fields.insert("error".to_owned(), Value::String(error.to_owned()));
+    emit_room_log(
+        LogLevel::Error,
+        "room::config_watch",
+        "config.reload_failed",
+        LogContext::default(),
+        fields,
     );
-}
-
-fn escape_json_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

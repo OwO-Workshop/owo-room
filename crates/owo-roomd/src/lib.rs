@@ -7,6 +7,7 @@ pub mod ctl_client;
 pub mod ctl_manifest;
 pub mod daemon;
 pub mod kill_switch;
+pub mod logging;
 pub mod mux_sync;
 pub mod parity;
 pub mod policy;
