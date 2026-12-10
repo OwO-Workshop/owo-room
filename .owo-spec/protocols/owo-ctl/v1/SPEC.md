@@ -132,7 +132,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
    - **1-Release `legacy_v1` Dual-Accept Bridge (`allow_legacy_v1`):** When `owod` is configured with `allow_legacy_v1 = true` during the 1-release migration window, a legacy integer `protocol_version: 1` (`min_version: 1`) `hello` is accepted, replied to with a v1-compatible `HelloResult` (`negotiated_version: 1`), and tagged in fleet tables as `protocol_version: "1.0.0-legacy"`, `protocol_compat: "legacy_v1"`. When `allow_legacy_v1 = false` (default), integer `protocol_version: 1` fails closed with `UNSUPPORTED_VERSION` and structured `error.data`. Non-`1` integers or mixed string/integer version fields always fail closed.
    - **Forward-compatible minor evolution:** Evolving metadata/result payloads (`HelloParams`, `HelloResult`, `RegisterParams`, `AbilityManifest`, `CommandSpec`, `FleetHealthEntry`, `HealthGetResult`, `ProductAbilitiesRecord`) tolerate unknown optional fields from newer minor peers (e.g. `2.1.0`). Security-critical outer envelopes and auth payloads (`Envelope`, `ErrorObject`, `CommandInvokeParams`) strictly reject unknown fields (`additionalProperties: false` / `#[serde(deny_unknown_fields)]`).
    - Negotiates `max_frame_bytes = min(client.max_frame_bytes, 262_144)`.
-   - Declares `role` (`"product"` | `"client"`), `client` metadata (`service_id?`, `version`, `pid`, `instance_id`), optional `spec_version`, and `capabilities[]`.
+   - Declares `role` (`"product"` | `"client"`), `client` metadata (`service_id?`, `version`, `pid`, `instance_id`), optional `spec_version`, and `capabilities[]` (including standard peer capability `"lifecycle"` when the product implements `lifecycle.close_windows` and `lifecycle.quit`).
    - `owod` replies with `negotiated_protocol_version`, `server_protocol_version`, `server_min_protocol_version`, optional `protocol_compat`, `daemon_version`, `session_id`, `max_frame_bytes`, `ping_interval_ms`, `idle_timeout_ms`, `capabilities[]` (`"registry"`, `"state"`, `"config.get"`, `"config.set"`, `"config.fanout"`, `"theme.fanout"`, `"updates"`, `"events"`, `"jobs"`, `"ui"`, `"components"`, `"approvals"`), and authoritative `snapshot` (`theme_preset`, `config_rev`) so reconnecting peers resync immediately.
    - Any non-`hello` frame before handshake completes fails with `HANDSHAKE_REQUIRED`.
 
@@ -219,16 +219,23 @@ Long-running commands (`CommandSpec.async_job: true`, exceeding `command.invoke`
 - **`job.cancel` (`req`/`res`, Caller -> `owod` -> Product):** `{ service_id, job_id }` returning `{ service_id, job_id, cancelled, state }`.
 - **`<service_id>.job.progress` (`notify`, Product -> `owod` -> Subscribers):** Reserved per-service progress stream (`{ job_id, state, progress_pct? (0..=100), detail?, result_ref?, error? }`).
 
-### 6.10 Hub-Level UI Deep-Link & Active Surface (`ui.open`, `ui.active_surface`) ([`ui.schema.json`](schemas/ui.schema.json))
+### 6.10 Hub-Level UI Deep-Link, Close & Active Surface (`ui.open`, `ui.close`, `ui.active_surface`) ([`ui.schema.json`](schemas/ui.schema.json))
 
 - **`ui.open` (`req`/`res`, Caller -> `owod`):** `{ surface, path?, query? }` validated against open-world registered surfaces and routed uniformly by `owod` to `OwO Mux` `WKWebView` (`mode: "mux_webview"`) or ephemeral loopback browser (`mode: "loopback_browser"`).
+- **`ui.close` (`req`/`res`, Caller -> `owod`):** `{ surface?, all? }` closing a specific UI surface (`surface` set, `all` omitted or `false`) or all open UI surfaces (`all: true`, `surface` omitted) and returning `{ closed_count }` (`integer >= 0`). Empty (`{}` or `{ all: false }`) and conflicting (`{ surface, all: true }`) invocations MUST fail closed with `INVALID_PARAMS`. `owod` routes `ui.close` to connected peers advertising capability `"lifecycle"` via `lifecycle.close_windows` (and closes any hub-managed loopback surfaces).
 - **`ui.active_surface` (`req`/`res`, Caller -> `owod`):** Read-only query returning `{ active, surface?, path?, query?, mode? }` for the currently focused UI surface.
 
-### 6.11 Component Lifecycle (`component.list`, `component.start`, `component.stop`, `component.restart`) ([`component.schema.json`](schemas/component.schema.json))
+### 6.11 Component Lifecycle & Standard Peer Lifecycle Hooks ([`component.schema.json`](schemas/component.schema.json), [`lifecycle.schema.json`](schemas/lifecycle.schema.json))
 
 Backed by verified drop-in `component-manifest.schema.json` `cold_start` metadata and gated by `mcp-policy.toml`:
 - **`component.list` (`req`/`res`, Caller -> `owod`):** `{ include_stopped? }` returning discovered components (`service_id`, `display_name`, `state`, `version?`, `pid?`, `cold_start_supported`, `manifest_path?`).
 - **`component.start` / `component.stop` / `component.restart` (`req`/`res`, Caller -> `owod`):** `{ service_id, timeout_ms? (500..=60_000), force?, approval_token? }` returning `{ service_id, state, pid?, previous_state? }`.
+- **Standard Peer Capability `"lifecycle"` (`owod` -> Product):** Products advertising `"lifecycle"` in `hello.capabilities[]` / `register.capabilities[]` MUST implement two standard peer hooks ([`lifecycle.schema.json`](schemas/lifecycle.schema.json)):
+  - **`lifecycle.close_windows` (`req`/`res`, `owod` -> Product):** `{ surface?, all? }` (same non-empty, non-conflicting validation as `ui.close`) -> `{ closed_count, hidden? }`. Closes or hides product UI windows, `WKWebView` panels, or HUD overlays without terminating the process.
+  - **`lifecycle.quit` (`req`/`res`, `owod` -> Product):** `{ reason?, deadline_ms? (500..=60_000) }` -> `{ accepted: true, exiting: true }`. **Normative ACK-before-exit contract:** the peer MUST encode and flush the `res` frame (`{ accepted: true, exiting: true }`) onto the socket **before** initiating subsystem teardown, closing listeners, or exiting the process so `owod` never observes a premature `EOF` or broken pipe on graceful stop/restart.
+- **Normative `owod`-Supervised Execution Semantics (`component.{start,stop,restart}`):**
+  - **LaunchAgent daemons:** `component.restart` uses `launchctl kickstart -k` on the component's LaunchAgent domain target. LaunchAgent plists MUST preserve `KeepAlive=false` socket-activation semantics so `lifecycle.quit` / `component.stop` exits cleanly without unlinking launchd-managed sockets or triggering crash-loop respawn.
+  - **`.app` bundles:** `component.stop` / `component.restart` sends `lifecycle.quit` (falling back to `SIGTERM` if the peer does not exit within `deadline_ms` / `timeout_ms` or does not advertise `"lifecycle"`), observes process termination via `kqueue` `EVFILT_PROC` `NOTE_EXIT` (never polling `kill(pid, 0)`), and for `component.start` / `component.restart` relaunches in the background via `open -g -a <BundlePath>`.
 
 ### 6.12 Approval Lifecycle Introspection (`approval.status`, `approval.cancel`) ([`approval.schema.json`](schemas/approval.schema.json))
 

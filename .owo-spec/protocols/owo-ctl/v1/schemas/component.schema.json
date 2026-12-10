@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/component.schema.json",
   "title": "owo-ctl Component Lifecycle Payloads",
-  "description": "Schemas for component.list, component.start, component.stop, and component.restart backed by component-manifest cold_start metadata and gated by mcp-policy.toml.",
+  "description": "Schemas for component.list, component.start, component.stop, and component.restart backed by component-manifest cold_start metadata and gated by mcp-policy.toml. LaunchAgent daemons use launchctl kickstart -k for restart and KeepAlive=false socket-activation preservation; .app bundles use lifecycle.quit (SIGTERM fallback after deadline) + EVFILT_PROC NOTE_EXIT observation + open -g -a <BundlePath> background relaunch.",
   "oneOf": [
     { "$ref": "#/$defs/componentListParams" },
     { "$ref": "#/$defs/componentListResult" },

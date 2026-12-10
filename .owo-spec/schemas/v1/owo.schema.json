@@ -20,6 +20,9 @@
     "theme": {
       "$ref": "#/$defs/theme"
     },
+    "defaults": {
+      "$ref": "#/$defs/defaults"
+    },
     "agents": {
       "type": "object",
       "description": "Declarative agent CLI profiles keyed by short identifier (for example claude, codex, agy, opencode, goose, aider, zsh).",
@@ -85,6 +88,50 @@
           "default": "#C8A86B",
           "description": "Optional primary accent hex override."
         },
+        "color_overrides": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional per-slot #RRGGBB overrides across all 24 canonical theme color tokens (100% customizable color slots).",
+          "properties": {
+            "canvas_bg": { "$ref": "#/$defs/hexColor" },
+            "bg_window": { "$ref": "#/$defs/hexColor" },
+            "bg_panel": { "$ref": "#/$defs/hexColor" },
+            "bg_surface": { "$ref": "#/$defs/hexColor" },
+            "bg_surface_active": { "$ref": "#/$defs/hexColor" },
+            "bg_surface_hover": { "$ref": "#/$defs/hexColor" },
+            "border_subtle": { "$ref": "#/$defs/hexColor" },
+            "border_accent": { "$ref": "#/$defs/hexColor" },
+            "text_primary": { "$ref": "#/$defs/hexColor" },
+            "text_secondary": { "$ref": "#/$defs/hexColor" },
+            "text_muted": { "$ref": "#/$defs/hexColor" },
+            "status_running": { "$ref": "#/$defs/hexColor" },
+            "status_attention": { "$ref": "#/$defs/hexColor" },
+            "status_stopped": { "$ref": "#/$defs/hexColor" },
+            "status_error": { "$ref": "#/$defs/hexColor" },
+            "context_warn": { "$ref": "#/$defs/hexColor" },
+            "accent_primary": { "$ref": "#/$defs/hexColor" },
+            "accent_primary_hover": { "$ref": "#/$defs/hexColor" },
+            "accent_text": { "$ref": "#/$defs/hexColor" },
+            "helper_accent": { "$ref": "#/$defs/hexColor" },
+            "helper_text": { "$ref": "#/$defs/hexColor" },
+            "terminal_bg": { "$ref": "#/$defs/hexColor" },
+            "terminal_fg": { "$ref": "#/$defs/hexColor" },
+            "terminal_cursor": { "$ref": "#/$defs/hexColor" }
+          }
+        },
+        "ambient_preset": {
+          "type": "string",
+          "enum": [
+            "harmonic_ribbons",
+            "topographic_isolines",
+            "constellation_telemetry",
+            "voice_oscilloscope",
+            "architectural_horizon",
+            "watchmaker_orbital_arcs"
+          ],
+          "default": "harmonic_ribbons",
+          "description": "Canonical 56px Vector Ambient Top Bar preset ID matching themes/themes.json ambientPresets."
+        },
         "font_family_mono": {
           "type": "string",
           "minLength": 1,
@@ -98,6 +145,30 @@
           "maximum": 28,
           "default": 13,
           "description": "Base UI/terminal monospace font size in points."
+        }
+      }
+    },
+    "hexColor": {
+      "type": "string",
+      "pattern": "^#[0-9A-Fa-f]{6}$",
+      "description": "Hex RGB color string in #RRGGBB format."
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Canonical ecosystem-wide agent and model defaults inherited by Global OwO Helper and coupled Browser Driver Agent Terminals (configured in OwO Control -> Config).",
+      "properties": {
+        "default_coding_agent": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Default coding agent profile ID (from [agents.*]) or executable command (local model CLI or hosted coding CLI)."
+        },
+        "default_model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Canonical default model identifier inherited by Global OwO Helper and coupled Browser Drivers."
         }
       }
     },
@@ -292,6 +363,9 @@
         },
         "theme": {
           "$ref": "#/$defs/theme"
+        },
+        "defaults": {
+          "$ref": "#/$defs/defaults"
         },
         "hotkeys": {
           "$ref": "#/$defs/hotkeys"

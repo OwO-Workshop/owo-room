@@ -113,6 +113,19 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 08)
+
+Normative visual design: [Figma Page 08 — OwO Speak](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-9) (`4` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 4-Tab Layout (`Transcript · Overview · Settings · Permissions` — starts on `Transcript`):**
+  1. **`Transcript`** *(default landing tab)* — Live dual-stream `Me` / `Others` transcript rendered as **clean, calm transcript lines with no colored left border bars**.
+  2. **`Overview`** — Active dictation/meeting engine health, local model status, and vault summary.
+  3. **`Settings`** — Dictation hotkey, glossary/snippets, and retention preferences.
+  4. **`Permissions`** — Microphone, System Audio, and Accessibility TCC status with 1-click daemon-raised grant requests.
+
+---
+
 ## 6. Interfaces & Integration Points
 
 - **With OwO Spec:** Mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, `themes/`, `ui-kit/`, and `templates/` into `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/speak.toml` against `schemas/v1/speak.schema.json`, enforces zero drift in CI, and sources the floating pill surface, accent, and 6-state waveform palette from `.owo-spec/themes/themes.json`.

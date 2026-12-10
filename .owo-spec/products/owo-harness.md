@@ -112,6 +112,17 @@ Per [`policies/security.md`](../policies/security.md):
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 15)
+
+Normative visual design: [Figma Page 15 — OwO Harness](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-16) (`2` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 2-Tab Layout (`Core Principles & Workflow · Doctor & Setup`):**
+  1. **`Core Principles & Workflow`** — Visual learning guide with architecture diagrams (**Plan → Ticket → Parallel Waves**, **4 Test Tiers**, and **Native-First / Walled-Garden**).
+  2. **`Doctor & Setup`** — Interactive **8-point Doctor** diagnostics and local `$OWO_HOME` setup health.
+
+---
+
 ## 6. Interfaces & Integration Points
 
 - **With OwO Spec:** Mirrors `CHARTER.md`, `policies/`, `products/`, `schemas/`, `tokens/`, `themes/`, `ui-kit/`, and `templates/` into `.owo-spec/` and runs `check-owo-spec.yml` in CI.

@@ -4,8 +4,8 @@
 use std::path::Path;
 
 use owo_ctl::{
-    AbilityManifest, CommandSpec, CtlError, EventSpec, MAX_EVENT_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES,
-    RegisterParams, SurfaceSpec, is_valid_event_topic,
+    AbilityManifest, CAPABILITY_LIFECYCLE, CommandSpec, CtlError, EventSpec,
+    MAX_EVENT_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES, RegisterParams, SurfaceSpec, is_valid_event_topic,
 };
 use owo_room_core::{SERVICE_ID, version};
 use serde_json::{Map, Value, json};
@@ -36,6 +36,7 @@ pub const ROOM_CAPABILITIES: &[&str] = &[
     "event.subscribe",
     "config.changed",
     "update.lifecycle",
+    CAPABILITY_LIFECYCLE,
 ];
 
 /// Forbidden field names (case-insensitive substring match) that indicate raw media,

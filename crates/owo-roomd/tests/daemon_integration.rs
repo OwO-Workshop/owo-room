@@ -465,6 +465,10 @@ fn end_to_end_update_drain_respects_active_session_guard_and_force_true()
 
     assert_eq!(forced_res.get("ready"), Some(&Value::Bool(true)));
     assert_eq!(forced_res.get("exiting"), Some(&Value::Bool(true)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !shutdown.load(Ordering::Acquire) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         shutdown.load(Ordering::Acquire),
         "forced update.drain must set daemon shutdown flag"

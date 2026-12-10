@@ -136,6 +136,18 @@ Per [`policies/security.md`](../policies/security.md):
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 13)
+
+Normative visual design: [Figma Page 13 — OwO Hardware](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-14) (`3` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 3-Tab Layout (`OwO Terminal · OwO Pad · Firmware`):**
+  1. **`OwO Terminal`** — AMOLED 6-State preview, SK6812MINI-E RGB rim sync, and I2S audio / Foley configuration.
+  2. **`OwO Pad`** — 3-key hot-swap RP2040 / Vial keymap & layer configuration.
+  3. **`Firmware`** — Clean standard firmware update controls for both **OwO Terminal** (`ESP32-S3`) and **OwO Pad** (`RP2040`) — **no scary red lock button**.
+
+---
+
 ## 6. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/hardware.toml` against `schemas/v1/hardware.schema.json` and `ViewerStateV1` against `schemas/v1/hardware-viewer-state.schema.json`, and harmonizes `host/protocol/src/constants.ts`, firmware avatar accents, and `host/web/` CSS custom properties with `.owo-spec/tokens/`, `.owo-spec/themes/`, and `.owo-spec/ui-kit/`.

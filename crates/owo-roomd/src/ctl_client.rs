@@ -13,12 +13,13 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
     BackoffConfig, ClientIdentity, CommandInvokeParams, CtlClient, CtlError, DirWatcher, Envelope,
-    ErrorCode, ErrorObject, EventSubscribeParams, HANDSHAKE_TIMEOUT_MS, HelloParams, LogContext,
-    LogLevel, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OwoLogger, PROTOCOL_NAME, PROTOCOL_VERSION,
-    PeerAuthPolicy, PeerRole, PollInterest, ReadinessState, ReconnectMachine, ReconnectState,
-    StateDeltaParams, StateGetParams, StateGetResult, UpdateDrainParams, UpdateDrainResult,
-    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, read_frame, wait_ready,
-    write_frame,
+    ErrorCode, ErrorObject, EventSubscribeParams, HANDSHAKE_TIMEOUT_MS, HelloParams,
+    LifecycleCloseWindowsParams, LifecycleCloseWindowsResult, LifecycleQuitParams,
+    LifecycleQuitResult, LogContext, LogLevel, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, OwoLogger,
+    PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest, ReadinessState,
+    ReconnectMachine, ReconnectState, StateDeltaParams, StateGetParams, StateGetResult,
+    UpdateDrainParams, UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult,
+    UpdateReadinessParams, read_frame, wait_ready, write_frame,
 };
 use owo_room_core::approval::AdmitApprovalStore;
 use owo_room_core::{SERVICE_ID, version};
@@ -177,6 +178,36 @@ pub fn evaluate_update_drain(
     };
     ok.validate().map_err(|err| err.to_error_object())?;
     Ok((ok, true))
+}
+
+/// Pure `lifecycle.close_windows` evaluation for headless `libexec/owo-roomd`.
+///
+/// Validates `params` fail-closed and returns `{ closed_count: 0 }` because any `owo ui`
+/// surface is owned by `owod` / `owo-mux` while `owo-roomd` remains alive and healthy.
+pub fn evaluate_lifecycle_close_windows(
+    params: &LifecycleCloseWindowsParams,
+) -> Result<LifecycleCloseWindowsResult, ErrorObject> {
+    params.validate().map_err(|err| err.to_error_object())?;
+    let result = LifecycleCloseWindowsResult {
+        closed_count: 0,
+        hidden: None,
+    };
+    result.validate().map_err(|err| err.to_error_object())?;
+    Ok(result)
+}
+
+/// Pure `lifecycle.quit` evaluation enforcing fail-closed param validation and the
+/// `{ accepted: true, exiting: true }` ACK-before-exit contract.
+pub fn evaluate_lifecycle_quit(
+    params: &LifecycleQuitParams,
+) -> Result<LifecycleQuitResult, ErrorObject> {
+    params.validate().map_err(|err| err.to_error_object())?;
+    let result = LifecycleQuitResult {
+        accepted: true,
+        exiting: true,
+    };
+    result.validate().map_err(|err| err.to_error_object())?;
+    Ok(result)
 }
 
 /// Handle to the background `owod.sock` client worker thread.
@@ -531,21 +562,29 @@ fn serve_owod_session(
                     session_guard,
                     dispatcher,
                     phase,
-                    shutdown,
                 );
+                let is_ok = reply.is_ok();
                 let env = match reply {
                     Ok(result) => Envelope::ResOk { id, result },
                     Err(error) => Envelope::ResErr { id, error },
                 };
-                if write_frame(stream, &env, max_frame_bytes).is_err() {
-                    return if should_exit {
-                        SessionExit::Drained
-                    } else {
-                        SessionExit::Disconnected
-                    };
-                }
-                if should_exit {
+                let write_ok = write_frame(stream, &env, max_frame_bytes).is_ok();
+                if should_exit && is_ok {
+                    if method == "lifecycle.quit" {
+                        emit_room_log(
+                            LogLevel::Info,
+                            "room::ctl_client",
+                            "lifecycle.quit",
+                            LogContext::default(),
+                            Map::new(),
+                        );
+                    }
+                    set_phase(phase, ClientPhase::Draining);
+                    shutdown.store(true, Ordering::Release);
                     return SessionExit::Drained;
+                }
+                if !write_ok {
+                    return SessionExit::Disconnected;
                 }
             }
             Envelope::Notify { method, params, .. } => {
@@ -581,7 +620,6 @@ fn dispatch_owod_request(
     session_guard: &SessionGuard,
     dispatcher: &ControlRpcDispatcher,
     phase: &Arc<AtomicU8>,
-    shutdown: &Arc<AtomicBool>,
 ) -> (Result<Map<String, Value>, ErrorObject>, bool) {
     let owod_caller = CallerContext {
         transport: CallerTransport::OwodControlPlane,
@@ -655,7 +693,6 @@ fn dispatch_owod_request(
                             };
                             let _ = write_frame(stream, &notify, max_frame_bytes);
                         }
-                        shutdown.store(true, Ordering::Release);
                     }
                     (
                         to_map(&result).map_err(|e| e.to_error_object()),
@@ -663,6 +700,36 @@ fn dispatch_owod_request(
                     )
                 }
                 Err(err) => (Err(err), false),
+            }
+        }
+        "lifecycle.close_windows" => {
+            let parsed: Result<LifecycleCloseWindowsParams, _> =
+                serde_json::from_value(Value::Object(raw_params));
+            let res = match parsed {
+                Ok(params) => evaluate_lifecycle_close_windows(&params)
+                    .and_then(|r| to_map(&r).map_err(|e| e.to_error_object())),
+                Err(err) => Err(ErrorObject::new(
+                    ErrorCode::InvalidParams,
+                    format!("lifecycle.close_windows: {err}"),
+                )),
+            };
+            (res, false)
+        }
+        "lifecycle.quit" => {
+            let parsed: Result<LifecycleQuitParams, _> =
+                serde_json::from_value(Value::Object(raw_params));
+            match parsed {
+                Ok(params) => match evaluate_lifecycle_quit(&params) {
+                    Ok(result) => (to_map(&result).map_err(|e| e.to_error_object()), true),
+                    Err(err) => (Err(err), false),
+                },
+                Err(err) => (
+                    Err(ErrorObject::new(
+                        ErrorCode::InvalidParams,
+                        format!("lifecycle.quit: {err}"),
+                    )),
+                    false,
+                ),
             }
         }
         "command.invoke" => {
@@ -902,6 +969,80 @@ mod tests {
 
         drop(active_permit);
         assert!(!guard.has_active_call());
+        Ok(())
+    }
+
+    #[test]
+    fn lifecycle_close_windows_and_quit_evaluators_enforce_schema_bounds() -> Result<(), ErrorObject>
+    {
+        let close_all = evaluate_lifecycle_close_windows(&LifecycleCloseWindowsParams {
+            surface: None,
+            all: Some(true),
+        })?;
+        assert_eq!(close_all.closed_count, 0);
+        assert_eq!(close_all.hidden, None);
+
+        let close_surface = evaluate_lifecycle_close_windows(&LifecycleCloseWindowsParams {
+            surface: Some("room".to_owned()),
+            all: None,
+        })?;
+        assert_eq!(close_surface.closed_count, 0);
+
+        for invalid_close in [
+            LifecycleCloseWindowsParams {
+                surface: None,
+                all: None,
+            },
+            LifecycleCloseWindowsParams {
+                surface: None,
+                all: Some(false),
+            },
+            LifecycleCloseWindowsParams {
+                surface: Some("room".to_owned()),
+                all: Some(true),
+            },
+        ] {
+            let err = evaluate_lifecycle_close_windows(&invalid_close);
+            assert!(matches!(
+                err,
+                Err(ErrorObject {
+                    code: ErrorCode::InvalidParams,
+                    ..
+                })
+            ));
+        }
+
+        let quit_ok = evaluate_lifecycle_quit(&LifecycleQuitParams {
+            reason: Some("user_quit".to_owned()),
+            deadline_ms: Some(5_000),
+        })?;
+        assert!(quit_ok.accepted);
+        assert!(quit_ok.exiting);
+
+        for invalid_quit in [
+            LifecycleQuitParams {
+                reason: Some(String::new()),
+                deadline_ms: None,
+            },
+            LifecycleQuitParams {
+                reason: None,
+                deadline_ms: Some(499),
+            },
+            LifecycleQuitParams {
+                reason: None,
+                deadline_ms: Some(60_001),
+            },
+        ] {
+            let err = evaluate_lifecycle_quit(&invalid_quit);
+            assert!(matches!(
+                err,
+                Err(ErrorObject {
+                    code: ErrorCode::InvalidParams,
+                    ..
+                })
+            ));
+        }
+
         Ok(())
     }
 }

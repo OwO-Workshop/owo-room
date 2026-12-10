@@ -21,8 +21,8 @@
       "bytes": 2505
     },
     "themes/themes.css": {
-      "sha256": "595d02da9f607f2e492a2ccaf38be53ecd211ba7890799c6446818a9aff37247",
-      "bytes": 17681
+      "sha256": "a8dd2599ea5e3e559cc23586da84841d0d928f5baeb7037943db33564f428469",
+      "bytes": 21829
     },
     "tokens/tokens.css": {
       "sha256": "b3534338a9294bac453b6fc7e026edabac89cf8486b6bdae318b2c2255e2d532",
@@ -45,12 +45,12 @@
       "bytes": 9624
     },
     "ui-kit/owo-ui.css": {
-      "sha256": "8c7da042f8eb0d2d99f1eb16cdb497f7816ab6a717d06998adf7d93101e38ef3",
-      "bytes": 24614
+      "sha256": "516ff1f0bcee619c13d3ed7a6a94ec21df98e243ca0668f15ab4beeb90bc89e3",
+      "bytes": 26269
     },
     "ui-kit/owo-ui.js": {
-      "sha256": "53d980cff78d8eecb9b0348c8ae1c66c06bf67d6dace5bc770319c7029d21799",
-      "bytes": 15996
+      "sha256": "d1a1f02cbad0f98d1d2c1c27c8bb60b8458b18c5875ed50235f0fa3f050e6d0c",
+      "bytes": 17753
     }
   }
 }

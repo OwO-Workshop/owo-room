@@ -166,6 +166,19 @@ The OwO Line is **headless**: `OwO Mux.app` is the one app window (keeping its s
 - **Relaunch opens settings:** On first run, and whenever the user relaunches an already-running headless daemon (`OwO Macros`, `OwO Speak`; e.g. opening the app again from Finder or Spotlight), the daemon opens its settings with `owo ui <surface> --detach` (`macros` / `macros/setup` or `speak`). Login-item autostart opens nothing.
 - **`owo` absent:** The daemon posts a macOS notification with the install command `brew install OwO-Workshop/owo/owo`. No fallback window, UI, or transport.
 
+### Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 07)
+
+Normative visual design: [Figma Page 07 — OwO Control](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-8) (`6` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 6-Tab Layout (`Overview · Config · Approvals · Install · Setup · Console`):**
+  1. **`Overview`** — Fleet health, live `StateTable` 6-state badges, and quick deep-links.
+  2. **`Config`** — Canonical home for the **live 9-theme picker**, **100% customizable color slots** (`theme.color_overrides` across all 24 tokens in `themes/themes.json` + `theme.ambient_preset` across 6 Vector Ambient presets), and the canonical **`[defaults]`** section (**`default_coding_agent`** / command and **`default_model`** inherited by both Global OwO Helper and coupled Browser Drivers).
+  3. **`Approvals`** — **Sole central Pillar 5 Micro-Approval queue** across all OwO products (including `OwO Maker`, `OwO Print`, `OwO Room`, `OwO Hardware`, and `owo update`); individual product UIs do not duplicate approval tabs.
+  4. **`Install`** — Modular à-la-carte product installer, fleet updates, and air-gap `.owo-pkg` import.
+  5. **`Setup`** — First-run self-healing checks, `owod` daemon status, and shell/MCP integration status.
+  6. **`Console`** — Live `RULE-036`-redacted `owo-ctl/v1` Command I/O Stream + toggleable Interactive Send mode.
+
 ### Mux Webview Sessions
 - **Sessions, not overlays:** Inside `OwO Mux`, each opened surface is a **webview session**: a sidebar session like any other (folders, title, Buddy), several open at once, persisted in `sessions.json`.
 - **Never takes over:** Opening a surface creates the webview session for that `<surface>[/<path>]`, or focuses it if it already exists. A surface is never rendered as a Center Stage override on top of another session.

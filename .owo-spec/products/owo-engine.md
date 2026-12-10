@@ -159,6 +159,19 @@ Per [`policies/security.md`](../policies/security.md) and `schemas/v1/engine.sch
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 11)
+
+Normative visual design: [Figma Page 11 — OwO Engine](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-12) (`3` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses navigation into a single `32px` inline tab bar (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked Single Clean Tab Bar (`3D Viewport · Scripts · Shaders · WASM`):**
+  1. **`3D Viewport`** — Clean visual PS1/N64 viewport + quiet deterministic replay scrubber (**NO Hierarchy panel, NO Inspector panel, NO double tab bar**).
+  2. **`Scripts`** — Rhai (`no_float`) 3-layer cake scripts and live hot-reload diagnostics.
+  3. **`Shaders`** — Retro shader/dither/vertex-snap inspection.
+  4. **`WASM`** — `wasm32-unknown-unknown` web export & `.lpak` streaming bundle status.
+
+---
+
 ## 8. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/engine.toml` against `schemas/v1/engine.schema.json`, and complies with `TRADEMARK.md` (retiring `owo-gaming`).

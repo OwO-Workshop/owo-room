@@ -178,6 +178,18 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 exception #4 and [`policies/security.
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 12)
+
+Normative visual design: [Figma Page 12 — OwO Room](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-13) (`3` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 3-Tab Layout (`Active Room · People & Settings · Recordings`):**
+  1. **`Active Room`** — Visual meeting room with live camera/avatar tiles, **glowing active-speaker ring**, unmistakable **`● REC`** badge, and inline **Knocking Queue** for host admission.
+  2. **`People & Settings`** — Peer roster, ingress mode (`funnel | serve | lan | custom`), BYO TURN status, and terminal co-working share grants.
+  3. **`Recordings`** — Local encrypted recording and `OwO Speak` transcript archive.
+
+---
+
 ## 8. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/room.toml` against `schemas/v1/room.schema.json`, and uses `.owo-spec/ui-kit/` + `.owo-spec/themes/` for `owo ui room`.

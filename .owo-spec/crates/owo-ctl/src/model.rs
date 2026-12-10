@@ -2913,6 +2913,63 @@ impl UiOpenResult {
     }
 }
 
+/// `ui.close` request params (`ui.schema.json#/$defs/uiCloseParams`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UiCloseParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+}
+
+/// Alias matching the spec short name `UiClose`.
+pub type UiClose = UiCloseParams;
+
+fn validate_close_target(
+    method: &str,
+    surface: Option<&str>,
+    all: Option<bool>,
+) -> Result<(), CtlError> {
+    match (surface, all) {
+        (Some(surface), None | Some(false)) => {
+            if !is_valid_surface_id(surface) {
+                return Err(CtlError::InvalidParams(format!(
+                    "{method}: invalid surface id '{surface}'"
+                )));
+            }
+            Ok(())
+        }
+        (None, Some(true)) => Ok(()),
+        (Some(_), Some(true)) => Err(CtlError::InvalidParams(format!(
+            "{method}: cannot specify both 'surface' and 'all: true'"
+        ))),
+        (None, None | Some(false)) => Err(CtlError::InvalidParams(format!(
+            "{method}: must specify either 'surface' or 'all: true'"
+        ))),
+    }
+}
+
+impl UiCloseParams {
+    /// Validates `ui.close` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        validate_close_target("ui.close", self.surface.as_deref(), self.all)
+    }
+}
+
+/// `ui.close` response result (`ui.schema.json#/$defs/uiCloseResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UiCloseResult {
+    pub closed_count: u64,
+}
+
+impl UiCloseResult {
+    /// Validates `ui.close` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        Ok(())
+    }
+}
+
 /// `ui.active_surface` request params (`ui.schema.json#/$defs/uiActiveSurfaceParams`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -3150,6 +3207,117 @@ impl ComponentActionResult {
             && pid == 0
         {
             return Err(CtlError::InvalidParams("component pid must be >= 1".into()));
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standard Peer Lifecycle Hooks (`lifecycle.schema.json`)
+// ---------------------------------------------------------------------------
+
+/// Standard peer capability string advertising `lifecycle.close_windows` and `lifecycle.quit`.
+pub const CAPABILITY_LIFECYCLE: &str = "lifecycle";
+
+/// `lifecycle.close_windows` peer hook request params
+/// (`lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleCloseWindowsParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all: Option<bool>,
+}
+
+/// Alias matching the spec short name `LifecycleCloseWindows`.
+pub type LifecycleCloseWindows = LifecycleCloseWindowsParams;
+
+impl LifecycleCloseWindowsParams {
+    /// Validates `lifecycle.close_windows` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        validate_close_target("lifecycle.close_windows", self.surface.as_deref(), self.all)
+    }
+}
+
+/// `lifecycle.close_windows` peer hook response result
+/// (`lifecycle.schema.json#/$defs/lifecycleCloseWindowsResult`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleCloseWindowsResult {
+    pub closed_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hidden: Option<bool>,
+}
+
+impl LifecycleCloseWindowsResult {
+    /// Validates `lifecycle.close_windows` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        Ok(())
+    }
+}
+
+/// `lifecycle.quit` peer hook request params
+/// (`lifecycle.schema.json#/$defs/lifecycleQuitParams`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleQuitParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_ms: Option<u64>,
+}
+
+/// Alias matching the spec short name `LifecycleQuit`.
+pub type LifecycleQuit = LifecycleQuitParams;
+
+impl LifecycleQuitParams {
+    /// Validates `lifecycle.quit` params.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if let Some(ref reason) = self.reason {
+            let len = reason.chars().count();
+            if len == 0 || len > 128 {
+                return Err(CtlError::InvalidParams(format!(
+                    "lifecycle.quit reason length {len} outside 1..=128"
+                )));
+            }
+        }
+        if let Some(deadline) = self.deadline_ms
+            && !(500..=60_000).contains(&deadline)
+        {
+            return Err(CtlError::InvalidParams(format!(
+                "lifecycle.quit deadline_ms {deadline} outside 500..=60000"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// `lifecycle.quit` peer hook response result
+/// (`lifecycle.schema.json#/$defs/lifecycleQuitResult`).
+///
+/// Enforces the ACK-before-exit contract: both `accepted` and `exiting` MUST be `true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleQuitResult {
+    pub accepted: bool,
+    pub exiting: bool,
+}
+
+impl LifecycleQuitResult {
+    /// Constructs a canonical ACK-before-exit response (`{ accepted: true, exiting: true }`).
+    #[must_use]
+    pub const fn ack() -> Self {
+        Self {
+            accepted: true,
+            exiting: true,
+        }
+    }
+
+    /// Validates `lifecycle.quit` result fields.
+    pub fn validate(&self) -> Result<(), CtlError> {
+        if !self.accepted || !self.exiting {
+            return Err(CtlError::InvalidParams(
+                "lifecycle.quit result requires accepted=true and exiting=true".into(),
+            ));
         }
         Ok(())
     }

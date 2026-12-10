@@ -838,6 +838,134 @@
         }
       },
       "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_ui_close_empty_params",
+      "kind": "schema",
+      "description": "LIFE-01 ui.close with both surface and all omitted rejected",
+      "payload_schema": "ui.schema.json#/$defs/uiCloseParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 207,
+        "method": "ui.close",
+        "params": {}
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_ui_close_all_false_only",
+      "kind": "schema",
+      "description": "LIFE-01 ui.close with all=false and no surface rejected",
+      "payload_schema": "ui.schema.json#/$defs/uiCloseParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 209,
+        "method": "ui.close",
+        "params": {
+          "all": false
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_ui_close_conflicting_surface_and_all",
+      "kind": "schema",
+      "description": "LIFE-01 ui.close with both surface and all=true rejected",
+      "payload_schema": "ui.schema.json#/$defs/uiCloseParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 211,
+        "method": "ui.close",
+        "params": {
+          "surface": "config",
+          "all": true
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_lifecycle_close_windows_empty",
+      "kind": "schema",
+      "description": "LIFE-01 lifecycle.close_windows with empty params rejected",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 212,
+        "method": "lifecycle.close_windows",
+        "params": {}
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_lifecycle_close_windows_conflicting",
+      "kind": "schema",
+      "description": "LIFE-01 lifecycle.close_windows with both surface and all=true rejected",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 214,
+        "method": "lifecycle.close_windows",
+        "params": {
+          "surface": "mux",
+          "all": true
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_lifecycle_quit_bad_deadline",
+      "kind": "schema",
+      "description": "LIFE-01 lifecycle.quit with deadline_ms below 500ms rejected",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleQuitParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 216,
+        "method": "lifecycle.quit",
+        "params": {
+          "deadline_ms": 100
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_lifecycle_quit_res_not_accepted",
+      "kind": "schema",
+      "description": "LIFE-01 lifecycle.quit response with accepted=false rejected",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleQuitResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 216,
+        "ok": true,
+        "result": {
+          "accepted": false,
+          "exiting": true
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_lifecycle_quit_res_not_exiting",
+      "kind": "schema",
+      "description": "LIFE-01 lifecycle.quit response with exiting=false rejected",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleQuitResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 216,
+        "ok": true,
+        "result": {
+          "accepted": true,
+          "exiting": false
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
     }
   ]
 }

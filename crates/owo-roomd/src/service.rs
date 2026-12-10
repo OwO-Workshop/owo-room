@@ -9,9 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    CommandInvokeParams, ErrorCode, ErrorObject, LogContext, LogLevel, MIN_PROTOCOL_VERSION,
-    PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ServiceHealthStatus, UpdateDrainParams,
-    UpdatePrepareParams, VerifiedPeer, wait_ready,
+    CommandInvokeParams, ErrorCode, ErrorObject, LifecycleCloseWindowsParams, LifecycleQuitParams,
+    LogContext, LogLevel, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, PeerAuthPolicy, PollInterest,
+    ServiceHealthStatus, UpdateDrainParams, UpdatePrepareParams, VerifiedPeer, wait_ready,
 };
 use owo_room_core::approval::AdmitApprovalStore;
 use owo_room_core::config::{ConfigError, RoomConfig};
@@ -26,8 +26,8 @@ use crate::control::{
 };
 use crate::control_rpc::{ControlRpcDispatcher, SpeakBridgeConfig};
 use crate::ctl_client::{
-    CtlClientConfig, CtlClientHandle, evaluate_update_drain, evaluate_update_prepare,
-    to_map as ctl_to_map,
+    CtlClientConfig, CtlClientHandle, evaluate_lifecycle_close_windows, evaluate_lifecycle_quit,
+    evaluate_update_drain, evaluate_update_prepare, to_map as ctl_to_map,
 };
 use crate::ctl_manifest::build_ability_manifest;
 use crate::daemon::{
@@ -288,6 +288,25 @@ impl ControlHandler for RoomService {
                 }
                 ctl_to_map(&res).map_err(|e| e.to_error_object())
             }
+            "lifecycle.close_windows" => {
+                let req: LifecycleCloseWindowsParams =
+                    serde_json::from_value(Value::Object(params)).map_err(|err| {
+                        ErrorObject::new(
+                            ErrorCode::InvalidParams,
+                            format!("lifecycle.close_windows: {err}"),
+                        )
+                    })?;
+                let res = evaluate_lifecycle_close_windows(&req)?;
+                ctl_to_map(&res).map_err(|e| e.to_error_object())
+            }
+            "lifecycle.quit" => {
+                let req: LifecycleQuitParams = serde_json::from_value(Value::Object(params))
+                    .map_err(|err| {
+                        ErrorObject::new(ErrorCode::InvalidParams, format!("lifecycle.quit: {err}"))
+                    })?;
+                let res = evaluate_lifecycle_quit(&req)?;
+                ctl_to_map(&res).map_err(|e| e.to_error_object())
+            }
             "command.invoke" => {
                 let req: CommandInvokeParams = serde_json::from_value(Value::Object(params))
                     .map_err(|err| {
@@ -299,6 +318,19 @@ impl ControlHandler for RoomService {
                 ErrorCode::MethodNotFound,
                 format!("unsupported control method '{other}'"),
             )),
+        }
+    }
+
+    fn after_response_flushed(&self, method: &str) {
+        if method == "lifecycle.quit" {
+            emit_room_log(
+                LogLevel::Info,
+                "room::service",
+                "lifecycle.quit",
+                LogContext::default(),
+                Map::new(),
+            );
+            self.request_shutdown();
         }
     }
 }
@@ -327,9 +359,6 @@ pub fn run_daemon_with_mux(
     session_guard: SessionGuard,
     mux_sync: MuxSyncHandle,
 ) -> Result<(), ServiceError> {
-    // Hard invariant: idle daemon skeleton binds zero TCP/UDP/HTTPS/WSS ports.
-    const { assert!(ZERO_IDLE_PORTS) };
-
     let listener = if cfg.launchd {
         ControlListener::adopt_launchd(LAUNCHD_CONTROL_SOCKET_NAME, cfg.peer_policy.clone())?
     } else if !cfg.explicit_socket
@@ -342,6 +371,22 @@ pub fn run_daemon_with_mux(
     } else {
         ControlListener::bind_with_policy(&cfg.socket_path, cfg.peer_policy.clone())?
     };
+
+    run_daemon_with_listener(cfg, listener, shutdown, session_guard, mux_sync)
+}
+
+/// Runs the full `libexec/owo-roomd` daemon lifecycle using a pre-bound or `launchd`-adopted
+/// [`ControlListener`].
+pub fn run_daemon_with_listener(
+    cfg: RoomServiceConfig,
+    listener: ControlListener,
+    shutdown: Arc<AtomicBool>,
+    session_guard: SessionGuard,
+    mux_sync: MuxSyncHandle,
+) -> Result<(), ServiceError> {
+    // Hard invariant: idle daemon skeleton binds zero TCP/UDP/HTTPS/WSS ports.
+    const { assert!(ZERO_IDLE_PORTS) };
+
     listener.set_nonblocking(true)?;
 
     let initial_cfg = match RoomConfig::load_from_path(&cfg.config_path) {
@@ -633,10 +678,13 @@ pub fn run_daemon_with_mux(
         stop_fields,
     );
 
-    // Release any active OwO Mux session before exiting on SIGTERM / SIGINT / update.drain.
+    // Tear down active room sessions, PTY grants/streams, and OwO Mux status strictly after
+    // control workers have flushed any ACK-before-exit responses (lifecycle.quit / update.drain).
+    service.dispatcher().shutdown_active_sessions();
     mux_sync.on_room_stopped();
 
-    // `listener` drops here, unlinking owned `control.sock` and releasing `flock`.
+    // `listener` drops here: owned `control.sock` unlinks + releases `flock`; launchd-adopted
+    // sockets close our descriptor without unlinking the launchd-managed socket path.
     drop(listener);
     Ok(())
 }
