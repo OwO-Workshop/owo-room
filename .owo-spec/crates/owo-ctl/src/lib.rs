@@ -5,6 +5,7 @@ pub mod client;
 pub mod codec;
 pub mod error;
 pub mod io_poll;
+pub mod logging;
 pub mod model;
 pub mod peer;
 pub mod reconnect;
@@ -72,6 +73,11 @@ pub use codec::{
 };
 pub use error::{CtlError, ErrorCode, ErrorObject, is_valid_approval_id};
 pub use io_poll::{DirWatcher, PollInterest, PollReady, SplitStream, wait_ready};
+pub use logging::{
+    DEFAULT_MAX_FILE_MB, DEFAULT_MAX_ROTATED_FILES, LogContext, LogLevel, LoggerConfig,
+    MAX_MAX_FILE_MB, MAX_MAX_ROTATED_FILES, MIN_MAX_FILE_MB, MIN_MAX_ROTATED_FILES, OwoLogger,
+    REDACTED, default_log_dir, format_rfc3339_utc, parse_owo_log_env, redact_fields,
+};
 pub use model::{
     AbilitiesGet, AbilitiesGetParams, AbilitiesGetResult, AbilityManifest, ApprovalCancel,
     ApprovalCancelParams, ApprovalCancelResult, ApprovalState, ApprovalStatus,
