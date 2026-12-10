@@ -1104,6 +1104,252 @@
         }
       },
       "frame_hex": "000001fd7b2274797065223a22726573222c226964223a39392c226f6b223a747275652c22726573756c74223a7b2270726f746f636f6c223a226f776f2d63746c222c226e65676f7469617465645f70726f746f636f6c5f76657273696f6e223a22322e302e30222c227365727665725f70726f746f636f6c5f76657273696f6e223a22322e312e30222c227365727665725f6d696e5f70726f746f636f6c5f76657273696f6e223a22322e302e30222c2270726f746f636f6c5f636f6d706174223a226d696e6f725f626568696e64222c226461656d6f6e5f76657273696f6e223a22322e312e30222c2273657373696f6e5f6964223a227365735f61626364656630313233343536373839222c226d61785f6672616d655f6279746573223a3236323134342c2270696e675f696e74657276616c5f6d73223a31353030302c2269646c655f74696d656f75745f6d73223a34353030302c226361706162696c6974696573223a5b227265676973747279222c227374617465222c22636f6e6669672e676574225d2c22736e617073686f74223a7b227468656d655f707265736574223a226f776f5f6272617373222c22636f6e6669675f726576223a312c226675747572655f736e617073686f745f666c6167223a747275657d2c226675747572655f6d696e6f725f6669656c64223a7b2276223a22322e312e30227d7d7d"
+    },
+    {
+      "id": "config_set_patch_req",
+      "description": "G1 config.set request using JSON Merge Patch",
+      "payload_schema": "theme-config.schema.json#/$defs/configSetParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 101,
+        "method": "config.set",
+        "params": {
+          "file": "pixel.toml",
+          "patch": {
+            "canvas": {
+              "grid_visible": true
+            }
+          },
+          "dry_run": false
+        }
+      },
+      "frame_hex": "000000857b2274797065223a22726571222c226964223a3130312c226d6574686f64223a22636f6e6669672e736574222c22706172616d73223a7b2266696c65223a22706978656c2e746f6d6c222c227061746368223a7b2263616e766173223a7b22677269645f76697369626c65223a747275657d7d2c226472795f72756e223a66616c73657d7d"
+    },
+    {
+      "id": "config_set_res",
+      "description": "G1 config.set response with changed_keys and fanout",
+      "payload_schema": "theme-config.schema.json#/$defs/configSetResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 101,
+        "ok": true,
+        "result": {
+          "file": "pixel.toml",
+          "generation": 4,
+          "blake3": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "changed_keys": [
+            "canvas.grid_visible"
+          ],
+          "dry_run": false,
+          "notified_services": [
+            "pixel"
+          ]
+        }
+      },
+      "frame_hex": "000000f07b2274797065223a22726573222c226964223a3130312c226f6b223a747275652c22726573756c74223a7b2266696c65223a22706978656c2e746f6d6c222c2267656e65726174696f6e223a342c22626c616b6533223a2262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262626262222c226368616e6765645f6b657973223a5b2263616e7661732e677269645f76697369626c65225d2c226472795f72756e223a66616c73652c226e6f7469666965645f7365727669636573223a5b22706978656c225d7d7d"
+    },
+    {
+      "id": "config_validate_req",
+      "description": "G1 config.validate read-only candidate validation request",
+      "payload_schema": "theme-config.schema.json#/$defs/configValidateParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 103,
+        "method": "config.validate",
+        "params": {
+          "file": "engine.toml",
+          "config": {
+            "viewport": {
+              "fps_cap": 60
+            }
+          }
+        }
+      },
+      "frame_hex": "000000777b2274797065223a22726571222c226964223a3130332c226d6574686f64223a22636f6e6669672e76616c6964617465222c22706172616d73223a7b2266696c65223a22656e67696e652e746f6d6c222c22636f6e666967223a7b2276696577706f7274223a7b226670735f636170223a36307d7d7d7d"
+    },
+    {
+      "id": "job_status_req",
+      "description": "G2 job.status request",
+      "payload_schema": "job.schema.json#/$defs/jobStatusParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 105,
+        "method": "job.status",
+        "params": {
+          "service_id": "print",
+          "job_id": "job_0123456789abcdef"
+        }
+      },
+      "frame_hex": "0000006d7b2274797065223a22726571222c226964223a3130352c226d6574686f64223a226a6f622e737461747573222c22706172616d73223a7b22736572766963655f6964223a227072696e74222c226a6f625f6964223a226a6f625f30313233343536373839616263646566227d7d"
+    },
+    {
+      "id": "job_progress_succeeded_notify",
+      "description": "G2+G5 <service_id>.job.progress notification carrying typed ArtifactRef",
+      "payload_schema": "job.schema.json#/$defs/jobProgressParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "print.job.progress",
+        "seq": 12,
+        "ts_ms": 1765300000000,
+        "params": {
+          "job_id": "job_0123456789abcdef",
+          "state": "succeeded",
+          "progress_pct": 100,
+          "detail": "Sliced plate_01.3mf",
+          "result_ref": {
+            "artifact_id": "art_0123456789abcdef",
+            "path": "/var/owo/caches/print/plate_01.gcode.3mf",
+            "mime_type": "application/octet-stream",
+            "byte_len": 524288,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      },
+      "frame_hex": "000001aa7b2274797065223a226e6f74696679222c226d6574686f64223a227072696e742e6a6f622e70726f6772657373222c22736571223a31322c2274735f6d73223a313736353330303030303030302c22706172616d73223a7b226a6f625f6964223a226a6f625f30313233343536373839616263646566222c227374617465223a22737563636565646564222c2270726f67726573735f706374223a3130302c2264657461696c223a22536c6963656420706c6174655f30312e336d66222c22726573756c745f726566223a7b2261727469666163745f6964223a226172745f30313233343536373839616263646566222c2270617468223a222f7661722f6f776f2f6361636865732f7072696e742f706c6174655f30312e67636f64652e336d66222c226d696d655f74797065223a226170706c69636174696f6e2f6f637465742d73747265616d222c22627974655f6c656e223a3532343238382c22736861323536223a2261616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161616161227d7d7d"
+    },
+    {
+      "id": "job_cancel_req",
+      "description": "G2 job.cancel request",
+      "payload_schema": "job.schema.json#/$defs/jobCancelParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 107,
+        "method": "job.cancel",
+        "params": {
+          "service_id": "print",
+          "job_id": "job_0123456789abcdef"
+        }
+      },
+      "frame_hex": "0000006d7b2274797065223a22726571222c226964223a3130372c226d6574686f64223a226a6f622e63616e63656c222c22706172616d73223a7b22736572766963655f6964223a227072696e74222c226a6f625f6964223a226a6f625f30313233343536373839616263646566227d7d"
+    },
+    {
+      "id": "ui_open_req",
+      "description": "G3 ui.open deep-link request with path and query",
+      "payload_schema": "ui.schema.json#/$defs/uiOpenParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 109,
+        "method": "ui.open",
+        "params": {
+          "surface": "pixel",
+          "path": "sprites/hero",
+          "query": {
+            "layer": "0",
+            "zoom": "4"
+          }
+        }
+      },
+      "frame_hex": "0000007e7b2274797065223a22726571222c226964223a3130392c226d6574686f64223a2275692e6f70656e222c22706172616d73223a7b2273757266616365223a22706978656c222c2270617468223a22737072697465732f6865726f222c227175657279223a7b226c61796572223a2230222c227a6f6f6d223a2234227d7d7d"
+    },
+    {
+      "id": "ui_active_surface_res",
+      "description": "G3 ui.active_surface response",
+      "payload_schema": "ui.schema.json#/$defs/uiActiveSurfaceResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 111,
+        "ok": true,
+        "result": {
+          "active": true,
+          "surface": "pixel",
+          "path": "sprites/hero",
+          "mode": "mux_webview"
+        }
+      },
+      "frame_hex": "000000777b2274797065223a22726573222c226964223a3131312c226f6b223a747275652c22726573756c74223a7b22616374697665223a747275652c2273757266616365223a22706978656c222c2270617468223a22737072697465732f6865726f222c226d6f6465223a226d75785f77656276696577227d7d"
+    },
+    {
+      "id": "component_start_req",
+      "description": "G4 component.start lifecycle request",
+      "payload_schema": "component.schema.json#/$defs/componentActionParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 113,
+        "method": "component.start",
+        "params": {
+          "service_id": "pixel",
+          "timeout_ms": 5000
+        }
+      },
+      "frame_hex": "000000647b2274797065223a22726571222c226964223a3131332c226d6574686f64223a22636f6d706f6e656e742e7374617274222c22706172616d73223a7b22736572766963655f6964223a22706978656c222c2274696d656f75745f6d73223a353030307d7d"
+    },
+    {
+      "id": "error_locked_by_human_res",
+      "description": "G5 LOCKED_BY_HUMAN error response for Instant Human Takeover Lock",
+      "payload_schema": "error.schema.json",
+      "payload_field": "error",
+      "envelope": {
+        "type": "res",
+        "id": 115,
+        "ok": false,
+        "error": {
+          "code": "LOCKED_BY_HUMAN",
+          "message": "Canvas is locked by active human pointer input.",
+          "retryable": true,
+          "data": {
+            "lease_holder": "human_ui",
+            "retry_after_ms": 2000
+          }
+        }
+      },
+      "frame_hex": "000000cb7b2274797065223a22726573222c226964223a3131352c226f6b223a66616c73652c226572726f72223a7b22636f6465223a224c4f434b45445f42595f48554d414e222c226d657373616765223a2243616e766173206973206c6f636b6564206279206163746976652068756d616e20706f696e74657220696e7075742e222c22726574727961626c65223a747275652c2264617461223a7b226c656173655f686f6c646572223a2268756d616e5f7569222c2272657472795f61667465725f6d73223a323030307d7d7d"
+    },
+    {
+      "id": "approval_status_req",
+      "description": "G6 approval.status peer-scoped introspection request",
+      "payload_schema": "approval.schema.json#/$defs/approvalStatusParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 117,
+        "method": "approval.status",
+        "params": {
+          "approval_id": "apr_0123456789abcdef"
+        }
+      },
+      "frame_hex": "000000627b2274797065223a22726571222c226964223a3131372c226d6574686f64223a22617070726f76616c2e737461747573222c22706172616d73223a7b22617070726f76616c5f6964223a226170725f30313233343536373839616263646566227d7d"
+    },
+    {
+      "id": "approval_status_approved_res",
+      "description": "G6 approval.status approved response with single-use token",
+      "payload_schema": "approval.schema.json#/$defs/approvalStatusResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 117,
+        "ok": true,
+        "result": {
+          "approval_id": "apr_0123456789abcdef",
+          "state": "approved",
+          "command": "print.start_print",
+          "approval_token": "apr_fedcba9876543210"
+        }
+      },
+      "frame_hex": "000000aa7b2274797065223a22726573222c226964223a3131372c226f6b223a747275652c22726573756c74223a7b22617070726f76616c5f6964223a226170725f30313233343536373839616263646566222c227374617465223a22617070726f766564222c22636f6d6d616e64223a227072696e742e73746172745f7072696e74222c22617070726f76616c5f746f6b656e223a226170725f66656463626139383736353433323130227d7d"
+    },
+    {
+      "id": "approval_cancel_req",
+      "description": "G6 approval.cancel peer-scoped cancellation request",
+      "payload_schema": "approval.schema.json#/$defs/approvalCancelParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 119,
+        "method": "approval.cancel",
+        "params": {
+          "approval_id": "apr_0123456789abcdef"
+        }
+      },
+      "frame_hex": "000000627b2274797065223a22726571222c226964223a3131392c226d6574686f64223a22617070726f76616c2e63616e63656c222c22706172616d73223a7b22617070726f76616c5f6964223a226170725f30313233343536373839616263646566227d7d"
     }
   ]
 }

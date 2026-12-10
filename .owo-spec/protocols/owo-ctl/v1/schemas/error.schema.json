@@ -54,6 +54,7 @@
         "TIMEOUT",
         "UNAVAILABLE",
         "CONFLICT",
+        "LOCKED_BY_HUMAN",
         "INTERNAL_ERROR"
       ],
       "description": "Canonical stable owo-ctl/v1 error code."

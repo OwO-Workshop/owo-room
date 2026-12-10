@@ -10,7 +10,9 @@
 
 ## 1. Purpose & Charter Alignment
 
-`owo-ctl/v1` is the handrolled, zero-gRPC, zero-async-runtime bidirectional control protocol connecting OwO products (`OwO Mux`, `OwO Speak`, `OwO Macros`, `OwO Print`, `OwO Maker`, `OwO Hardware` / `owo-hw-broker`, `OwO Harness`) and CLI/UI/MCP callers to the optional `owod` hub daemon (`dev.constdecimalserrno.owod`).
+`owo-ctl/v2.0.0` (canonical directory `protocols/owo-ctl/v1/`) is the handrolled, zero-gRPC, zero-async-runtime bidirectional control protocol connecting all OwO products (`OwO Mux`, `OwO Speak`, `OwO Macros`, `OwO Print`, `OwO Maker`, `OwO Hardware` / `owo-hw-broker`, `OwO Harness`, `OwO Pixel`, `OwO Engine`, `OwO Room`) and CLI/UI/MCP callers to the optional `owod` hub daemon (`dev.constdecimalserrno.owod`).
+
+- **Unified Standalone `control.sock` Wire Protocol (G7):** Standalone per-product `0600` `AF_UNIX` `control.sock` listeners migrate onto the exact same `owo-ctl/v2.0.0` `u32 BE` framing + SemVer `hello` handshake so Pillar 1 standalone fallback and `owod.sock` speak one wire protocol (see [`MIGRATION.md`](MIGRATION.md)).
 
 Every implementation MUST uphold the Six Non-Negotiable Pillars in [`CHARTER.md`](../../../CHARTER.md):
 
@@ -131,7 +133,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
    - **Forward-compatible minor evolution:** Evolving metadata/result payloads (`HelloParams`, `HelloResult`, `RegisterParams`, `AbilityManifest`, `CommandSpec`, `FleetHealthEntry`, `HealthGetResult`, `ProductAbilitiesRecord`) tolerate unknown optional fields from newer minor peers (e.g. `2.1.0`). Security-critical outer envelopes and auth payloads (`Envelope`, `ErrorObject`, `CommandInvokeParams`) strictly reject unknown fields (`additionalProperties: false` / `#[serde(deny_unknown_fields)]`).
    - Negotiates `max_frame_bytes = min(client.max_frame_bytes, 262_144)`.
    - Declares `role` (`"product"` | `"client"`), `client` metadata (`service_id?`, `version`, `pid`, `instance_id`), optional `spec_version`, and `capabilities[]`.
-   - `owod` replies with `negotiated_protocol_version`, `server_protocol_version`, `server_min_protocol_version`, optional `protocol_compat`, `daemon_version`, `session_id`, `max_frame_bytes`, `ping_interval_ms`, `idle_timeout_ms`, `capabilities[]` (including `"registry"`, `"theme.fanout"`, `"config.fanout"`, `"config.get"`, `"state"`, `"updates"`, `"events"`), and authoritative `snapshot` (`theme_preset`, `config_rev`) so reconnecting peers resync immediately.
+   - `owod` replies with `negotiated_protocol_version`, `server_protocol_version`, `server_min_protocol_version`, optional `protocol_compat`, `daemon_version`, `session_id`, `max_frame_bytes`, `ping_interval_ms`, `idle_timeout_ms`, `capabilities[]` (`"registry"`, `"state"`, `"config.get"`, `"config.set"`, `"config.fanout"`, `"theme.fanout"`, `"updates"`, `"events"`, `"jobs"`, `"ui"`, `"components"`, `"approvals"`), and authoritative `snapshot` (`theme_preset`, `config_rev`) so reconnecting peers resync immediately.
    - Any non-`hello` frame before handshake completes fails with `HANDSHAKE_REQUIRED`.
 
 #### Fleet Protocol Compatibility Matrix (`owo doctor` / `owo status`)
@@ -146,9 +148,9 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 | Offline manifest or legacy socket lacks `protocol_version` | `unknown` | `legacy_control_sock` \| `offline` | Unknown protocol version |
 2. **`register` (`req`/`res`, Product -> `owod`):**
    - Registers (or updates) a connected product's `service_id` (`^[a-z0-9][a-z0-9_-]{0,31}$`), `version`, `pid`, `capabilities[]`, optional `direct_socket_path` (Pillar 1 standalone fallback), and full **Ability Manifest**:
-     - `commands[]`: `{ name, description, input_schema, output_schema, risk_tier, requires_approval }` (Draft 2020-12 schemas; `risk_tier` in `read_only | write | privileged | physical`; `requires_approval` is advisory UI metadata only and does not override `mcp-policy.toml`).
+     - `commands[]`: `{ name, description, input_schema, output_schema, risk_tier, requires_approval, async_job?, idempotent?, deprecated?, since_version? }` (Draft 2020-12 schemas; `risk_tier` in `read_only | write | privileged | physical`; `requires_approval` is advisory UI metadata only and does not override `mcp-policy.toml`; `async_job: true` indicates the command returns a `job_id` immediately and streams `<service_id>.job.progress`).
      - `events[]`: `{ topic, description, payload_schema? }` — open-world `eventTopic` matching `^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){1,3}$` with strict namespace ownership (product `X` may only declare and emit `X.*` topics; hub reserves `ctl.*`, `registry.*`, `config.*`).
-     - `surfaces[]`: `{ surface, path?, title, description }` (`owo ui <surface>[/<path>]`) — open-world `surface` matching `^[a-z0-9][a-z0-9_-]{0,31}$`, validated against `{built-ins: config, install, approve} ∪ {verified registered component surfaces}` (from verified drop-in component manifests or live `register`).
+     - `surfaces[]`: `{ surface, path?, title, description, route_params? }` (`owo ui <surface>[/<path>]`) — open-world `surface` matching `^[a-z0-9][a-z0-9_-]{0,31}$`, validated against `{built-ins: config, install, approve} ∪ {verified registered component surfaces}` (from verified drop-in component manifests or live `register`).
 
 ### 6.2 Live Ability Discovery ([`abilities.schema.json`](schemas/abilities.schema.json))
 
@@ -176,6 +178,8 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 - **Open-world `configFile` namespace:** `configFile` matches `^[a-z0-9][a-z0-9_-]{0,31}\.toml$`. `owo.toml` and `mcp-policy.toml` are hub built-ins; any `<service_id>.toml` overlay is validated dynamically against the owning component's signed `config_schema_path` (zero hardcoded central file enum).
 - **`theme.set` (`req`/`res` Caller -> `owod`, `notify` `owod` -> All Products):** Validates `preset` against the 9 canonical presets in `themes/themes.json`, atomically writes `~/.config/owo/owo.toml`, increments `generation`, and fans out `{ preset, follow_system?, accent_hex?, generation, blake3? }` to all connected products.
 - **`config.get` (`req`/`res`, Caller -> `owod`):** Policy-gated read of a non-secret `~/.config/owo/<configFile>` (`{ file }`) returning `{ file, generation, blake3, config }` (`RULE-036`-scanned; `mcp-policy.toml` + `CallerOrigin` enforced before returning data). Under Pillar 1 standalone fallback when `owod` is absent, callers read via `owo-config-core` + direct `control.sock`.
+- **`config.set` (`req`/`res`, Caller -> `owod`, G1):** Policy-gated, schema-validated write (`{ file, patch | config, dry_run?, approval_token? }`, mutually exclusive `patch` vs `config`). Validated against the component's signed `config_schema_path`, `RULE-036`-scanned (`SECRET_REJECTED`), gated by `mcp-policy.toml`, atomically written via `owo-config-core` (unless `dry_run: true`), and fanned out via `config.<service_id>.changed`.
+- **`config.validate` (`req`/`res`, Caller -> `owod`, G1):** Read-only schema + `RULE-036` validation (`{ file, config }`) returning `{ file, valid, errors[] }` without touching disk.
 - **`config.changed` / `config.<service_id>.changed` (`notify`, `owod` -> Subscribed Products/Callers):** Emitted by `owod`'s `kqueue` watcher (`2 ms` debounce) with `{ file, generation, blake3, changed_keys[] }`. Per-service `config.<service_id>.changed` notifications allow products and callers to subscribe strictly to a single component's overlay without receiving unrelated config churn (with Pillar 1 fallback to local `owo-config-core` `kqueue` watching + direct `control.sock` when `owod` is absent). Products compare `(file, blake3)` against their local Last-Known-Good hash to avoid redundant reloads.
 
 ### 6.6 Centralized Updates & Graceful Drain ([`update.schema.json`](schemas/update.schema.json))
@@ -189,7 +193,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
   1. **Policy gate:** Governed by `~/.config/owo/mcp-policy.toml` (executes directly under default `allow`; when opted into `prompt-user`, requires CLI interactive/`--yes` (`confirmed: true`) or a single-use 1-click Micro-Approval Card (`approval_token: "apr_..."`), otherwise returning `APPROVAL_REQUIRED` with `approval_id`).
   2. **Verify-before-touch:** Downloads (via Zone B2 `owo-fetch`) and verifies SHA-256 + macOS code signature/notarization (or signed local `dev` `.play-kit` manifest) in Zone B3 **before** draining any running app.
   3. **Atomic swap + health verify + automatic rollback:** Swaps binary/`.app` atomically, relaunches target, waits for reconnect on `owod.sock` reporting `target_version` + `healthy`; automatically rolls back to the previous backup if health verification fails or times out.
-  4. **Deterministic ordering:** Updates leaf products first (`speak`, `macros`, `print`, `maker`, `harness`), then `mux`, and updates `owod` itself **last** via `hub.draining` + `launchd` bound-FD handoff.
+  4. **Deterministic ordering:** Updates leaf products first (`speak`, `macros`, `print`, `maker`, `harness`, `hardware`, `pixel`, `engine`, `room`), then `mux`, and updates `owod` itself **last** via `hub.draining` + `launchd` bound-FD handoff.
 - **`hub.draining` (`notify`, `owod` -> All Connected Products):** Broadcast by `owod` before self-update or daemon drain (`{ target_version, reason, deadline_ms, reconnect_after_ms, handoff_mode }`) so connected products pause new RPCs and reconnect after `reconnect_after_ms` jitter across the `launchd` bound-FD handoff (`OWOD.md` §2.6 & §3.4).
 
 ### 6.7 Lightweight Event Pub/Sub & Open-World Namespace Ownership ([`event.schema.json`](schemas/event.schema.json))
@@ -208,6 +212,30 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 - **`state.get` (`req`/`res`, Caller -> `owod`):** Policy-gated (`~/.config/owo/mcp-policy.toml` + `CallerOrigin`) read with optional `{ service_id?, key? }` filter, returning the current retained `StateTable` entries visible to the caller.
 - **`state.watch` (`req`/`res`, Caller -> `owod`) & `state.delta` (`notify`, `owod` -> Watcher):** Policy-gated (`~/.config/owo/mcp-policy.toml` + `CallerOrigin`) subscription with optional `{ service_id?, key? }` filter. `owod` returns an **immediate snapshot** of matching retained entries on subscribe, followed by live **`state.delta`** notifications on every update or eviction (including `{ service_id, key, removed: true }` when cleared on disconnect or `EVFILT_PROC` `NOTE_EXIT`).
 
+### 6.9 Async Jobs & Cancellation (`job.status`, `job.cancel`, `<service_id>.job.progress`) ([`job.schema.json`](schemas/job.schema.json))
+
+Long-running commands (`CommandSpec.async_job: true`, exceeding `command.invoke`'s `30_000 ms` cap) return a `job_id` immediately and use the normative `job.*` protocol:
+- **`job.status` (`req`/`res`, Caller -> `owod` -> Product):** `{ service_id, job_id }` returning `{ service_id, job_id, state, progress_pct?, detail?, result_ref?, error?, updated_at_unix_ms? }` where `state` is `queued | running | succeeded | failed | cancelled` and `result_ref` is a typed [`ArtifactRef`](schemas/artifact.schema.json).
+- **`job.cancel` (`req`/`res`, Caller -> `owod` -> Product):** `{ service_id, job_id }` returning `{ service_id, job_id, cancelled, state }`.
+- **`<service_id>.job.progress` (`notify`, Product -> `owod` -> Subscribers):** Reserved per-service progress stream (`{ job_id, state, progress_pct? (0..=100), detail?, result_ref?, error? }`).
+
+### 6.10 Hub-Level UI Deep-Link & Active Surface (`ui.open`, `ui.active_surface`) ([`ui.schema.json`](schemas/ui.schema.json))
+
+- **`ui.open` (`req`/`res`, Caller -> `owod`):** `{ surface, path?, query? }` validated against open-world registered surfaces and routed uniformly by `owod` to `OwO Mux` `WKWebView` (`mode: "mux_webview"`) or ephemeral loopback browser (`mode: "loopback_browser"`).
+- **`ui.active_surface` (`req`/`res`, Caller -> `owod`):** Read-only query returning `{ active, surface?, path?, query?, mode? }` for the currently focused UI surface.
+
+### 6.11 Component Lifecycle (`component.list`, `component.start`, `component.stop`, `component.restart`) ([`component.schema.json`](schemas/component.schema.json))
+
+Backed by verified drop-in `component-manifest.schema.json` `cold_start` metadata and gated by `mcp-policy.toml`:
+- **`component.list` (`req`/`res`, Caller -> `owod`):** `{ include_stopped? }` returning discovered components (`service_id`, `display_name`, `state`, `version?`, `pid?`, `cold_start_supported`, `manifest_path?`).
+- **`component.start` / `component.stop` / `component.restart` (`req`/`res`, Caller -> `owod`):** `{ service_id, timeout_ms? (500..=60_000), force?, approval_token? }` returning `{ service_id, state, pid?, previous_state? }`.
+
+### 6.12 Approval Lifecycle Introspection (`approval.status`, `approval.cancel`) ([`approval.schema.json`](schemas/approval.schema.json))
+
+- **`approval.status` (`req`/`res`, Caller -> `owod`):** `{ approval_id }` returning `{ approval_id, state (pending | approved | denied | expired | cancelled), command?, expires_at_unix_ms?, approval_token? }`.
+- **`approval.cancel` (`req`/`res`, Caller -> `owod`):** `{ approval_id }` cancelling a pending card and returning `{ approval_id, cancelled, state }`.
+- **Mandatory `audit_token_hash` Peer-Scoping:** Both RPCs MUST verify via constant-time comparison that the caller's kernel-attested `audit_token_hash` matches the originating peer that triggered `APPROVAL_REQUIRED`. Cross-peer polling or cancellation MUST fail closed with `POLICY_DENIED`; `approval_token` is released ONLY to the originating peer when `state == "approved"`.
+
 ---
 
 ## 7. Control Plane vs Data Plane Boundary (Normative)
@@ -222,7 +250,9 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 | `OwO Speak` raw audio PCM (`16 kHz f32`) | **NO** | `xpc_shmem` dual-channel SPSC ring | Never referenced |
 | `OwO Speak` decrypted transcripts & `.owoe` vaults | **NO** | `~/Library/Application Support/owo/speak/*.owoe` | Opaque `record_id` only |
 | `OwO Print` camera JPEG frames, `.3mf`, `.stl`, G-code | **NO** | `owo-printd` worker ring & `0700` dirs | Opaque `snapshot_id` / validated path |
-| `OwO Maker` CAD/STEP/GLB/KiCad blobs | **NO** | Local workspace & `0700` artifact dirs | Opaque artifact ID / validated path |
+| `OwO Maker` CAD/STEP/GLB/KiCad blobs | **NO** | Local workspace & `0700` artifact dirs | Typed [`ArtifactRef`](schemas/artifact.schema.json) (`artifact_id`, validated `path`, `mime_type`, `byte_len`, `sha256`) |
+| `OwO Pixel` PNG/GIF/`.opix` sprites & `OwO Engine` `.lpak`/mesh exports | **NO** | Local workspace & `0700` cache dirs (`0600` files) | Typed [`ArtifactRef`](schemas/artifact.schema.json) (`<= 256 KiB` metadata only; `LOCKED_BY_HUMAN` on human pointer takeover) |
+| `OwO Room` P2P WebRTC media/screen-share streams | **NO** | Ephemeral P2P DTLS/SRTP session | Room metadata / admission state only |
 | `OwO Hardware` AMOLED pixel buffers, `.uf2`/firmware & viewer screenshots | **NO** | `owo-hw-broker` USB CDC / Zone B3 staging / `0700` `~/Library/Caches/owo/hardware/viewer-screenshots/` (`0600` PNGs) | Asset ID / verified digest / validated cache path only (zero base64 blobs over `owod.sock` or `ui_http.rs` `64 KiB` cap) |
 | `owo ui` HTML/CSS/JS/WOFF2 assets | **NO** | `owo-ui://` (`AF_UNIX`) or loopback `127.0.0.1` | Surface route `<surface>/<path>` |
 | Secrets, API keys, Keychain keys, SSH keys, printer Access Codes (`RULE-036`) | **NEVER** | macOS Keychain / Secure Enclave | Forbidden (`SECRET_REJECTED`) |
@@ -252,7 +282,7 @@ All payloads are normatively defined by Draft 2020-12 JSON Schemas under [`schem
 
 All error codes are defined in [`schemas/error.schema.json`](schemas/error.schema.json):
 
-`INVALID_FRAME`, `FRAME_TOO_LARGE`, `JSON_DEPTH_EXCEEDED`, `INVALID_UTF8`, `HANDSHAKE_REQUIRED`, `UNSUPPORTED_VERSION`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `UNAUTHORIZED`, `PTY_ANCESTRY_DENIED`, `POLICY_DENIED`, `APPROVAL_REQUIRED`, `SECRET_REJECTED`, `RATE_LIMITED`, `TOO_MANY_INFLIGHT`, `SLOW_CONSUMER`, `TIMEOUT`, `UNAVAILABLE`, `CONFLICT`, `INTERNAL_ERROR`.
+`INVALID_FRAME`, `FRAME_TOO_LARGE`, `JSON_DEPTH_EXCEEDED`, `INVALID_UTF8`, `HANDSHAKE_REQUIRED`, `UNSUPPORTED_VERSION`, `METHOD_NOT_FOUND`, `INVALID_PARAMS`, `UNAUTHORIZED`, `PTY_ANCESTRY_DENIED`, `POLICY_DENIED`, `APPROVAL_REQUIRED`, `SECRET_REJECTED`, `RATE_LIMITED`, `TOO_MANY_INFLIGHT`, `SLOW_CONSUMER`, `TIMEOUT`, `UNAVAILABLE`, `CONFLICT`, `LOCKED_BY_HUMAN`, `INTERNAL_ERROR`.
 
 ---
 

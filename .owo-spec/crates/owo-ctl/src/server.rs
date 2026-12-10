@@ -48,12 +48,17 @@ impl Default for ServerConfig {
             idle_timeout_ms: LIVENESS_TIMEOUT_MS,
             capabilities: vec![
                 "registry".into(),
-                "theme.fanout".into(),
-                "config.fanout".into(),
-                "config.get".into(),
                 "state".into(),
+                "config.get".into(),
+                "config.set".into(),
+                "config.fanout".into(),
+                "theme.fanout".into(),
                 "updates".into(),
                 "events".into(),
+                "jobs".into(),
+                "ui".into(),
+                "components".into(),
+                "approvals".into(),
             ],
         }
     }

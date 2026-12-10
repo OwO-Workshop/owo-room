@@ -33,6 +33,7 @@ pub enum ErrorCode {
     Timeout,
     Unavailable,
     Conflict,
+    LockedByHuman,
     InternalError,
 }
 
@@ -60,6 +61,7 @@ impl ErrorCode {
             Self::Timeout => "TIMEOUT",
             Self::Unavailable => "UNAVAILABLE",
             Self::Conflict => "CONFLICT",
+            Self::LockedByHuman => "LOCKED_BY_HUMAN",
             Self::InternalError => "INTERNAL_ERROR",
         }
     }

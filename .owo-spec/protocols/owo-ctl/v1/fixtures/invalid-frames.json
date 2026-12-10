@@ -682,6 +682,162 @@
         }
       },
       "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_config_set_both_patch_and_config",
+      "kind": "schema",
+      "description": "G1 config.set supplying both patch and config must fail closed",
+      "payload_schema": "theme-config.schema.json#/$defs/configSetParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 201,
+        "method": "config.set",
+        "params": {
+          "file": "pixel.toml",
+          "patch": {
+            "a": 1
+          },
+          "config": {
+            "a": 2
+          }
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_config_set_neither_patch_nor_config",
+      "kind": "schema",
+      "description": "G1 config.set supplying neither patch nor config must fail closed",
+      "payload_schema": "theme-config.schema.json#/$defs/configSetParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 203,
+        "method": "config.set",
+        "params": {
+          "file": "pixel.toml"
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_job_progress_pct_over_100",
+      "kind": "schema",
+      "description": "G2 job.progress with progress_pct > 100 rejected",
+      "payload_schema": "job.schema.json#/$defs/jobProgressParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "print.job.progress",
+        "params": {
+          "job_id": "job_0123456789abcdef",
+          "state": "running",
+          "progress_pct": 101
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_job_progress_unknown_state",
+      "kind": "schema",
+      "description": "G2 job.progress with unknown state rejected",
+      "payload_schema": "job.schema.json#/$defs/jobProgressParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "print.job.progress",
+        "params": {
+          "job_id": "job_0123456789abcdef",
+          "state": "paused_forever"
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_artifact_ref_path_traversal",
+      "kind": "schema",
+      "description": "G5 ArtifactRef containing '../' path traversal rejected",
+      "payload_schema": "job.schema.json#/$defs/jobProgressParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "pixel.job.progress",
+        "params": {
+          "job_id": "job_0123456789abcdef",
+          "state": "succeeded",
+          "result_ref": {
+            "artifact_id": "art_0123456789abcdef",
+            "path": "/var/owo/caches/../../etc/passwd",
+            "mime_type": "image/png",
+            "byte_len": 128,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_artifact_ref_bad_sha256",
+      "kind": "schema",
+      "description": "G5 ArtifactRef with non-64-hex sha256 rejected",
+      "payload_schema": "job.schema.json#/$defs/jobProgressParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "pixel.job.progress",
+        "params": {
+          "job_id": "job_0123456789abcdef",
+          "state": "succeeded",
+          "result_ref": {
+            "artifact_id": "art_0123456789abcdef",
+            "path": "/var/owo/caches/pixel/out.png",
+            "mime_type": "image/png",
+            "byte_len": 128,
+            "sha256": "not-a-valid-sha256"
+          }
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_approval_status_bad_id",
+      "kind": "schema",
+      "description": "G6 approval.status with invalid approval_id format rejected",
+      "payload_schema": "approval.schema.json#/$defs/approvalStatusParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 205,
+        "method": "approval.status",
+        "params": {
+          "approval_id": "bad_id"
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
+    },
+    {
+      "id": "schema_artifact_ref_leading_dotdot",
+      "kind": "schema",
+      "description": "G5 ArtifactRef with leading '/../' traversal rejected by schema regex",
+      "payload_schema": "job.schema.json#/$defs/jobProgressParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "notify",
+        "method": "pixel.job.progress",
+        "params": {
+          "job_id": "job_0123456789abcdef",
+          "state": "succeeded",
+          "result_ref": {
+            "artifact_id": "art_0123456789abcdef",
+            "path": "/../etc/passwd",
+            "mime_type": "image/png",
+            "byte_len": 128,
+            "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        }
+      },
+      "expected_error": "SCHEMA_VIOLATION"
     }
   ]
 }
