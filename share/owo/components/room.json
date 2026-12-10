@@ -8,6 +8,13 @@
   "direct_socket": "~/Library/Application Support/owo/room/control.sock",
   "config_file": "room.toml",
   "config_schema_path": "share/owo/schemas/room.schema.json",
+  "ui_surface": {
+    "surface": "room",
+    "title": "Room",
+    "description": "Direct P2P voice, video, screen-share & terminal co-working",
+    "bundle_dir": "share/owo/ui/room",
+    "icon": "owo-room"
+  },
   "csp_opt_in": [],
   "supports_mux_metal_stage": false,
   "default_policy_tier": "read-only",

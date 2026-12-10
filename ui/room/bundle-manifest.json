@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "surface": "room",
+  "version": "0.1.0",
+  "entry": "index.html",
+  "files": {
+    "app.js": {
+      "sha256": "a159db1725f9b4aeb39eb12bdfc0c23562ba37c91ef83be791065d6a3e649e4d",
+      "bytes": 30543
+    },
+    "assets/product-icons/svg/owo-room.svg": {
+      "sha256": "519f125d3ab36a256f70a37a0d4aed1ca8ee49365a543475c9c0be9186cf4c02",
+      "bytes": 6317
+    },
+    "index.html": {
+      "sha256": "bfbddef66370f0b31de8e4bc9d89cda3a63a2cd1703f70476b672abe28c12d8d",
+      "bytes": 8861
+    },
+    "styles.css": {
+      "sha256": "cde2de3e6f60035baf9df88098896279db7a48746e14d8e747a54311358a77d5",
+      "bytes": 2505
+    },
+    "themes/themes.css": {
+      "sha256": "595d02da9f607f2e492a2ccaf38be53ecd211ba7890799c6446818a9aff37247",
+      "bytes": 17681
+    },
+    "tokens/tokens.css": {
+      "sha256": "b3534338a9294bac453b6fc7e026edabac89cf8486b6bdae318b2c2255e2d532",
+      "bytes": 2296
+    },
+    "ui-kit/fonts/OFL-JetBrainsMono.txt": {
+      "sha256": "b2fe5e8987594e9ffd1d2ca52a2f5d73eb8335243893c5d6254b5ad69269591d",
+      "bytes": 4399
+    },
+    "ui-kit/fonts/OFL-SpaceGrotesk.txt": {
+      "sha256": "c6dec685825f73b18c20926fddc65e8315642e12986f15db0699170940a09efc",
+      "bytes": 4402
+    },
+    "ui-kit/fonts/sub-JetBrainsMono-400.woff2": {
+      "sha256": "30add1dde92d5576b264145b691040f59c353592f9d9c272f523a83fa04573a9",
+      "bytes": 18380
+    },
+    "ui-kit/fonts/sub-SpaceGrotesk-700.woff2": {
+      "sha256": "1e54eeb65c686f09467083e5bd3a59d736e8eff0da7651e458a16e2420fa012c",
+      "bytes": 9624
+    },
+    "ui-kit/owo-ui.css": {
+      "sha256": "8c7da042f8eb0d2d99f1eb16cdb497f7816ab6a717d06998adf7d93101e38ef3",
+      "bytes": 24614
+    },
+    "ui-kit/owo-ui.js": {
+      "sha256": "53d980cff78d8eecb9b0348c8ae1c66c06bf67d6dace5bc770319c7029d21799",
+      "bytes": 15996
+    }
+  }
+}

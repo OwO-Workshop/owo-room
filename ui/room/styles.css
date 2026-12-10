@@ -1,0 +1,155 @@
+/* OwO Room local control-plane layout layered on .owo-spec tokens, themes, and ui-kit. */
+
+.is-hidden {
+  display: none !important;
+}
+
+.room-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.room-topbar-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.room-main {
+  max-width: 1200px;
+  width: 100%;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.room-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);
+  gap: 16px;
+  align-items: start;
+}
+
+@media (max-width: 960px) {
+  .room-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.room-form-row {
+  display: flex;
+  gap: 12px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.room-field-grow {
+  flex: 1 1 220px;
+}
+
+.room-field-narrow {
+  flex: 0 0 120px;
+}
+
+.room-actions-row {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.room-link-row {
+  gap: 8px;
+  align-items: center;
+}
+
+.room-link-row .owo-input {
+  flex: 1 1 auto;
+}
+
+.room-mono {
+  font-family: var(--owo-font-mono, "JetBrains Mono", monospace);
+  font-size: 12.5px;
+}
+
+.room-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.room-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--owo-border-subtle);
+  border-radius: var(--owo-radius-md, 8px);
+  background: var(--owo-bg-surface);
+}
+
+.room-item-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.room-item-title {
+  font-weight: 600;
+  color: var(--owo-text-primary);
+  overflow-wrap: anywhere;
+}
+
+.room-item-sub {
+  font-size: 12px;
+  color: var(--owo-text-muted);
+  font-family: var(--owo-font-mono, "JetBrains Mono", monospace);
+  overflow-wrap: anywhere;
+}
+
+.room-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.room-knock-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--owo-accent-text);
+  border-radius: var(--owo-radius-md, 8px);
+  background: var(--owo-bg-surface);
+}
+
+.room-knock-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.room-knock-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.room-rec-active {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
