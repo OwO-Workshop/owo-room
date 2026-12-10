@@ -5,12 +5,13 @@
 //! 103-byte `sun_path` limit (`SUN_LEN <= 103`).
 
 use std::ffi::{CString, OsStr, OsString};
-use std::fs::{self, DirBuilder};
-use std::io;
+use std::fs::{self, DirBuilder, File};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use thiserror::Error;
 
@@ -484,6 +485,151 @@ pub(crate) fn path_to_cstring(path: &Path) -> Result<CString, PathError> {
 fn current_euid() -> u32 {
     // SAFETY: `geteuid()` is always safe and cannot fail.
     unsafe { libc::geteuid() }
+}
+
+static ATOMIC_WRITE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `bytes` to `path` with strict `0600` permissions and `O_NOFOLLOW`
+/// symlink protection, anchored to the parent directory descriptor.
+pub fn write_atomic_0600_bytes(path: &Path, bytes: &[u8]) -> Result<(), PathError> {
+    let parent = path.parent().ok_or_else(|| PathError::InvalidPath {
+        path: path.display().to_string(),
+        reason: "file path has no parent directory",
+    })?;
+    let file_name =
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| PathError::InvalidPath {
+                path: path.display().to_string(),
+                reason: "file path has no valid UTF-8 filename",
+            })?;
+    let c_target_name = CString::new(file_name).map_err(|_| PathError::InvalidPath {
+        path: path.display().to_string(),
+        reason: "filename contains interior NUL byte",
+    })?;
+
+    // Anchor all subsequent syscalls to `parent_fd` (opened with O_DIRECTORY | O_NOFOLLOW)
+    // so an ancestor symlink swap cannot redirect the write or rename.
+    let parent_fd = open_dir_nofollow(parent)?;
+    reject_symlink_at(&parent_fd, &c_target_name, path)?;
+
+    let seq = ATOMIC_WRITE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = parent.join(&tmp_name);
+    let c_tmp_name = CString::new(tmp_name).map_err(|_| PathError::InvalidPath {
+        path: tmp_path.display().to_string(),
+        reason: "temp filename contains interior NUL byte",
+    })?;
+
+    // SAFETY: `parent_fd` is a valid dir fd, `c_tmp_name` is NUL-terminated, mode `0o600` is passed.
+    let raw_fd = unsafe {
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_tmp_name.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if raw_fd < 0 {
+        return Err(PathError::Io {
+            path: tmp_path,
+            source: io::Error::last_os_error(),
+        });
+    }
+
+    // SAFETY: `raw_fd` was just created exclusively by `openat` above.
+    let mut tmp_file = unsafe { File::from_raw_fd(raw_fd) };
+    let mut guard = TempFileGuard {
+        dir_fd: &parent_fd,
+        name: &c_tmp_name,
+        armed: true,
+    };
+
+    // Enforce exact 0600 on the descriptor regardless of process umask.
+    tmp_file
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|source| PathError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+
+    tmp_file
+        .write_all(bytes)
+        .and_then(|()| tmp_file.sync_all())
+        .map_err(|source| PathError::Io {
+            path: tmp_path.clone(),
+            source,
+        })?;
+    drop(tmp_file);
+
+    reject_symlink_at(&parent_fd, &c_target_name, path)?;
+
+    // SAFETY: `parent_fd` is a valid dir fd and both names are NUL-terminated relative filenames.
+    let rename_rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            c_tmp_name.as_ptr(),
+            parent_fd.as_raw_fd(),
+            c_target_name.as_ptr(),
+        )
+    };
+    if rename_rc != 0 {
+        return Err(PathError::Io {
+            path: path.to_path_buf(),
+            source: io::Error::last_os_error(),
+        });
+    }
+    guard.armed = false;
+
+    // Best-effort directory fsync for crash durability; ignore EINVAL/ENOTSUP on special FSes.
+    // SAFETY: `parent_fd` is a valid open directory file descriptor.
+    let _ = unsafe { libc::fsync(parent_fd.as_raw_fd()) };
+
+    Ok(())
+}
+
+fn reject_symlink_at(
+    dir_fd: &OwnedFd,
+    name: &CString,
+    display_path: &Path,
+) -> Result<(), PathError> {
+    let mut stat_buf = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `dir_fd` is open, `name` is NUL-terminated, and `stat_buf` is valid writable memory.
+    let (rc, st_mode) = unsafe {
+        let rc = libc::fstatat(
+            dir_fd.as_raw_fd(),
+            name.as_ptr(),
+            stat_buf.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        );
+        let mode = if rc == 0 {
+            stat_buf.assume_init().st_mode
+        } else {
+            0
+        };
+        (rc, mode)
+    };
+    if rc == 0 && (st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(PathError::SymlinkRejected {
+            path: display_path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
+struct TempFileGuard<'a> {
+    dir_fd: &'a OwnedFd,
+    name: &'a CString,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            // SAFETY: `self.dir_fd` outlives `guard` and `self.name` is NUL-terminated.
+            let _ = unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), self.name.as_ptr(), 0) };
+        }
+    }
 }
 
 #[cfg(test)]

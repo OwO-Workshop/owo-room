@@ -9,14 +9,10 @@
 //! - Staging via `owo-ctl` when available with an atomic `0600` (`O_NOFOLLOW`) JSON file fallback.
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::CString;
 use std::fmt;
-use std::fs::File;
-use std::io::{self, Write};
+use std::io;
 use std::net::IpAddr;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -24,7 +20,7 @@ use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
-use crate::paths::{PathError, ensure_dir_0700, open_dir_nofollow, path_to_cstring};
+use crate::paths::{PathError, ensure_dir_0700, write_atomic_0600_bytes};
 use crate::peer::{DisplayName, PeerId, decode_lower_hex_nibble, hex_nibble, sanitize_user_agent};
 use crate::token::RoomId;
 
@@ -45,8 +41,6 @@ pub const ACTION_ADMIT_PEER: &str = "owo_room_admit_peer";
 
 /// Domain separator for BLAKE3 approval payload binding.
 const BLAKE3_APPROVAL_DOMAIN: &[u8] = b"owo-room.pillar5.approval.v1\0";
-
-static APPROVAL_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Typed fail-closed errors for Pillar 5 approval card creation, staging, and consumption.
 #[derive(Debug, Error)]
@@ -868,134 +862,10 @@ fn current_unix_ms() -> u64 {
 /// Atomically writes `bytes` to `path` with strict `0600` permissions and `O_NOFOLLOW`
 /// symlink protection.
 fn write_bytes_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), ApprovalError> {
-    let parent = path.parent().ok_or_else(|| {
-        ApprovalError::Path(PathError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "approval file path has no parent directory",
-        })
-    })?;
-    let file_name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        ApprovalError::Path(PathError::InvalidPath {
-            path: path.display().to_string(),
-            reason: "approval file path has no valid UTF-8 filename",
-        })
-    })?;
-
-    // `open_dir_nofollow` validates all ancestors have no symlinks and opens `parent` safely.
-    let dir_fd = open_dir_nofollow(parent)?;
-    let c_dest = path_to_cstring(Path::new(file_name))?;
-    reject_symlink_at(&dir_fd, &c_dest, path)?;
-
-    let seq = APPROVAL_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = parent.join(&tmp_name);
-    let c_tmp_name = CString::new(tmp_name).map_err(|_| {
-        ApprovalError::Path(PathError::InvalidPath {
-            path: tmp_path.display().to_string(),
-            reason: "temp filename contains interior NUL",
-        })
-    })?;
-
-    // SAFETY: `dir_fd` is an open directory fd and `c_tmp_name` is a valid NUL-terminated C string.
-    let raw_fd = unsafe {
-        libc::openat(
-            dir_fd.as_raw_fd(),
-            c_tmp_name.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
-        )
-    };
-    if raw_fd < 0 {
-        return Err(ApprovalError::Io {
-            path: tmp_path,
-            source: io::Error::last_os_error(),
-        });
-    }
-
-    // SAFETY: `raw_fd` was just created exclusively by `openat` above.
-    let mut tmp_file = unsafe { File::from_raw_fd(raw_fd) };
-    let mut cleanup = TempCleanupGuard {
-        dir_fd: &dir_fd,
-        tmp_name: &c_tmp_name,
-        armed: true,
-    };
-
-    // Enforce exact 0600 regardless of process umask.
-    // SAFETY: `tmp_file` holds a valid open file descriptor.
-    if unsafe { libc::fchmod(tmp_file.as_raw_fd(), 0o600) } != 0 {
-        return Err(ApprovalError::Io {
-            path: tmp_path,
-            source: io::Error::last_os_error(),
-        });
-    }
-
-    tmp_file
-        .write_all(bytes)
-        .and_then(|()| tmp_file.sync_all())
-        .map_err(|source| ApprovalError::Io {
-            path: tmp_path.clone(),
-            source,
-        })?;
-    drop(tmp_file);
-
-    reject_symlink_at(&dir_fd, &c_dest, path)?;
-    // SAFETY: `dir_fd` is valid and both names are valid NUL-terminated relative C strings.
-    if unsafe {
-        libc::renameat(
-            dir_fd.as_raw_fd(),
-            c_tmp_name.as_ptr(),
-            dir_fd.as_raw_fd(),
-            c_dest.as_ptr(),
-        )
-    } != 0
-    {
-        return Err(ApprovalError::Io {
-            path: path.to_path_buf(),
-            source: io::Error::last_os_error(),
-        });
-    }
-    cleanup.armed = false;
-
-    // SAFETY: `dir_fd` is a valid open directory fd; best-effort fsync for rename durability.
-    let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
-    Ok(())
-}
-
-fn reject_symlink_at(dir_fd: &OwnedFd, c_name: &CString, path: &Path) -> Result<(), ApprovalError> {
-    let mut stat_buf: libc::stat = unsafe {
-        // SAFETY: `libc::stat` is a plain C struct; zero-initialization is valid before `fstatat`.
-        std::mem::zeroed()
-    };
-    // SAFETY: `dir_fd` is a valid directory fd and `c_name` is NUL-terminated.
-    let rc = unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            c_name.as_ptr(),
-            &mut stat_buf,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if rc == 0 && (stat_buf.st_mode & libc::S_IFMT) == libc::S_IFLNK {
-        return Err(ApprovalError::Path(PathError::SymlinkRejected {
-            path: path.to_path_buf(),
-        }));
-    }
-    Ok(())
-}
-
-struct TempCleanupGuard<'a> {
-    dir_fd: &'a OwnedFd,
-    tmp_name: &'a CString,
-    armed: bool,
-}
-
-impl Drop for TempCleanupGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed {
-            // SAFETY: `dir_fd` is valid and `tmp_name` is a valid NUL-terminated C string.
-            let _ = unsafe { libc::unlinkat(self.dir_fd.as_raw_fd(), self.tmp_name.as_ptr(), 0) };
-        }
-    }
+    write_atomic_0600_bytes(path, bytes).map_err(|err| match err {
+        PathError::Io { path, source } => ApprovalError::Io { path, source },
+        other => ApprovalError::Path(other),
+    })
 }
 
 #[cfg(test)]
@@ -1003,7 +873,9 @@ mod tests {
     use super::*;
     use std::net::Ipv4Addr;
     use std::os::unix::fs::PermissionsExt;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    static APPROVAL_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn approval_id_format_and_strict_parsing() -> Result<(), ApprovalError> {
