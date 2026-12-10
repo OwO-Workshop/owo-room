@@ -266,12 +266,13 @@ impl RoomPolicy {
 
     /// Resolves `~/.config/owo/mcp-policy.toml` (honoring `OWO_CONFIG_DIR` / `OWO_ROOM_HOME`)
     /// and loads it with [`Self::load_or_fail_closed`], defaulting to [`Self::standard_loaded`]
-    /// when absent or when home/config paths are unset.
+    /// when absent or when `HOME` is unset, and failing closed on invalid path overrides.
     #[must_use]
     pub fn load_effective_default() -> Self {
         match owo_room_core::paths::RoomPaths::from_env() {
             Ok(paths) => Self::load_or_fail_closed(&paths.config_dir().join("mcp-policy.toml")),
-            Err(_) => Self::standard_loaded(),
+            Err(PathError::MissingEnv { .. }) => Self::standard_loaded(),
+            Err(err) => Self::fail_closed(err.to_string()),
         }
     }
 
@@ -354,17 +355,18 @@ impl RoomPolicy {
             })
         })?;
 
-        // SAFETY: `dir_fd` is a valid open directory fd, `c_name` is a NUL-terminated C string,
-        // `O_NONBLOCK` prevents blocking indefinitely if `path` is a FIFO/named pipe, and
-        // `libc::geteuid()` has no preconditions and returns the current effective UID.
-        let (raw_fd, expected_uid) = unsafe {
+        // SAFETY: `libc::geteuid()` has no preconditions and returns the current effective UID;
+        // `dir_fd` is a valid open directory fd, `c_name` is a NUL-terminated C string, and
+        // `O_NONBLOCK` prevents blocking indefinitely if `path` is a FIFO/named pipe. Calling
+        // `geteuid()` before `openat()` preserves `errno` for `io::Error::last_os_error()`.
+        let (expected_uid, raw_fd) = unsafe {
             (
+                libc::geteuid(),
                 libc::openat(
                     std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
                     c_name.as_ptr(),
                     libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
                 ),
-                libc::geteuid(),
             )
         };
         if raw_fd < 0 {
@@ -472,7 +474,7 @@ impl RoomPolicy {
 
         // Emergency kill-switches execute immediately without approval prompts even under
         // restricted or fail-closed policy states.
-        if is_emergency_kill_switch(tool.action) {
+        if tool.tier == ParityTier::AllowSafety {
             return Ok(PolicyDecision::AllowSafety);
         }
 
@@ -530,7 +532,7 @@ impl RoomPolicy {
                 | ServicePolicyTier::ReadOnly
                 | ServicePolicyTier::PromptUser => Ok(PolicyDecision::AllowReadOnly),
             },
-            ParityTier::PromptUser | ParityTier::AllowSafety => match room_mode {
+            ParityTier::PromptUser => match room_mode {
                 ServicePolicyTier::Deny => Ok(PolicyDecision::Deny {
                     reason: "services.room.mode is 'deny' in mcp-policy.toml".to_owned(),
                 }),
@@ -543,12 +545,9 @@ impl RoomPolicy {
                 ServicePolicyTier::Allow => Ok(PolicyDecision::Allow),
                 ServicePolicyTier::PromptUser => Ok(PolicyDecision::PromptUser),
             },
+            ParityTier::AllowSafety => Ok(PolicyDecision::AllowSafety),
         }
     }
-}
-
-fn is_emergency_kill_switch(action: &str) -> bool {
-    matches!(action, "stop_room" | "kick_peer" | "revoke_terminal_share")
 }
 
 fn validate_file_security(

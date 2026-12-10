@@ -105,7 +105,7 @@ pub fn build_service_describe() -> ServiceDescribeResult {
 /// Structured fail-closed errors returned by [`ControlRpcDispatcher::call_action`].
 #[derive(Debug, Error)]
 pub enum RpcCallError {
-    /// Policy denied the action (missing/corrupt policy, unknown action, or explicit deny).
+    /// Policy denied the action (tampered/corrupt policy, unknown action, or explicit lockdown).
     #[error("POLICY_DENIED: {0}")]
     PolicyDenied(String),
 
@@ -185,7 +185,7 @@ struct ControlRpcState {
     mux_seq: u64,
 }
 
-/// Socket configuration used by [`ControlRpcDispatcher`] to dispatch host-only
+/// Socket configuration used by [`ControlRpcDispatcher`] to dispatch
 /// `speak_meeting_start` / `speak_meeting_stop` actions.
 #[derive(Debug, Clone)]
 pub struct SpeakBridgeConfig {
@@ -252,7 +252,7 @@ impl ControlRpcDispatcher {
         self
     }
 
-    /// Configures socket paths for host-only `speak_meeting_start` / `speak_meeting_stop` dispatch.
+    /// Configures socket paths for `speak_meeting_start` / `speak_meeting_stop` dispatch.
     #[must_use]
     pub fn with_speak_bridge(mut self, speak_bridge: SpeakBridgeConfig) -> Self {
         self.speak_bridge = Arc::new(speak_bridge);

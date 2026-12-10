@@ -19,7 +19,8 @@ use thiserror::Error;
 pub enum ParityTier {
     /// Default-allowed read-only inspection action (no approval card required).
     ReadOnly,
-    /// Privileged or state-mutating action always gated by a Pillar 5 Micro-Approval Card.
+    /// Privileged or state-mutating action (allowed directly under default-open `allow`;
+    /// gated by a Pillar 5 Micro-Approval Card when opted into `prompt-user`).
     PromptUser,
     /// Emergency safety kill-switch: executes immediately without waiting for approval cards,
     /// even under restricted policy states.
@@ -130,11 +131,24 @@ impl ParityTool {
             | "get_recording_state"
             | "list_shared_terminals"
             | "list_approvals"
-            | "stop_room"
-            | "speak_meeting_start"
-            | "speak_meeting_stop" => json!({
+            | "stop_room" => json!({
                 "type": "object",
                 "properties": {},
+                "required": [],
+                "additionalProperties": false
+            }),
+            "speak_meeting_start" | "speak_meeting_stop" => json!({
+                "type": "object",
+                "properties": {
+                    "approval_id": {
+                        "type": "string",
+                        "pattern": "^apr_[0-9a-f]{32}$"
+                    },
+                    "approval_token": {
+                        "type": "string",
+                        "pattern": "^[0-9a-f]{64}$"
+                    }
+                },
                 "required": [],
                 "additionalProperties": false
             }),
@@ -367,7 +381,7 @@ pub const PARITY_TOOLS: &[ParityTool] = &[
         idempotent: true,
         cli_flags: &[],
     },
-    // PromptUser (4 actions — always gated by Pillar 5 Micro-Approval Card)
+    // PromptUser (6 actions — allowed directly under default-open `allow`, gated under opt-in `prompt-user`)
     ParityTool {
         action: "start_room",
         cli_subcommand: "start_room",
@@ -408,7 +422,7 @@ pub const PARITY_TOOLS: &[ParityTool] = &[
         idempotent: false,
         cli_flags: &[],
     },
-    // AllowSafety (5 actions — instant kill-switches and host-only Speak controls)
+    // AllowSafety (3 actions — instant emergency kill-switches)
     ParityTool {
         action: "stop_room",
         cli_subcommand: "stop_room",
@@ -444,8 +458,8 @@ pub const PARITY_TOOLS: &[ParityTool] = &[
         cli_subcommand: "speak_meeting_start",
         ctl_command: "room.speak_meeting_start",
         mcp_tool: "owo_room_speak_meeting_start",
-        tier: ParityTier::AllowSafety,
-        description: "Host-only 1-click bridge: start OwO Speak Meeting Mode recording via owod.sock with Pillar 1 control.sock fallback.",
+        tier: ParityTier::PromptUser,
+        description: "1-click bridge: start OwO Speak Meeting Mode recording via owod.sock with Pillar 1 control.sock fallback.",
         idempotent: true,
         cli_flags: &[],
     },
@@ -454,8 +468,8 @@ pub const PARITY_TOOLS: &[ParityTool] = &[
         cli_subcommand: "speak_meeting_stop",
         ctl_command: "room.speak_meeting_stop",
         mcp_tool: "owo_room_speak_meeting_stop",
-        tier: ParityTier::AllowSafety,
-        description: "Host-only 1-click bridge: stop OwO Speak Meeting Mode recording via owod.sock with Pillar 1 control.sock fallback.",
+        tier: ParityTier::PromptUser,
+        description: "1-click bridge: stop OwO Speak Meeting Mode recording via owod.sock with Pillar 1 control.sock fallback.",
         idempotent: true,
         cli_flags: &[],
     },
@@ -639,10 +653,16 @@ mod tests {
             .filter(|t| t.tier == ParityTier::PromptUser)
             .map(|t| t.action)
             .collect();
-        let expected_prompt_user: HashSet<&str> =
-            ["start_room", "admit_peer", "share_terminal", "config_write"]
-                .into_iter()
-                .collect();
+        let expected_prompt_user: HashSet<&str> = [
+            "start_room",
+            "admit_peer",
+            "share_terminal",
+            "config_write",
+            "speak_meeting_start",
+            "speak_meeting_stop",
+        ]
+        .into_iter()
+        .collect();
         assert_eq!(prompt_user, expected_prompt_user);
 
         let allow_safety: HashSet<&str> = PARITY_TOOLS
@@ -650,15 +670,10 @@ mod tests {
             .filter(|t| t.tier == ParityTier::AllowSafety)
             .map(|t| t.action)
             .collect();
-        let expected_allow_safety: HashSet<&str> = [
-            "stop_room",
-            "kick_peer",
-            "revoke_terminal_share",
-            "speak_meeting_start",
-            "speak_meeting_stop",
-        ]
-        .into_iter()
-        .collect();
+        let expected_allow_safety: HashSet<&str> =
+            ["stop_room", "kick_peer", "revoke_terminal_share"]
+                .into_iter()
+                .collect();
         assert_eq!(allow_safety, expected_allow_safety);
 
         assert_eq!(PARITY_TOOLS.len(), 18);
