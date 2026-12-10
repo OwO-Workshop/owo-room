@@ -30,6 +30,7 @@ dbg_macro = "deny"
 libc = "0.2"
 owo-room-core = { version = "0.1.0", path = "crates/owo-room-core" }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 toml = "0.8"
 

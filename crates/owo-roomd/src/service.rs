@@ -1,0 +1,399 @@
+//! Daemon service coordinator wiring `control.sock`, `ctl_client` (`owod.sock`),
+//! `SessionGuard`, `ConnectionGate`, `ConfigWatcher`, and clean shutdown lifecycle.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use owo_ctl::{
+    CommandInvokeParams, CommandInvokeResult, ErrorCode, ErrorObject, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ServiceHealthStatus, UpdateDrainParams,
+    UpdatePrepareParams, VerifiedPeer, wait_ready,
+};
+use owo_room_core::config::RoomConfig;
+use owo_room_core::{SERVICE_ID, ZERO_IDLE_PORTS, version};
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+
+use crate::config_watch::ConfigWatcher;
+use crate::control::{
+    ControlError, ControlHandler, ControlListener, LAUNCHD_CONTROL_SOCKET_NAME,
+    serve_control_connection,
+};
+use crate::ctl_client::{
+    CtlClientConfig, CtlClientHandle, evaluate_update_drain, evaluate_update_prepare,
+};
+use crate::ctl_manifest::build_ability_manifest;
+use crate::daemon::{
+    CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, SessionGuard,
+    set_current_thread_utility_qos,
+};
+
+/// Accept-loop poll slice so `SIGTERM` / `SIGINT` / `update.drain` exit promptly.
+const ACCEPT_POLL_SLICE: Duration = Duration::from_millis(50);
+
+/// Errors returned while starting or running [`RoomService`].
+#[derive(Debug, Error)]
+pub enum ServiceError {
+    /// Failed to bind or adopt `control.sock`.
+    #[error(transparent)]
+    Control(#[from] ControlError),
+
+    /// OS I/O error (spawning threads, configuring timeouts, etc.).
+    #[error("service I/O error: {0}")]
+    Io(#[from] io::Error),
+}
+
+/// Configuration for running [`RoomService`].
+#[derive(Debug, Clone)]
+pub struct RoomServiceConfig {
+    /// Path to bind `control.sock` when not adopting from `launchd`.
+    pub socket_path: PathBuf,
+    /// Path to `~/.config/owo/room.toml`.
+    pub config_path: PathBuf,
+    /// Optional `owod.sock` path for outbound control-plane registration.
+    pub owod_socket_path: Option<PathBuf>,
+    /// When `true`, adopts `control.sock` from `launchd` instead of binding a new path.
+    pub launchd: bool,
+    /// Per-connection I/O timeout on `control.sock`.
+    pub io_timeout: Duration,
+    /// Maximum concurrent `control.sock` clients (default `16`).
+    pub max_connections: usize,
+    /// Peer authentication policy for `control.sock` and `owod.sock`.
+    pub peer_policy: PeerAuthPolicy,
+}
+
+impl RoomServiceConfig {
+    /// Creates a [`RoomServiceConfig`] with standard defaults (`16` max connections, `30 s` I/O timeout).
+    #[must_use]
+    pub fn new(socket_path: PathBuf, config_path: PathBuf) -> Self {
+        Self {
+            socket_path,
+            config_path,
+            owod_socket_path: None,
+            launchd: false,
+            io_timeout: CONNECTION_IO_TIMEOUT,
+            max_connections: MAX_CONNECTIONS,
+            peer_policy: PeerAuthPolicy::default(),
+        }
+    }
+}
+
+/// Shared daemon state coordinating `control.sock`, `owod.sock`, `SessionGuard`, and shutdown.
+pub struct RoomService {
+    session_guard: SessionGuard,
+    connection_gate: ConnectionGate,
+    shutdown: Arc<AtomicBool>,
+    started: Instant,
+    config_watcher: Option<ConfigWatcher>,
+}
+
+impl RoomService {
+    /// Creates a new [`RoomService`] with the given `session_guard`, `connection_gate`,
+    /// `shutdown` flag, and optional `config_watcher`.
+    #[must_use]
+    pub fn new(
+        session_guard: SessionGuard,
+        connection_gate: ConnectionGate,
+        shutdown: Arc<AtomicBool>,
+        config_watcher: Option<ConfigWatcher>,
+    ) -> Self {
+        Self {
+            session_guard,
+            connection_gate,
+            shutdown,
+            started: Instant::now(),
+            config_watcher,
+        }
+    }
+
+    /// Returns a handle to the daemon's [`SessionGuard`].
+    #[must_use]
+    pub fn session_guard(&self) -> &SessionGuard {
+        &self.session_guard
+    }
+
+    /// Returns a handle to the daemon's [`ConnectionGate`].
+    #[must_use]
+    pub fn connection_gate(&self) -> &ConnectionGate {
+        &self.connection_gate
+    }
+
+    /// Returns a clone of the shared shutdown flag.
+    #[must_use]
+    pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shutdown)
+    }
+
+    /// Signals the daemon to shut down cleanly.
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+    }
+
+    /// Returns daemon uptime in whole seconds.
+    #[must_use]
+    pub fn uptime_secs(&self) -> u64 {
+        self.started.elapsed().as_secs()
+    }
+
+    /// Returns the current last-known-good [`RoomConfig`], or defaults if no watcher is active.
+    #[must_use]
+    pub fn current_config(&self) -> RoomConfig {
+        self.config_watcher
+            .as_ref()
+            .map(ConfigWatcher::current_config)
+            .unwrap_or_default()
+    }
+}
+
+impl ControlHandler for RoomService {
+    fn handle_request(
+        &self,
+        _peer: &VerifiedPeer,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<Map<String, Value>, ErrorObject> {
+        match method {
+            "health.get" => {
+                let status = json!({
+                    "daemon_status": ServiceHealthStatus::Healthy,
+                    "daemon_uptime_secs": self.uptime_secs(),
+                    "daemon_version": version(),
+                    "daemon_protocol_version": PROTOCOL_VERSION,
+                    "daemon_min_protocol_version": MIN_PROTOCOL_VERSION,
+                    "services": [],
+                    "active_call": self.session_guard.has_active_call(),
+                    "active_connections": self.connection_gate.active_count(),
+                    "zero_idle_ports": ZERO_IDLE_PORTS,
+                });
+                value_to_map(status)
+            }
+            "abilities.get" => to_map(&build_ability_manifest()),
+            "update.prepare" => {
+                let req: UpdatePrepareParams = serde_json::from_value(Value::Object(params))
+                    .map_err(|err| {
+                        make_error(ErrorCode::InvalidParams, format!("update.prepare: {err}"))
+                    })?;
+                let res = evaluate_update_prepare(&req, &self.session_guard)?;
+                to_map(&res)
+            }
+            "update.drain" => {
+                let req: UpdateDrainParams = serde_json::from_value(Value::Object(params))
+                    .map_err(|err| {
+                        make_error(ErrorCode::InvalidParams, format!("update.drain: {err}"))
+                    })?;
+                let (res, should_drain) = evaluate_update_drain(&req, &self.session_guard)?;
+                if should_drain {
+                    self.request_shutdown();
+                }
+                to_map(&res)
+            }
+            "command.invoke" => {
+                let req: CommandInvokeParams = serde_json::from_value(Value::Object(params))
+                    .map_err(|err| {
+                        make_error(ErrorCode::InvalidParams, format!("command.invoke: {err}"))
+                    })?;
+                req.validate().map_err(|err| err.to_error_object())?;
+                let output = match req.command.as_str() {
+                    "room.version" => json!({
+                        "service": SERVICE_ID,
+                        "version": version(),
+                        "pid": std::process::id(),
+                        "protocol_semver": PROTOCOL_VERSION.to_string(),
+                    }),
+                    "room.health" | "room.status" => json!({
+                        "service": SERVICE_ID,
+                        "version": version(),
+                        "uptime_secs": self.uptime_secs(),
+                        "active_call": self.session_guard.has_active_call(),
+                        "active_calls": self.session_guard.active_calls(),
+                        "zero_idle_ports": ZERO_IDLE_PORTS,
+                    }),
+                    other => {
+                        return Err(make_error(
+                            ErrorCode::MethodNotFound,
+                            format!("command '{other}' is not implemented in daemon skeleton"),
+                        ));
+                    }
+                };
+                let result = CommandInvokeResult {
+                    command: req.command,
+                    service_id: SERVICE_ID.to_owned(),
+                    duration_ms: Some(0),
+                    output: value_to_map(output)?,
+                };
+                to_map(&result)
+            }
+            other => Err(make_error(
+                ErrorCode::MethodNotFound,
+                format!("unsupported control method '{other}'"),
+            )),
+        }
+    }
+}
+
+/// Runs the full `libexec/owo-roomd` daemon lifecycle until `shutdown` is set (by `SIGTERM`,
+/// `SIGINT`, or an accepted `update.drain`).
+///
+/// Binds (or adopts under `--launchd`) `control.sock`, optionally starts `ConfigWatcher` and
+/// the `owod.sock` `CtlClientHandle`, serves up to `max_connections` concurrent verified peers,
+/// and cleans up owned sockets and `flock` on exit.
+pub fn run_daemon(
+    cfg: RoomServiceConfig,
+    shutdown: Arc<AtomicBool>,
+    session_guard: SessionGuard,
+) -> Result<(), ServiceError> {
+    // Hard invariant: idle daemon skeleton binds zero TCP/UDP/HTTPS/WSS ports.
+    const { assert!(ZERO_IDLE_PORTS) };
+
+    let listener = if cfg.launchd {
+        ControlListener::adopt_launchd(LAUNCHD_CONTROL_SOCKET_NAME, cfg.peer_policy.clone())?
+    } else {
+        ControlListener::bind_with_policy(&cfg.socket_path, cfg.peer_policy.clone())?
+    };
+    listener.set_nonblocking(true)?;
+
+    let initial_cfg = RoomConfig::load_from_path(&cfg.config_path).unwrap_or_default();
+    let config_watcher = if cfg.config_path.parent().is_some_and(|p| p.exists()) {
+        ConfigWatcher::start(cfg.config_path.clone(), initial_cfg).ok()
+    } else {
+        None
+    };
+
+    let ctl_handle = if let Some(owod_sock) = cfg.owod_socket_path.clone() {
+        let mut client_cfg = CtlClientConfig::new(owod_sock, listener.path().map(PathBuf::from));
+        client_cfg.peer_policy = cfg.peer_policy.clone();
+        match CtlClientHandle::spawn(client_cfg, session_guard.clone(), Arc::clone(&shutdown)) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("owo-roomd: failed to spawn owod.sock client: {err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let service = Arc::new(RoomService::new(
+        session_guard,
+        ConnectionGate::new(cfg.max_connections),
+        Arc::clone(&shutdown),
+        config_watcher,
+    ));
+
+    let mut workers: Vec<JoinHandle<()>> = Vec::new();
+
+    while !shutdown.load(Ordering::Acquire) {
+        workers.retain(|h| !h.is_finished());
+
+        let ready = match wait_ready(
+            listener.as_raw_fd(),
+            PollInterest::Readable,
+            ACCEPT_POLL_SLICE,
+        ) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if !ready.readable {
+            continue;
+        }
+
+        loop {
+            match listener.accept_verified() {
+                Ok((stream, peer)) => {
+                    let Some(permit) = service.connection_gate().try_enter() else {
+                        eprintln!(
+                            "owo-roomd: refused peer pid={}: connection limit ({}) reached",
+                            peer.pid,
+                            service.connection_gate().max_connections()
+                        );
+                        drop(stream);
+                        continue;
+                    };
+
+                    if let Err(err) = stream.set_nonblocking(false) {
+                        eprintln!("owo-roomd: set_nonblocking(false) failed: {err}");
+                        drop(permit);
+                        continue;
+                    }
+                    if let Err(err) = stream.set_read_timeout(Some(cfg.io_timeout)) {
+                        eprintln!("owo-roomd: set_read_timeout failed: {err}");
+                        drop(permit);
+                        continue;
+                    }
+                    if let Err(err) = stream.set_write_timeout(Some(cfg.io_timeout)) {
+                        eprintln!("owo-roomd: set_write_timeout failed: {err}");
+                        drop(permit);
+                        continue;
+                    }
+
+                    let svc = Arc::clone(&service);
+                    match thread::Builder::new()
+                        .name(format!("owo-room-ctl-peer-{}", peer.pid))
+                        .spawn(move || {
+                            let _permit = permit;
+                            let _ = set_current_thread_utility_qos();
+                            if let Err(err) = serve_control_connection(stream, peer, svc.as_ref()) {
+                                eprintln!("owo-roomd: control peer closed: {err}");
+                            }
+                        }) {
+                        Ok(handle) => workers.push(handle),
+                        Err(err) => {
+                            eprintln!("owo-roomd: failed to spawn peer thread: {err}");
+                        }
+                    }
+                }
+                Err(ControlError::Io(ref err)) if err.kind() == io::ErrorKind::WouldBlock => break,
+                Err(ControlError::Ctl(owo_ctl::CtlError::Io { ref source, .. }))
+                    if source.kind() == io::ErrorKind::WouldBlock =>
+                {
+                    break;
+                }
+                Err(err) => {
+                    eprintln!("owo-roomd: accept/auth rejected peer: {err}");
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some(handle) = ctl_handle {
+        handle.stop();
+    }
+
+    for worker in workers {
+        let _ = worker.join();
+    }
+
+    // `listener` drops here, unlinking owned `control.sock` and releasing `flock`.
+    drop(listener);
+    Ok(())
+}
+
+fn make_error(code: ErrorCode, message: String) -> ErrorObject {
+    ErrorObject::new(code, message)
+}
+
+fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, ErrorObject> {
+    let val = serde_json::to_value(value).map_err(|err| {
+        make_error(
+            ErrorCode::InternalError,
+            format!("serialize response: {err}"),
+        )
+    })?;
+    value_to_map(val)
+}
+
+fn value_to_map(val: Value) -> Result<Map<String, Value>, ErrorObject> {
+    match val {
+        Value::Object(map) => Ok(map),
+        _ => Err(make_error(
+            ErrorCode::InternalError,
+            "expected JSON object".to_owned(),
+        )),
+    }
+}
