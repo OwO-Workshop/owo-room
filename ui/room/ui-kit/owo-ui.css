@@ -20,6 +20,7 @@
 
 :root {
   --owo-topbar-height: 52px;
+  --owo-subnav-height: 32px;
   --owo-sidebar-width: 260px;
   --owo-inspector-width: 300px;
   --owo-canvas-pad: 20px;
@@ -970,6 +971,59 @@ code {
 
 .owo-toast--error {
   border-left: 3px solid var(--owo-status-error, #ff6a5c);
+}
+
+/* ---------- Embedded Mode ([data-owo-embedded="true"]) ---------- */
+
+html[data-owo-embedded="true"] {
+  --owo-topbar-height: 0px;
+  --owo-sidebar-width: 0px;
+  --canvas-bg: var(--owo-canvas-bg, #090a0d);
+  --accent: var(--owo-accent-primary, #c8a86b);
+  --accent-border: var(--owo-accent-border, rgba(200, 168, 107, 0.42));
+  --sidebar-border: var(--owo-sidebar-border, rgba(141, 180, 255, 0.36));
+  --purple: var(--owo-purple, #9b6bff);
+  --purple-border: var(--owo-purple-border, rgba(155, 107, 255, 0.44));
+  --purple-text: var(--owo-purple-text, #c9b2ff);
+}
+
+html[data-owo-embedded="true"] .owo-topbar {
+  display: none;
+}
+
+html[data-owo-embedded="true"] .owo-shell {
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: var(--owo-subnav-height, 32px) minmax(0, 1fr);
+}
+
+html[data-owo-embedded="true"] .owo-shell--no-sidebar {
+  grid-template-rows: minmax(0, 1fr);
+}
+
+html[data-owo-embedded="true"] .owo-sidebar,
+html[data-owo-embedded="true"] .owo-subnav,
+html[data-owo-embedded="true"] .owo-tabs {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  height: var(--owo-subnav-height, 32px);
+  min-height: var(--owo-subnav-height, 32px);
+  max-height: var(--owo-subnav-height, 32px);
+  padding: 0 12px;
+  background: var(--owo-bg-panel, #17191d);
+  border-right: 0;
+  border-bottom: 1px solid var(--owo-border-subtle, #262930);
+  overflow-x: auto;
+  overflow-y: hidden;
+  white-space: nowrap;
+}
+
+html[data-owo-embedded="true"] .owo-sidebar > *,
+html[data-owo-embedded="true"] .owo-subnav > *,
+html[data-owo-embedded="true"] .owo-tabs > * {
+  flex-shrink: 0;
 }
 
 @media (prefers-reduced-motion: reduce) {

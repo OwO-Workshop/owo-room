@@ -6,6 +6,7 @@
 :root,
 [data-owo-theme="owo_brass"] {
   color-scheme: dark;
+  --owo-canvas-bg: #090a0d;
   --owo-bg-window: #101113;
   --owo-bg-panel: #17191d;
   --owo-bg-surface: #121417;
@@ -24,14 +25,25 @@
   --owo-accent-primary: #c8a86b;
   --owo-accent-primary-hover: #dec084;
   --owo-accent-text: #c8a86b;
+  --owo-helper-accent: #9b6bff;
+  --owo-helper-text: #c9b2ff;
   --owo-terminal-bg: #101113;
   --owo-terminal-fg: #eceae4;
   --owo-terminal-cursor: #8db4ff;
   --owo-accent-ink: #101113;
+  --owo-sidebar-border: rgba(141, 180, 255, 0.36);
+  --owo-accent-soft: rgba(200, 168, 107, 0.13);
+  --owo-accent-border: rgba(200, 168, 107, 0.42);
+  --owo-purple: #9b6bff;
+  --owo-purple-rgb: 155 107 255;
+  --owo-purple-soft: rgba(155, 107, 255, 0.14);
+  --owo-purple-border: rgba(155, 107, 255, 0.44);
+  --owo-purple-text: #c9b2ff;
   --owo-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
   --owo-accent-primary-rgb: 200 168 107;
   --owo-accent-text-rgb: 200 168 107;
   --owo-border-accent-rgb: 141 180 255;
+  --owo-helper-accent-rgb: 155 107 255;
   --owo-status-running-rgb: 86 211 100;
   --owo-status-attention-rgb: 227 179 65;
   --owo-status-stopped-rgb: 124 92 255;
@@ -69,6 +81,7 @@
 /* Midnight (dark) */
 [data-owo-theme="midnight"] {
   color-scheme: dark;
+  --owo-canvas-bg: #07090e;
   --owo-bg-window: #0b0e14;
   --owo-bg-panel: #11151f;
   --owo-bg-surface: #181e2c;
@@ -87,14 +100,25 @@
   --owo-accent-primary: #60a5fa;
   --owo-accent-primary-hover: #93c5fd;
   --owo-accent-text: #60a5fa;
+  --owo-helper-accent: #a78bfa;
+  --owo-helper-text: #c4b5fd;
   --owo-terminal-bg: #10131a;
   --owo-terminal-fg: #e6ebf5;
   --owo-terminal-cursor: #7ab8ff;
   --owo-accent-ink: #101113;
+  --owo-sidebar-border: rgba(76, 141, 255, 0.36);
+  --owo-accent-soft: rgba(96, 165, 250, 0.13);
+  --owo-accent-border: rgba(96, 165, 250, 0.42);
+  --owo-purple: #a78bfa;
+  --owo-purple-rgb: 167 139 250;
+  --owo-purple-soft: rgba(167, 139, 250, 0.14);
+  --owo-purple-border: rgba(167, 139, 250, 0.44);
+  --owo-purple-text: #c4b5fd;
   --owo-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
   --owo-accent-primary-rgb: 96 165 250;
   --owo-accent-text-rgb: 96 165 250;
   --owo-border-accent-rgb: 76 141 255;
+  --owo-helper-accent-rgb: 167 139 250;
   --owo-status-running-rgb: 52 211 153;
   --owo-status-attention-rgb: 251 191 36;
   --owo-status-stopped-rgb: 100 116 139;
@@ -132,6 +156,7 @@
 /* Nord (dark) */
 [data-owo-theme="nord"] {
   color-scheme: dark;
+  --owo-canvas-bg: #1d2129;
   --owo-bg-window: #242933;
   --owo-bg-panel: #2e3440;
   --owo-bg-surface: #3b4252;
@@ -150,14 +175,25 @@
   --owo-accent-primary: #88c0d0;
   --owo-accent-primary-hover: #9fd0de;
   --owo-accent-text: #88c0d0;
+  --owo-helper-accent: #b48ead;
+  --owo-helper-text: #d4b8ce;
   --owo-terminal-bg: #242933;
   --owo-terminal-fg: #eceff4;
   --owo-terminal-cursor: #88c0d0;
   --owo-accent-ink: #101113;
+  --owo-sidebar-border: rgba(136, 192, 208, 0.36);
+  --owo-accent-soft: rgba(136, 192, 208, 0.13);
+  --owo-accent-border: rgba(136, 192, 208, 0.42);
+  --owo-purple: #b48ead;
+  --owo-purple-rgb: 180 142 173;
+  --owo-purple-soft: rgba(180, 142, 173, 0.14);
+  --owo-purple-border: rgba(180, 142, 173, 0.44);
+  --owo-purple-text: #d4b8ce;
   --owo-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
   --owo-accent-primary-rgb: 136 192 208;
   --owo-accent-text-rgb: 136 192 208;
   --owo-border-accent-rgb: 136 192 208;
+  --owo-helper-accent-rgb: 180 142 173;
   --owo-status-running-rgb: 163 190 140;
   --owo-status-attention-rgb: 235 203 139;
   --owo-status-stopped-rgb: 143 155 179;
@@ -195,6 +231,7 @@
 /* Gruvbox (dark) */
 [data-owo-theme="gruvbox"] {
   color-scheme: dark;
+  --owo-canvas-bg: #141617;
   --owo-bg-window: #1d2021;
   --owo-bg-panel: #282828;
   --owo-bg-surface: #32302f;
@@ -213,14 +250,25 @@
   --owo-accent-primary: #fabd2f;
   --owo-accent-primary-hover: #fcd162;
   --owo-accent-text: #fabd2f;
+  --owo-helper-accent: #d3869b;
+  --owo-helper-text: #e5aec0;
   --owo-terminal-bg: #1d2021;
   --owo-terminal-fg: #ebdbb2;
   --owo-terminal-cursor: #fabd2f;
   --owo-accent-ink: #101113;
+  --owo-sidebar-border: rgba(250, 189, 47, 0.36);
+  --owo-accent-soft: rgba(250, 189, 47, 0.13);
+  --owo-accent-border: rgba(250, 189, 47, 0.42);
+  --owo-purple: #d3869b;
+  --owo-purple-rgb: 211 134 155;
+  --owo-purple-soft: rgba(211, 134, 155, 0.14);
+  --owo-purple-border: rgba(211, 134, 155, 0.44);
+  --owo-purple-text: #e5aec0;
   --owo-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
   --owo-accent-primary-rgb: 250 189 47;
   --owo-accent-text-rgb: 250 189 47;
   --owo-border-accent-rgb: 250 189 47;
+  --owo-helper-accent-rgb: 211 134 155;
   --owo-status-running-rgb: 184 187 38;
   --owo-status-attention-rgb: 250 189 47;
   --owo-status-stopped-rgb: 146 131 116;
@@ -258,6 +306,7 @@
 /* Catppuccin (dark) */
 [data-owo-theme="catppuccin"] {
   color-scheme: dark;
+  --owo-canvas-bg: #0b0b12;
   --owo-bg-window: #11111b;
   --owo-bg-panel: #181825;
   --owo-bg-surface: #1e1e2e;
@@ -276,14 +325,25 @@
   --owo-accent-primary: #89b4fa;
   --owo-accent-primary-hover: #a6c8fc;
   --owo-accent-text: #89b4fa;
+  --owo-helper-accent: #cba6f7;
+  --owo-helper-text: #dec2fa;
   --owo-terminal-bg: #11111b;
   --owo-terminal-fg: #cdd6f4;
   --owo-terminal-cursor: #89b4fa;
   --owo-accent-ink: #101113;
+  --owo-sidebar-border: rgba(137, 180, 250, 0.36);
+  --owo-accent-soft: rgba(137, 180, 250, 0.13);
+  --owo-accent-border: rgba(137, 180, 250, 0.42);
+  --owo-purple: #cba6f7;
+  --owo-purple-rgb: 203 166 247;
+  --owo-purple-soft: rgba(203, 166, 247, 0.14);
+  --owo-purple-border: rgba(203, 166, 247, 0.44);
+  --owo-purple-text: #dec2fa;
   --owo-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
   --owo-accent-primary-rgb: 137 180 250;
   --owo-accent-text-rgb: 137 180 250;
   --owo-border-accent-rgb: 137 180 250;
+  --owo-helper-accent-rgb: 203 166 247;
   --owo-status-running-rgb: 166 227 161;
   --owo-status-attention-rgb: 249 226 175;
   --owo-status-stopped-rgb: 127 132 156;
@@ -321,6 +381,7 @@
 /* Tokyo Night (dark) */
 [data-owo-theme="tokyo_night"] {
   color-scheme: dark;
+  --owo-canvas-bg: #101017;
   --owo-bg-window: #16161e;
   --owo-bg-panel: #1a1b26;
   --owo-bg-surface: #24283b;
@@ -339,14 +400,25 @@
   --owo-accent-primary: #7aa2f7;
   --owo-accent-primary-hover: #9ab9fa;
   --owo-accent-text: #7aa2f7;
+  --owo-helper-accent: #bb9af7;
+  --owo-helper-text: #d2bcfa;
   --owo-terminal-bg: #16161e;
   --owo-terminal-fg: #c0caf5;
   --owo-terminal-cursor: #7aa2f7;
   --owo-accent-ink: #101113;
+  --owo-sidebar-border: rgba(122, 162, 247, 0.36);
+  --owo-accent-soft: rgba(122, 162, 247, 0.13);
+  --owo-accent-border: rgba(122, 162, 247, 0.42);
+  --owo-purple: #bb9af7;
+  --owo-purple-rgb: 187 154 247;
+  --owo-purple-soft: rgba(187, 154, 247, 0.14);
+  --owo-purple-border: rgba(187, 154, 247, 0.44);
+  --owo-purple-text: #d2bcfa;
   --owo-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
   --owo-accent-primary-rgb: 122 162 247;
   --owo-accent-text-rgb: 122 162 247;
   --owo-border-accent-rgb: 122 162 247;
+  --owo-helper-accent-rgb: 187 154 247;
   --owo-status-running-rgb: 158 206 106;
   --owo-status-attention-rgb: 224 175 104;
   --owo-status-stopped-rgb: 107 116 153;
@@ -384,6 +456,7 @@
 /* Monochrome Dark (dark) */
 [data-owo-theme="monochrome_dark"] {
   color-scheme: dark;
+  --owo-canvas-bg: #050505;
   --owo-bg-window: #0a0a0a;
   --owo-bg-panel: #121212;
   --owo-bg-surface: #1c1c1c;
@@ -402,14 +475,25 @@
   --owo-accent-primary: #e5e5e5;
   --owo-accent-primary-hover: #ffffff;
   --owo-accent-text: #e5e5e5;
+  --owo-helper-accent: #b3b3b3;
+  --owo-helper-text: #d4d4d4;
   --owo-terminal-bg: #0a0a0a;
   --owo-terminal-fg: #f2f2f2;
   --owo-terminal-cursor: #ffffff;
   --owo-accent-ink: #101113;
+  --owo-sidebar-border: rgba(229, 229, 229, 0.36);
+  --owo-accent-soft: rgba(229, 229, 229, 0.13);
+  --owo-accent-border: rgba(229, 229, 229, 0.42);
+  --owo-purple: #b3b3b3;
+  --owo-purple-rgb: 179 179 179;
+  --owo-purple-soft: rgba(179, 179, 179, 0.14);
+  --owo-purple-border: rgba(179, 179, 179, 0.44);
+  --owo-purple-text: #d4d4d4;
   --owo-shadow-elevated: 0 8px 24px rgba(0, 0, 0, 0.35);
   --owo-accent-primary-rgb: 229 229 229;
   --owo-accent-text-rgb: 229 229 229;
   --owo-border-accent-rgb: 229 229 229;
+  --owo-helper-accent-rgb: 179 179 179;
   --owo-status-running-rgb: 212 212 212;
   --owo-status-attention-rgb: 251 191 36;
   --owo-status-stopped-rgb: 115 115 115;
@@ -447,6 +531,7 @@
 /* Slate Light (light) */
 [data-owo-theme="slate_light"] {
   color-scheme: light;
+  --owo-canvas-bg: #e2e8f0;
   --owo-bg-window: #f8fafc;
   --owo-bg-panel: #f1f5f9;
   --owo-bg-surface: #ffffff;
@@ -465,14 +550,25 @@
   --owo-accent-primary: #2563eb;
   --owo-accent-primary-hover: #1d4ed8;
   --owo-accent-text: #1d4ed8;
+  --owo-helper-accent: #7c3aed;
+  --owo-helper-text: #5b21b6;
   --owo-terminal-bg: #ffffff;
   --owo-terminal-fg: #0f172a;
   --owo-terminal-cursor: #2563eb;
   --owo-accent-ink: #ffffff;
+  --owo-sidebar-border: rgba(37, 99, 235, 0.36);
+  --owo-accent-soft: rgba(37, 99, 235, 0.13);
+  --owo-accent-border: rgba(37, 99, 235, 0.42);
+  --owo-purple: #7c3aed;
+  --owo-purple-rgb: 124 58 237;
+  --owo-purple-soft: rgba(124, 58, 237, 0.14);
+  --owo-purple-border: rgba(124, 58, 237, 0.44);
+  --owo-purple-text: #5b21b6;
   --owo-shadow-elevated: 0 8px 24px rgba(15, 23, 42, 0.12);
   --owo-accent-primary-rgb: 37 99 235;
   --owo-accent-text-rgb: 29 78 216;
   --owo-border-accent-rgb: 37 99 235;
+  --owo-helper-accent-rgb: 124 58 237;
   --owo-status-running-rgb: 6 95 70;
   --owo-status-attention-rgb: 146 64 14;
   --owo-status-stopped-rgb: 71 85 105;
@@ -510,6 +606,7 @@
 /* Monochrome Light (light) */
 [data-owo-theme="monochrome_light"] {
   color-scheme: light;
+  --owo-canvas-bg: #e5e5e5;
   --owo-bg-window: #fafafa;
   --owo-bg-panel: #f2f2f2;
   --owo-bg-surface: #ffffff;
@@ -528,14 +625,25 @@
   --owo-accent-primary: #171717;
   --owo-accent-primary-hover: #2e2e2e;
   --owo-accent-text: #171717;
+  --owo-helper-accent: #404040;
+  --owo-helper-text: #262626;
   --owo-terminal-bg: #fafafa;
   --owo-terminal-fg: #111111;
   --owo-terminal-cursor: #171717;
   --owo-accent-ink: #fafafa;
+  --owo-sidebar-border: rgba(23, 23, 23, 0.36);
+  --owo-accent-soft: rgba(23, 23, 23, 0.13);
+  --owo-accent-border: rgba(23, 23, 23, 0.42);
+  --owo-purple: #404040;
+  --owo-purple-rgb: 64 64 64;
+  --owo-purple-soft: rgba(64, 64, 64, 0.14);
+  --owo-purple-border: rgba(64, 64, 64, 0.44);
+  --owo-purple-text: #262626;
   --owo-shadow-elevated: 0 8px 24px rgba(15, 23, 42, 0.12);
   --owo-accent-primary-rgb: 23 23 23;
   --owo-accent-text-rgb: 23 23 23;
   --owo-border-accent-rgb: 23 23 23;
+  --owo-helper-accent-rgb: 64 64 64;
   --owo-status-running-rgb: 38 38 38;
   --owo-status-attention-rgb: 146 64 14;
   --owo-status-stopped-rgb: 82 82 82;

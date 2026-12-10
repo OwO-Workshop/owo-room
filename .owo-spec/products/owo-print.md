@@ -125,6 +125,19 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 06)
+
+Normative visual design: [Figma Page 06 — OwO Print](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-7) (`4` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 4-Tab Layout (`Live Printer · 3D Plate · Queue · AMS / Vortek`):**
+  1. **`Live Printer`** — Info-serving telemetry layout (live bed camera, nozzle/bed/chamber temps, progress) with primary action buttons anchored at the bottom and the **Plate-Cleared** safety gate.
+  2. **`3D Plate`** — Build plate preview and slice inspection.
+  3. **`Queue`** — Local print queue status and ordering.
+  4. **`AMS / Vortek`** — Multi-hotend / filament tray mapping and status.
+
+---
+
 ## 6. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` (including `schemas/v1/print.schema.json`, `tokens/`, `themes/`, and `ui-kit/`) via `scripts/sync-spec.sh` with zero-drift CI.

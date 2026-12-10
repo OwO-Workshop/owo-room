@@ -11,8 +11,13 @@
       "id": "owo_brass",
       "label": "OwO Brass",
       "appearance": "dark",
-      "aliases": ["owo-brass", "owobrass", "default"],
+      "aliases": [
+        "owo-brass",
+        "owobrass",
+        "default"
+      ],
       "colors": {
+        "canvas_bg": "#090A0D",
         "bg_window": "#101113",
         "bg_panel": "#17191D",
         "bg_surface": "#121417",
@@ -31,48 +36,203 @@
         "accent_primary": "#C8A86B",
         "accent_primary_hover": "#DEC084",
         "accent_text": "#C8A86B",
+        "helper_accent": "#9B6BFF",
+        "helper_text": "#C9B2FF",
         "terminal_bg": "#101113",
         "terminal_fg": "#ECEAE4",
         "terminal_cursor": "#8DB4FF"
       },
       "rgb": {
-        "bg_window": [16, 17, 19],
-        "bg_panel": [23, 25, 29],
-        "bg_surface": [18, 20, 23],
-        "bg_surface_active": [31, 34, 40],
-        "bg_surface_hover": [38, 42, 50],
-        "border_subtle": [38, 41, 48],
-        "border_accent": [141, 180, 255],
-        "text_primary": [236, 234, 228],
-        "text_secondary": [184, 182, 176],
-        "text_muted": [140, 143, 150],
-        "status_running": [86, 211, 100],
-        "status_attention": [227, 179, 65],
-        "status_stopped": [124, 92, 255],
-        "status_error": [255, 106, 92],
-        "context_warn": [227, 179, 65],
-        "accent_primary": [200, 168, 107],
-        "accent_primary_hover": [222, 192, 132],
-        "accent_text": [200, 168, 107],
-        "terminal_bg": [16, 17, 19],
-        "terminal_fg": [236, 234, 228],
-        "terminal_cursor": [141, 180, 255]
+        "canvas_bg": [
+          9,
+          10,
+          13
+        ],
+        "bg_window": [
+          16,
+          17,
+          19
+        ],
+        "bg_panel": [
+          23,
+          25,
+          29
+        ],
+        "bg_surface": [
+          18,
+          20,
+          23
+        ],
+        "bg_surface_active": [
+          31,
+          34,
+          40
+        ],
+        "bg_surface_hover": [
+          38,
+          42,
+          50
+        ],
+        "border_subtle": [
+          38,
+          41,
+          48
+        ],
+        "border_accent": [
+          141,
+          180,
+          255
+        ],
+        "text_primary": [
+          236,
+          234,
+          228
+        ],
+        "text_secondary": [
+          184,
+          182,
+          176
+        ],
+        "text_muted": [
+          140,
+          143,
+          150
+        ],
+        "status_running": [
+          86,
+          211,
+          100
+        ],
+        "status_attention": [
+          227,
+          179,
+          65
+        ],
+        "status_stopped": [
+          124,
+          92,
+          255
+        ],
+        "status_error": [
+          255,
+          106,
+          92
+        ],
+        "context_warn": [
+          227,
+          179,
+          65
+        ],
+        "accent_primary": [
+          200,
+          168,
+          107
+        ],
+        "accent_primary_hover": [
+          222,
+          192,
+          132
+        ],
+        "accent_text": [
+          200,
+          168,
+          107
+        ],
+        "helper_accent": [
+          155,
+          107,
+          255
+        ],
+        "helper_text": [
+          201,
+          178,
+          255
+        ],
+        "terminal_bg": [
+          16,
+          17,
+          19
+        ],
+        "terminal_fg": [
+          236,
+          234,
+          228
+        ],
+        "terminal_cursor": [
+          141,
+          180,
+          255
+        ]
       },
       "states": {
-        "idle": { "hex": "#7C5CFF", "rgb": [124, 92, 255] },
-        "thinking": { "hex": "#39C5CF", "rgb": [57, 197, 207] },
-        "working": { "hex": "#E3B341", "rgb": [227, 179, 65] },
-        "happy": { "hex": "#56D364", "rgb": [86, 211, 100] },
-        "alert": { "hex": "#FF6A5C", "rgb": [255, 106, 92] },
-        "sleeping": { "hex": "#282A5C", "rgb": [40, 42, 92] }
+        "idle": {
+          "hex": "#7C5CFF",
+          "rgb": [
+            124,
+            92,
+            255
+          ]
+        },
+        "thinking": {
+          "hex": "#39C5CF",
+          "rgb": [
+            57,
+            197,
+            207
+          ]
+        },
+        "working": {
+          "hex": "#E3B341",
+          "rgb": [
+            227,
+            179,
+            65
+          ]
+        },
+        "happy": {
+          "hex": "#56D364",
+          "rgb": [
+            86,
+            211,
+            100
+          ]
+        },
+        "alert": {
+          "hex": "#FF6A5C",
+          "rgb": [
+            255,
+            106,
+            92
+          ]
+        },
+        "sleeping": {
+          "hex": "#282A5C",
+          "rgb": [
+            40,
+            42,
+            92
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "theme_default",
         "ansi": [
-          "#1D1F21", "#CC6666", "#B5BD68", "#F0C674",
-          "#81A2BE", "#B294BB", "#8ABEB7", "#C5C8C6",
-          "#666666", "#D54E53", "#B9CA4A", "#E7C547",
-          "#7AA6DA", "#C397D8", "#70C0B1", "#EAEAEA"
+          "#1D1F21",
+          "#CC6666",
+          "#B5BD68",
+          "#F0C674",
+          "#81A2BE",
+          "#B294BB",
+          "#8ABEB7",
+          "#C5C8C6",
+          "#666666",
+          "#D54E53",
+          "#B9CA4A",
+          "#E7C547",
+          "#7AA6DA",
+          "#C397D8",
+          "#70C0B1",
+          "#EAEAEA"
         ]
       }
     },
@@ -82,6 +242,7 @@
       "appearance": "dark",
       "aliases": [],
       "colors": {
+        "canvas_bg": "#07090E",
         "bg_window": "#0B0E14",
         "bg_panel": "#11151F",
         "bg_surface": "#181E2C",
@@ -100,48 +261,203 @@
         "accent_primary": "#60A5FA",
         "accent_primary_hover": "#93C5FD",
         "accent_text": "#60A5FA",
+        "helper_accent": "#A78BFA",
+        "helper_text": "#C4B5FD",
         "terminal_bg": "#10131A",
         "terminal_fg": "#E6EBF5",
         "terminal_cursor": "#7AB8FF"
       },
       "rgb": {
-        "bg_window": [11, 14, 20],
-        "bg_panel": [17, 21, 31],
-        "bg_surface": [24, 30, 44],
-        "bg_surface_active": [34, 44, 66],
-        "bg_surface_hover": [29, 37, 55],
-        "border_subtle": [36, 45, 64],
-        "border_accent": [76, 141, 255],
-        "text_primary": [230, 235, 245],
-        "text_secondary": [148, 163, 184],
-        "text_muted": [130, 147, 171],
-        "status_running": [52, 211, 153],
-        "status_attention": [251, 191, 36],
-        "status_stopped": [100, 116, 139],
-        "status_error": [248, 113, 113],
-        "context_warn": [251, 146, 60],
-        "accent_primary": [96, 165, 250],
-        "accent_primary_hover": [147, 197, 253],
-        "accent_text": [96, 165, 250],
-        "terminal_bg": [16, 19, 26],
-        "terminal_fg": [230, 235, 245],
-        "terminal_cursor": [122, 184, 255]
+        "canvas_bg": [
+          7,
+          9,
+          14
+        ],
+        "bg_window": [
+          11,
+          14,
+          20
+        ],
+        "bg_panel": [
+          17,
+          21,
+          31
+        ],
+        "bg_surface": [
+          24,
+          30,
+          44
+        ],
+        "bg_surface_active": [
+          34,
+          44,
+          66
+        ],
+        "bg_surface_hover": [
+          29,
+          37,
+          55
+        ],
+        "border_subtle": [
+          36,
+          45,
+          64
+        ],
+        "border_accent": [
+          76,
+          141,
+          255
+        ],
+        "text_primary": [
+          230,
+          235,
+          245
+        ],
+        "text_secondary": [
+          148,
+          163,
+          184
+        ],
+        "text_muted": [
+          130,
+          147,
+          171
+        ],
+        "status_running": [
+          52,
+          211,
+          153
+        ],
+        "status_attention": [
+          251,
+          191,
+          36
+        ],
+        "status_stopped": [
+          100,
+          116,
+          139
+        ],
+        "status_error": [
+          248,
+          113,
+          113
+        ],
+        "context_warn": [
+          251,
+          146,
+          60
+        ],
+        "accent_primary": [
+          96,
+          165,
+          250
+        ],
+        "accent_primary_hover": [
+          147,
+          197,
+          253
+        ],
+        "accent_text": [
+          96,
+          165,
+          250
+        ],
+        "helper_accent": [
+          167,
+          139,
+          250
+        ],
+        "helper_text": [
+          196,
+          181,
+          253
+        ],
+        "terminal_bg": [
+          16,
+          19,
+          26
+        ],
+        "terminal_fg": [
+          230,
+          235,
+          245
+        ],
+        "terminal_cursor": [
+          122,
+          184,
+          255
+        ]
       },
       "states": {
-        "idle": { "hex": "#8293AB", "rgb": [130, 147, 171] },
-        "thinking": { "hex": "#4C8DFF", "rgb": [76, 141, 255] },
-        "working": { "hex": "#FBBF24", "rgb": [251, 191, 36] },
-        "happy": { "hex": "#34D399", "rgb": [52, 211, 153] },
-        "alert": { "hex": "#F87171", "rgb": [248, 113, 113] },
-        "sleeping": { "hex": "#222C42", "rgb": [34, 44, 66] }
+        "idle": {
+          "hex": "#8293AB",
+          "rgb": [
+            130,
+            147,
+            171
+          ]
+        },
+        "thinking": {
+          "hex": "#4C8DFF",
+          "rgb": [
+            76,
+            141,
+            255
+          ]
+        },
+        "working": {
+          "hex": "#FBBF24",
+          "rgb": [
+            251,
+            191,
+            36
+          ]
+        },
+        "happy": {
+          "hex": "#34D399",
+          "rgb": [
+            52,
+            211,
+            153
+          ]
+        },
+        "alert": {
+          "hex": "#F87171",
+          "rgb": [
+            248,
+            113,
+            113
+          ]
+        },
+        "sleeping": {
+          "hex": "#222C42",
+          "rgb": [
+            34,
+            44,
+            66
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "theme_default",
         "ansi": [
-          "#1D1F21", "#CC6666", "#B5BD68", "#F0C674",
-          "#81A2BE", "#B294BB", "#8ABEB7", "#C5C8C6",
-          "#666666", "#D54E53", "#B9CA4A", "#E7C547",
-          "#7AA6DA", "#C397D8", "#70C0B1", "#EAEAEA"
+          "#1D1F21",
+          "#CC6666",
+          "#B5BD68",
+          "#F0C674",
+          "#81A2BE",
+          "#B294BB",
+          "#8ABEB7",
+          "#C5C8C6",
+          "#666666",
+          "#D54E53",
+          "#B9CA4A",
+          "#E7C547",
+          "#7AA6DA",
+          "#C397D8",
+          "#70C0B1",
+          "#EAEAEA"
         ]
       }
     },
@@ -151,6 +467,7 @@
       "appearance": "dark",
       "aliases": [],
       "colors": {
+        "canvas_bg": "#1D2129",
         "bg_window": "#242933",
         "bg_panel": "#2E3440",
         "bg_surface": "#3B4252",
@@ -169,48 +486,203 @@
         "accent_primary": "#88C0D0",
         "accent_primary_hover": "#9FD0DE",
         "accent_text": "#88C0D0",
+        "helper_accent": "#B48EAD",
+        "helper_text": "#D4B8CE",
         "terminal_bg": "#242933",
         "terminal_fg": "#ECEFF4",
         "terminal_cursor": "#88C0D0"
       },
       "rgb": {
-        "bg_window": [36, 41, 51],
-        "bg_panel": [46, 52, 64],
-        "bg_surface": [59, 66, 82],
-        "bg_surface_active": [67, 76, 94],
-        "bg_surface_hover": [76, 86, 106],
-        "border_subtle": [67, 76, 94],
-        "border_accent": [136, 192, 208],
-        "text_primary": [236, 239, 244],
-        "text_secondary": [216, 222, 233],
-        "text_muted": [165, 177, 199],
-        "status_running": [163, 190, 140],
-        "status_attention": [235, 203, 139],
-        "status_stopped": [143, 155, 179],
-        "status_error": [240, 157, 164],
-        "context_warn": [224, 148, 114],
-        "accent_primary": [136, 192, 208],
-        "accent_primary_hover": [159, 208, 222],
-        "accent_text": [136, 192, 208],
-        "terminal_bg": [36, 41, 51],
-        "terminal_fg": [236, 239, 244],
-        "terminal_cursor": [136, 192, 208]
+        "canvas_bg": [
+          29,
+          33,
+          41
+        ],
+        "bg_window": [
+          36,
+          41,
+          51
+        ],
+        "bg_panel": [
+          46,
+          52,
+          64
+        ],
+        "bg_surface": [
+          59,
+          66,
+          82
+        ],
+        "bg_surface_active": [
+          67,
+          76,
+          94
+        ],
+        "bg_surface_hover": [
+          76,
+          86,
+          106
+        ],
+        "border_subtle": [
+          67,
+          76,
+          94
+        ],
+        "border_accent": [
+          136,
+          192,
+          208
+        ],
+        "text_primary": [
+          236,
+          239,
+          244
+        ],
+        "text_secondary": [
+          216,
+          222,
+          233
+        ],
+        "text_muted": [
+          165,
+          177,
+          199
+        ],
+        "status_running": [
+          163,
+          190,
+          140
+        ],
+        "status_attention": [
+          235,
+          203,
+          139
+        ],
+        "status_stopped": [
+          143,
+          155,
+          179
+        ],
+        "status_error": [
+          240,
+          157,
+          164
+        ],
+        "context_warn": [
+          224,
+          148,
+          114
+        ],
+        "accent_primary": [
+          136,
+          192,
+          208
+        ],
+        "accent_primary_hover": [
+          159,
+          208,
+          222
+        ],
+        "accent_text": [
+          136,
+          192,
+          208
+        ],
+        "helper_accent": [
+          180,
+          142,
+          173
+        ],
+        "helper_text": [
+          212,
+          184,
+          206
+        ],
+        "terminal_bg": [
+          36,
+          41,
+          51
+        ],
+        "terminal_fg": [
+          236,
+          239,
+          244
+        ],
+        "terminal_cursor": [
+          136,
+          192,
+          208
+        ]
       },
       "states": {
-        "idle": { "hex": "#A5B1C7", "rgb": [165, 177, 199] },
-        "thinking": { "hex": "#88C0D0", "rgb": [136, 192, 208] },
-        "working": { "hex": "#EBCB8B", "rgb": [235, 203, 139] },
-        "happy": { "hex": "#A3BE8C", "rgb": [163, 190, 140] },
-        "alert": { "hex": "#F09DA4", "rgb": [240, 157, 164] },
-        "sleeping": { "hex": "#434C5E", "rgb": [67, 76, 94] }
+        "idle": {
+          "hex": "#A5B1C7",
+          "rgb": [
+            165,
+            177,
+            199
+          ]
+        },
+        "thinking": {
+          "hex": "#88C0D0",
+          "rgb": [
+            136,
+            192,
+            208
+          ]
+        },
+        "working": {
+          "hex": "#EBCB8B",
+          "rgb": [
+            235,
+            203,
+            139
+          ]
+        },
+        "happy": {
+          "hex": "#A3BE8C",
+          "rgb": [
+            163,
+            190,
+            140
+          ]
+        },
+        "alert": {
+          "hex": "#F09DA4",
+          "rgb": [
+            240,
+            157,
+            164
+          ]
+        },
+        "sleeping": {
+          "hex": "#434C5E",
+          "rgb": [
+            67,
+            76,
+            94
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "nord",
         "ansi": [
-          "#3B4252", "#BF616A", "#A3BE8C", "#EBCB8B",
-          "#81A1C1", "#B48EAD", "#88C0D0", "#E5E9F0",
-          "#4C566A", "#BF616A", "#A3BE8C", "#EBCB8B",
-          "#81A1C1", "#B48EAD", "#8FBCBB", "#ECEFF4"
+          "#3B4252",
+          "#BF616A",
+          "#A3BE8C",
+          "#EBCB8B",
+          "#81A1C1",
+          "#B48EAD",
+          "#88C0D0",
+          "#E5E9F0",
+          "#4C566A",
+          "#BF616A",
+          "#A3BE8C",
+          "#EBCB8B",
+          "#81A1C1",
+          "#B48EAD",
+          "#8FBCBB",
+          "#ECEFF4"
         ]
       }
     },
@@ -218,8 +690,12 @@
       "id": "gruvbox",
       "label": "Gruvbox",
       "appearance": "dark",
-      "aliases": ["gruvbox-dark", "gruvbox_dark"],
+      "aliases": [
+        "gruvbox-dark",
+        "gruvbox_dark"
+      ],
       "colors": {
+        "canvas_bg": "#141617",
         "bg_window": "#1D2021",
         "bg_panel": "#282828",
         "bg_surface": "#32302F",
@@ -238,48 +714,203 @@
         "accent_primary": "#FABD2F",
         "accent_primary_hover": "#FCD162",
         "accent_text": "#FABD2F",
+        "helper_accent": "#D3869B",
+        "helper_text": "#E5AEC0",
         "terminal_bg": "#1D2021",
         "terminal_fg": "#EBDBB2",
         "terminal_cursor": "#FABD2F"
       },
       "rgb": {
-        "bg_window": [29, 32, 33],
-        "bg_panel": [40, 40, 40],
-        "bg_surface": [50, 48, 47],
-        "bg_surface_active": [60, 56, 54],
-        "bg_surface_hover": [80, 73, 69],
-        "border_subtle": [80, 73, 69],
-        "border_accent": [250, 189, 47],
-        "text_primary": [235, 219, 178],
-        "text_secondary": [213, 196, 161],
-        "text_muted": [178, 163, 142],
-        "status_running": [184, 187, 38],
-        "status_attention": [250, 189, 47],
-        "status_stopped": [146, 131, 116],
-        "status_error": [252, 122, 105],
-        "context_warn": [254, 128, 25],
-        "accent_primary": [250, 189, 47],
-        "accent_primary_hover": [252, 209, 98],
-        "accent_text": [250, 189, 47],
-        "terminal_bg": [29, 32, 33],
-        "terminal_fg": [235, 219, 178],
-        "terminal_cursor": [250, 189, 47]
+        "canvas_bg": [
+          20,
+          22,
+          23
+        ],
+        "bg_window": [
+          29,
+          32,
+          33
+        ],
+        "bg_panel": [
+          40,
+          40,
+          40
+        ],
+        "bg_surface": [
+          50,
+          48,
+          47
+        ],
+        "bg_surface_active": [
+          60,
+          56,
+          54
+        ],
+        "bg_surface_hover": [
+          80,
+          73,
+          69
+        ],
+        "border_subtle": [
+          80,
+          73,
+          69
+        ],
+        "border_accent": [
+          250,
+          189,
+          47
+        ],
+        "text_primary": [
+          235,
+          219,
+          178
+        ],
+        "text_secondary": [
+          213,
+          196,
+          161
+        ],
+        "text_muted": [
+          178,
+          163,
+          142
+        ],
+        "status_running": [
+          184,
+          187,
+          38
+        ],
+        "status_attention": [
+          250,
+          189,
+          47
+        ],
+        "status_stopped": [
+          146,
+          131,
+          116
+        ],
+        "status_error": [
+          252,
+          122,
+          105
+        ],
+        "context_warn": [
+          254,
+          128,
+          25
+        ],
+        "accent_primary": [
+          250,
+          189,
+          47
+        ],
+        "accent_primary_hover": [
+          252,
+          209,
+          98
+        ],
+        "accent_text": [
+          250,
+          189,
+          47
+        ],
+        "helper_accent": [
+          211,
+          134,
+          155
+        ],
+        "helper_text": [
+          229,
+          174,
+          192
+        ],
+        "terminal_bg": [
+          29,
+          32,
+          33
+        ],
+        "terminal_fg": [
+          235,
+          219,
+          178
+        ],
+        "terminal_cursor": [
+          250,
+          189,
+          47
+        ]
       },
       "states": {
-        "idle": { "hex": "#B2A38E", "rgb": [178, 163, 142] },
-        "thinking": { "hex": "#8EC07C", "rgb": [142, 192, 124] },
-        "working": { "hex": "#FABD2F", "rgb": [250, 189, 47] },
-        "happy": { "hex": "#B8BB26", "rgb": [184, 187, 38] },
-        "alert": { "hex": "#FC7A69", "rgb": [252, 122, 105] },
-        "sleeping": { "hex": "#504945", "rgb": [80, 73, 69] }
+        "idle": {
+          "hex": "#B2A38E",
+          "rgb": [
+            178,
+            163,
+            142
+          ]
+        },
+        "thinking": {
+          "hex": "#8EC07C",
+          "rgb": [
+            142,
+            192,
+            124
+          ]
+        },
+        "working": {
+          "hex": "#FABD2F",
+          "rgb": [
+            250,
+            189,
+            47
+          ]
+        },
+        "happy": {
+          "hex": "#B8BB26",
+          "rgb": [
+            184,
+            187,
+            38
+          ]
+        },
+        "alert": {
+          "hex": "#FC7A69",
+          "rgb": [
+            252,
+            122,
+            105
+          ]
+        },
+        "sleeping": {
+          "hex": "#504945",
+          "rgb": [
+            80,
+            73,
+            69
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "gruvbox_dark",
         "ansi": [
-          "#282828", "#CC241D", "#98971A", "#D79921",
-          "#458588", "#B16286", "#689D6A", "#A89984",
-          "#928374", "#FB4934", "#B8BB26", "#FABD2F",
-          "#83A598", "#D3869B", "#8EC07C", "#EBDBB2"
+          "#282828",
+          "#CC241D",
+          "#98971A",
+          "#D79921",
+          "#458588",
+          "#B16286",
+          "#689D6A",
+          "#A89984",
+          "#928374",
+          "#FB4934",
+          "#B8BB26",
+          "#FABD2F",
+          "#83A598",
+          "#D3869B",
+          "#8EC07C",
+          "#EBDBB2"
         ]
       }
     },
@@ -287,8 +918,12 @@
       "id": "catppuccin",
       "label": "Catppuccin",
       "appearance": "dark",
-      "aliases": ["catppuccin-mocha", "catppuccin_mocha"],
+      "aliases": [
+        "catppuccin-mocha",
+        "catppuccin_mocha"
+      ],
       "colors": {
+        "canvas_bg": "#0B0B12",
         "bg_window": "#11111B",
         "bg_panel": "#181825",
         "bg_surface": "#1E1E2E",
@@ -307,48 +942,203 @@
         "accent_primary": "#89B4FA",
         "accent_primary_hover": "#A6C8FC",
         "accent_text": "#89B4FA",
+        "helper_accent": "#CBA6F7",
+        "helper_text": "#DEC2FA",
         "terminal_bg": "#11111B",
         "terminal_fg": "#CDD6F4",
         "terminal_cursor": "#89B4FA"
       },
       "rgb": {
-        "bg_window": [17, 17, 27],
-        "bg_panel": [24, 24, 37],
-        "bg_surface": [30, 30, 46],
-        "bg_surface_active": [49, 50, 68],
-        "bg_surface_hover": [69, 71, 90],
-        "border_subtle": [49, 50, 68],
-        "border_accent": [137, 180, 250],
-        "text_primary": [205, 214, 244],
-        "text_secondary": [186, 194, 222],
-        "text_muted": [147, 153, 178],
-        "status_running": [166, 227, 161],
-        "status_attention": [249, 226, 175],
-        "status_stopped": [127, 132, 156],
-        "status_error": [243, 139, 168],
-        "context_warn": [250, 179, 135],
-        "accent_primary": [137, 180, 250],
-        "accent_primary_hover": [166, 200, 252],
-        "accent_text": [137, 180, 250],
-        "terminal_bg": [17, 17, 27],
-        "terminal_fg": [205, 214, 244],
-        "terminal_cursor": [137, 180, 250]
+        "canvas_bg": [
+          11,
+          11,
+          18
+        ],
+        "bg_window": [
+          17,
+          17,
+          27
+        ],
+        "bg_panel": [
+          24,
+          24,
+          37
+        ],
+        "bg_surface": [
+          30,
+          30,
+          46
+        ],
+        "bg_surface_active": [
+          49,
+          50,
+          68
+        ],
+        "bg_surface_hover": [
+          69,
+          71,
+          90
+        ],
+        "border_subtle": [
+          49,
+          50,
+          68
+        ],
+        "border_accent": [
+          137,
+          180,
+          250
+        ],
+        "text_primary": [
+          205,
+          214,
+          244
+        ],
+        "text_secondary": [
+          186,
+          194,
+          222
+        ],
+        "text_muted": [
+          147,
+          153,
+          178
+        ],
+        "status_running": [
+          166,
+          227,
+          161
+        ],
+        "status_attention": [
+          249,
+          226,
+          175
+        ],
+        "status_stopped": [
+          127,
+          132,
+          156
+        ],
+        "status_error": [
+          243,
+          139,
+          168
+        ],
+        "context_warn": [
+          250,
+          179,
+          135
+        ],
+        "accent_primary": [
+          137,
+          180,
+          250
+        ],
+        "accent_primary_hover": [
+          166,
+          200,
+          252
+        ],
+        "accent_text": [
+          137,
+          180,
+          250
+        ],
+        "helper_accent": [
+          203,
+          166,
+          247
+        ],
+        "helper_text": [
+          222,
+          194,
+          250
+        ],
+        "terminal_bg": [
+          17,
+          17,
+          27
+        ],
+        "terminal_fg": [
+          205,
+          214,
+          244
+        ],
+        "terminal_cursor": [
+          137,
+          180,
+          250
+        ]
       },
       "states": {
-        "idle": { "hex": "#9399B2", "rgb": [147, 153, 178] },
-        "thinking": { "hex": "#94E2D5", "rgb": [148, 226, 213] },
-        "working": { "hex": "#F9E2AF", "rgb": [249, 226, 175] },
-        "happy": { "hex": "#A6E3A1", "rgb": [166, 227, 161] },
-        "alert": { "hex": "#F38BA8", "rgb": [243, 139, 168] },
-        "sleeping": { "hex": "#313244", "rgb": [49, 50, 68] }
+        "idle": {
+          "hex": "#9399B2",
+          "rgb": [
+            147,
+            153,
+            178
+          ]
+        },
+        "thinking": {
+          "hex": "#94E2D5",
+          "rgb": [
+            148,
+            226,
+            213
+          ]
+        },
+        "working": {
+          "hex": "#F9E2AF",
+          "rgb": [
+            249,
+            226,
+            175
+          ]
+        },
+        "happy": {
+          "hex": "#A6E3A1",
+          "rgb": [
+            166,
+            227,
+            161
+          ]
+        },
+        "alert": {
+          "hex": "#F38BA8",
+          "rgb": [
+            243,
+            139,
+            168
+          ]
+        },
+        "sleeping": {
+          "hex": "#313244",
+          "rgb": [
+            49,
+            50,
+            68
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "catppuccin_mocha",
         "ansi": [
-          "#45475A", "#F38BA8", "#A6E3A1", "#F9E2AF",
-          "#89B4FA", "#F5C2E7", "#94E2D5", "#A6ADC8",
-          "#585B70", "#F37799", "#89D88B", "#EBD391",
-          "#74A8FC", "#F2AEDE", "#6BD7CA", "#BAC2DE"
+          "#45475A",
+          "#F38BA8",
+          "#A6E3A1",
+          "#F9E2AF",
+          "#89B4FA",
+          "#F5C2E7",
+          "#94E2D5",
+          "#A6ADC8",
+          "#585B70",
+          "#F37799",
+          "#89D88B",
+          "#EBD391",
+          "#74A8FC",
+          "#F2AEDE",
+          "#6BD7CA",
+          "#BAC2DE"
         ]
       }
     },
@@ -356,8 +1146,11 @@
       "id": "tokyo_night",
       "label": "Tokyo Night",
       "appearance": "dark",
-      "aliases": ["tokyo-night"],
+      "aliases": [
+        "tokyo-night"
+      ],
       "colors": {
+        "canvas_bg": "#101017",
         "bg_window": "#16161E",
         "bg_panel": "#1A1B26",
         "bg_surface": "#24283B",
@@ -376,48 +1169,203 @@
         "accent_primary": "#7AA2F7",
         "accent_primary_hover": "#9AB9FA",
         "accent_text": "#7AA2F7",
+        "helper_accent": "#BB9AF7",
+        "helper_text": "#D2BCFA",
         "terminal_bg": "#16161E",
         "terminal_fg": "#C0CAF5",
         "terminal_cursor": "#7AA2F7"
       },
       "rgb": {
-        "bg_window": [22, 22, 30],
-        "bg_panel": [26, 27, 38],
-        "bg_surface": [36, 40, 59],
-        "bg_surface_active": [47, 53, 73],
-        "bg_surface_hover": [41, 46, 66],
-        "border_subtle": [51, 58, 82],
-        "border_accent": [122, 162, 247],
-        "text_primary": [192, 202, 245],
-        "text_secondary": [154, 165, 206],
-        "text_muted": [139, 149, 186],
-        "status_running": [158, 206, 106],
-        "status_attention": [224, 175, 104],
-        "status_stopped": [107, 116, 153],
-        "status_error": [247, 118, 142],
-        "context_warn": [255, 158, 100],
-        "accent_primary": [122, 162, 247],
-        "accent_primary_hover": [154, 185, 250],
-        "accent_text": [122, 162, 247],
-        "terminal_bg": [22, 22, 30],
-        "terminal_fg": [192, 202, 245],
-        "terminal_cursor": [122, 162, 247]
+        "canvas_bg": [
+          16,
+          16,
+          23
+        ],
+        "bg_window": [
+          22,
+          22,
+          30
+        ],
+        "bg_panel": [
+          26,
+          27,
+          38
+        ],
+        "bg_surface": [
+          36,
+          40,
+          59
+        ],
+        "bg_surface_active": [
+          47,
+          53,
+          73
+        ],
+        "bg_surface_hover": [
+          41,
+          46,
+          66
+        ],
+        "border_subtle": [
+          51,
+          58,
+          82
+        ],
+        "border_accent": [
+          122,
+          162,
+          247
+        ],
+        "text_primary": [
+          192,
+          202,
+          245
+        ],
+        "text_secondary": [
+          154,
+          165,
+          206
+        ],
+        "text_muted": [
+          139,
+          149,
+          186
+        ],
+        "status_running": [
+          158,
+          206,
+          106
+        ],
+        "status_attention": [
+          224,
+          175,
+          104
+        ],
+        "status_stopped": [
+          107,
+          116,
+          153
+        ],
+        "status_error": [
+          247,
+          118,
+          142
+        ],
+        "context_warn": [
+          255,
+          158,
+          100
+        ],
+        "accent_primary": [
+          122,
+          162,
+          247
+        ],
+        "accent_primary_hover": [
+          154,
+          185,
+          250
+        ],
+        "accent_text": [
+          122,
+          162,
+          247
+        ],
+        "helper_accent": [
+          187,
+          154,
+          247
+        ],
+        "helper_text": [
+          210,
+          188,
+          250
+        ],
+        "terminal_bg": [
+          22,
+          22,
+          30
+        ],
+        "terminal_fg": [
+          192,
+          202,
+          245
+        ],
+        "terminal_cursor": [
+          122,
+          162,
+          247
+        ]
       },
       "states": {
-        "idle": { "hex": "#8B95BA", "rgb": [139, 149, 186] },
-        "thinking": { "hex": "#7DCFFF", "rgb": [125, 207, 255] },
-        "working": { "hex": "#E0AF68", "rgb": [224, 175, 104] },
-        "happy": { "hex": "#9ECE6A", "rgb": [158, 206, 106] },
-        "alert": { "hex": "#F7768E", "rgb": [247, 118, 142] },
-        "sleeping": { "hex": "#2F3549", "rgb": [47, 53, 73] }
+        "idle": {
+          "hex": "#8B95BA",
+          "rgb": [
+            139,
+            149,
+            186
+          ]
+        },
+        "thinking": {
+          "hex": "#7DCFFF",
+          "rgb": [
+            125,
+            207,
+            255
+          ]
+        },
+        "working": {
+          "hex": "#E0AF68",
+          "rgb": [
+            224,
+            175,
+            104
+          ]
+        },
+        "happy": {
+          "hex": "#9ECE6A",
+          "rgb": [
+            158,
+            206,
+            106
+          ]
+        },
+        "alert": {
+          "hex": "#F7768E",
+          "rgb": [
+            247,
+            118,
+            142
+          ]
+        },
+        "sleeping": {
+          "hex": "#2F3549",
+          "rgb": [
+            47,
+            53,
+            73
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "tokyo_night",
         "ansi": [
-          "#15161E", "#F7768E", "#9ECE6A", "#E0AF68",
-          "#7AA2F7", "#BB9AF7", "#7DCFFF", "#A9B1D6",
-          "#414868", "#F7768E", "#9ECE6A", "#E0AF68",
-          "#7AA2F7", "#BB9AF7", "#7DCFFF", "#C0CAF5"
+          "#15161E",
+          "#F7768E",
+          "#9ECE6A",
+          "#E0AF68",
+          "#7AA2F7",
+          "#BB9AF7",
+          "#7DCFFF",
+          "#A9B1D6",
+          "#414868",
+          "#F7768E",
+          "#9ECE6A",
+          "#E0AF68",
+          "#7AA2F7",
+          "#BB9AF7",
+          "#7DCFFF",
+          "#C0CAF5"
         ]
       }
     },
@@ -425,8 +1373,13 @@
       "id": "monochrome_dark",
       "label": "Monochrome Dark",
       "appearance": "dark",
-      "aliases": ["monochrome-dark", "mono-dark", "mono_dark"],
+      "aliases": [
+        "monochrome-dark",
+        "mono-dark",
+        "mono_dark"
+      ],
       "colors": {
+        "canvas_bg": "#050505",
         "bg_window": "#0A0A0A",
         "bg_panel": "#121212",
         "bg_surface": "#1C1C1C",
@@ -445,48 +1398,203 @@
         "accent_primary": "#E5E5E5",
         "accent_primary_hover": "#FFFFFF",
         "accent_text": "#E5E5E5",
+        "helper_accent": "#B3B3B3",
+        "helper_text": "#D4D4D4",
         "terminal_bg": "#0A0A0A",
         "terminal_fg": "#F2F2F2",
         "terminal_cursor": "#FFFFFF"
       },
       "rgb": {
-        "bg_window": [10, 10, 10],
-        "bg_panel": [18, 18, 18],
-        "bg_surface": [28, 28, 28],
-        "bg_surface_active": [42, 42, 42],
-        "bg_surface_hover": [36, 36, 36],
-        "border_subtle": [46, 46, 46],
-        "border_accent": [229, 229, 229],
-        "text_primary": [245, 245, 245],
-        "text_secondary": [179, 179, 179],
-        "text_muted": [142, 142, 142],
-        "status_running": [212, 212, 212],
-        "status_attention": [251, 191, 36],
-        "status_stopped": [115, 115, 115],
-        "status_error": [248, 113, 113],
-        "context_warn": [251, 146, 60],
-        "accent_primary": [229, 229, 229],
-        "accent_primary_hover": [255, 255, 255],
-        "accent_text": [229, 229, 229],
-        "terminal_bg": [10, 10, 10],
-        "terminal_fg": [242, 242, 242],
-        "terminal_cursor": [255, 255, 255]
+        "canvas_bg": [
+          5,
+          5,
+          5
+        ],
+        "bg_window": [
+          10,
+          10,
+          10
+        ],
+        "bg_panel": [
+          18,
+          18,
+          18
+        ],
+        "bg_surface": [
+          28,
+          28,
+          28
+        ],
+        "bg_surface_active": [
+          42,
+          42,
+          42
+        ],
+        "bg_surface_hover": [
+          36,
+          36,
+          36
+        ],
+        "border_subtle": [
+          46,
+          46,
+          46
+        ],
+        "border_accent": [
+          229,
+          229,
+          229
+        ],
+        "text_primary": [
+          245,
+          245,
+          245
+        ],
+        "text_secondary": [
+          179,
+          179,
+          179
+        ],
+        "text_muted": [
+          142,
+          142,
+          142
+        ],
+        "status_running": [
+          212,
+          212,
+          212
+        ],
+        "status_attention": [
+          251,
+          191,
+          36
+        ],
+        "status_stopped": [
+          115,
+          115,
+          115
+        ],
+        "status_error": [
+          248,
+          113,
+          113
+        ],
+        "context_warn": [
+          251,
+          146,
+          60
+        ],
+        "accent_primary": [
+          229,
+          229,
+          229
+        ],
+        "accent_primary_hover": [
+          255,
+          255,
+          255
+        ],
+        "accent_text": [
+          229,
+          229,
+          229
+        ],
+        "helper_accent": [
+          179,
+          179,
+          179
+        ],
+        "helper_text": [
+          212,
+          212,
+          212
+        ],
+        "terminal_bg": [
+          10,
+          10,
+          10
+        ],
+        "terminal_fg": [
+          242,
+          242,
+          242
+        ],
+        "terminal_cursor": [
+          255,
+          255,
+          255
+        ]
       },
       "states": {
-        "idle": { "hex": "#8E8E8E", "rgb": [142, 142, 142] },
-        "thinking": { "hex": "#E5E5E5", "rgb": [229, 229, 229] },
-        "working": { "hex": "#FBBF24", "rgb": [251, 191, 36] },
-        "happy": { "hex": "#D4D4D4", "rgb": [212, 212, 212] },
-        "alert": { "hex": "#F87171", "rgb": [248, 113, 113] },
-        "sleeping": { "hex": "#2A2A2A", "rgb": [42, 42, 42] }
+        "idle": {
+          "hex": "#8E8E8E",
+          "rgb": [
+            142,
+            142,
+            142
+          ]
+        },
+        "thinking": {
+          "hex": "#E5E5E5",
+          "rgb": [
+            229,
+            229,
+            229
+          ]
+        },
+        "working": {
+          "hex": "#FBBF24",
+          "rgb": [
+            251,
+            191,
+            36
+          ]
+        },
+        "happy": {
+          "hex": "#D4D4D4",
+          "rgb": [
+            212,
+            212,
+            212
+          ]
+        },
+        "alert": {
+          "hex": "#F87171",
+          "rgb": [
+            248,
+            113,
+            113
+          ]
+        },
+        "sleeping": {
+          "hex": "#2A2A2A",
+          "rgb": [
+            42,
+            42,
+            42
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "theme_default",
         "ansi": [
-          "#1D1F21", "#CC6666", "#B5BD68", "#F0C674",
-          "#81A2BE", "#B294BB", "#8ABEB7", "#C5C8C6",
-          "#666666", "#D54E53", "#B9CA4A", "#E7C547",
-          "#7AA6DA", "#C397D8", "#70C0B1", "#EAEAEA"
+          "#1D1F21",
+          "#CC6666",
+          "#B5BD68",
+          "#F0C674",
+          "#81A2BE",
+          "#B294BB",
+          "#8ABEB7",
+          "#C5C8C6",
+          "#666666",
+          "#D54E53",
+          "#B9CA4A",
+          "#E7C547",
+          "#7AA6DA",
+          "#C397D8",
+          "#70C0B1",
+          "#EAEAEA"
         ]
       }
     },
@@ -494,8 +1602,12 @@
       "id": "slate_light",
       "label": "Slate Light",
       "appearance": "light",
-      "aliases": ["slate-light", "light"],
+      "aliases": [
+        "slate-light",
+        "light"
+      ],
       "colors": {
+        "canvas_bg": "#E2E8F0",
         "bg_window": "#F8FAFC",
         "bg_panel": "#F1F5F9",
         "bg_surface": "#FFFFFF",
@@ -514,48 +1626,203 @@
         "accent_primary": "#2563EB",
         "accent_primary_hover": "#1D4ED8",
         "accent_text": "#1D4ED8",
+        "helper_accent": "#7C3AED",
+        "helper_text": "#5B21B6",
         "terminal_bg": "#FFFFFF",
         "terminal_fg": "#0F172A",
         "terminal_cursor": "#2563EB"
       },
       "rgb": {
-        "bg_window": [248, 250, 252],
-        "bg_panel": [241, 245, 249],
-        "bg_surface": [255, 255, 255],
-        "bg_surface_active": [226, 232, 240],
-        "bg_surface_hover": [219, 228, 239],
-        "border_subtle": [203, 213, 225],
-        "border_accent": [37, 99, 235],
-        "text_primary": [15, 23, 42],
-        "text_secondary": [51, 65, 85],
-        "text_muted": [71, 85, 105],
-        "status_running": [6, 95, 70],
-        "status_attention": [146, 64, 14],
-        "status_stopped": [71, 85, 105],
-        "status_error": [185, 28, 28],
-        "context_warn": [194, 65, 12],
-        "accent_primary": [37, 99, 235],
-        "accent_primary_hover": [29, 78, 216],
-        "accent_text": [29, 78, 216],
-        "terminal_bg": [255, 255, 255],
-        "terminal_fg": [15, 23, 42],
-        "terminal_cursor": [37, 99, 235]
+        "canvas_bg": [
+          226,
+          232,
+          240
+        ],
+        "bg_window": [
+          248,
+          250,
+          252
+        ],
+        "bg_panel": [
+          241,
+          245,
+          249
+        ],
+        "bg_surface": [
+          255,
+          255,
+          255
+        ],
+        "bg_surface_active": [
+          226,
+          232,
+          240
+        ],
+        "bg_surface_hover": [
+          219,
+          228,
+          239
+        ],
+        "border_subtle": [
+          203,
+          213,
+          225
+        ],
+        "border_accent": [
+          37,
+          99,
+          235
+        ],
+        "text_primary": [
+          15,
+          23,
+          42
+        ],
+        "text_secondary": [
+          51,
+          65,
+          85
+        ],
+        "text_muted": [
+          71,
+          85,
+          105
+        ],
+        "status_running": [
+          6,
+          95,
+          70
+        ],
+        "status_attention": [
+          146,
+          64,
+          14
+        ],
+        "status_stopped": [
+          71,
+          85,
+          105
+        ],
+        "status_error": [
+          185,
+          28,
+          28
+        ],
+        "context_warn": [
+          194,
+          65,
+          12
+        ],
+        "accent_primary": [
+          37,
+          99,
+          235
+        ],
+        "accent_primary_hover": [
+          29,
+          78,
+          216
+        ],
+        "accent_text": [
+          29,
+          78,
+          216
+        ],
+        "helper_accent": [
+          124,
+          58,
+          237
+        ],
+        "helper_text": [
+          91,
+          33,
+          182
+        ],
+        "terminal_bg": [
+          255,
+          255,
+          255
+        ],
+        "terminal_fg": [
+          15,
+          23,
+          42
+        ],
+        "terminal_cursor": [
+          37,
+          99,
+          235
+        ]
       },
       "states": {
-        "idle": { "hex": "#475569", "rgb": [71, 85, 105] },
-        "thinking": { "hex": "#1D4ED8", "rgb": [29, 78, 216] },
-        "working": { "hex": "#92400E", "rgb": [146, 64, 14] },
-        "happy": { "hex": "#065F46", "rgb": [6, 95, 70] },
-        "alert": { "hex": "#B91C1C", "rgb": [185, 28, 28] },
-        "sleeping": { "hex": "#CBD5E1", "rgb": [203, 213, 225] }
+        "idle": {
+          "hex": "#475569",
+          "rgb": [
+            71,
+            85,
+            105
+          ]
+        },
+        "thinking": {
+          "hex": "#1D4ED8",
+          "rgb": [
+            29,
+            78,
+            216
+          ]
+        },
+        "working": {
+          "hex": "#92400E",
+          "rgb": [
+            146,
+            64,
+            14
+          ]
+        },
+        "happy": {
+          "hex": "#065F46",
+          "rgb": [
+            6,
+            95,
+            70
+          ]
+        },
+        "alert": {
+          "hex": "#B91C1C",
+          "rgb": [
+            185,
+            28,
+            28
+          ]
+        },
+        "sleeping": {
+          "hex": "#CBD5E1",
+          "rgb": [
+            203,
+            213,
+            225
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "theme_default",
         "ansi": [
-          "#1D1F21", "#CC6666", "#B5BD68", "#F0C674",
-          "#81A2BE", "#B294BB", "#8ABEB7", "#C5C8C6",
-          "#666666", "#D54E53", "#B9CA4A", "#E7C547",
-          "#7AA6DA", "#C397D8", "#70C0B1", "#EAEAEA"
+          "#1D1F21",
+          "#CC6666",
+          "#B5BD68",
+          "#F0C674",
+          "#81A2BE",
+          "#B294BB",
+          "#8ABEB7",
+          "#C5C8C6",
+          "#666666",
+          "#D54E53",
+          "#B9CA4A",
+          "#E7C547",
+          "#7AA6DA",
+          "#C397D8",
+          "#70C0B1",
+          "#EAEAEA"
         ]
       }
     },
@@ -563,8 +1830,13 @@
       "id": "monochrome_light",
       "label": "Monochrome Light",
       "appearance": "light",
-      "aliases": ["monochrome-light", "mono-light", "mono_light"],
+      "aliases": [
+        "monochrome-light",
+        "mono-light",
+        "mono_light"
+      ],
       "colors": {
+        "canvas_bg": "#E5E5E5",
         "bg_window": "#FAFAFA",
         "bg_panel": "#F2F2F2",
         "bg_surface": "#FFFFFF",
@@ -583,50 +1855,231 @@
         "accent_primary": "#171717",
         "accent_primary_hover": "#2E2E2E",
         "accent_text": "#171717",
+        "helper_accent": "#404040",
+        "helper_text": "#262626",
         "terminal_bg": "#FAFAFA",
         "terminal_fg": "#111111",
         "terminal_cursor": "#171717"
       },
       "rgb": {
-        "bg_window": [250, 250, 250],
-        "bg_panel": [242, 242, 242],
-        "bg_surface": [255, 255, 255],
-        "bg_surface_active": [229, 229, 229],
-        "bg_surface_hover": [235, 235, 235],
-        "border_subtle": [212, 212, 212],
-        "border_accent": [23, 23, 23],
-        "text_primary": [17, 17, 17],
-        "text_secondary": [64, 64, 64],
-        "text_muted": [82, 82, 82],
-        "status_running": [38, 38, 38],
-        "status_attention": [146, 64, 14],
-        "status_stopped": [82, 82, 82],
-        "status_error": [185, 28, 28],
-        "context_warn": [194, 65, 12],
-        "accent_primary": [23, 23, 23],
-        "accent_primary_hover": [46, 46, 46],
-        "accent_text": [23, 23, 23],
-        "terminal_bg": [250, 250, 250],
-        "terminal_fg": [17, 17, 17],
-        "terminal_cursor": [23, 23, 23]
+        "canvas_bg": [
+          229,
+          229,
+          229
+        ],
+        "bg_window": [
+          250,
+          250,
+          250
+        ],
+        "bg_panel": [
+          242,
+          242,
+          242
+        ],
+        "bg_surface": [
+          255,
+          255,
+          255
+        ],
+        "bg_surface_active": [
+          229,
+          229,
+          229
+        ],
+        "bg_surface_hover": [
+          235,
+          235,
+          235
+        ],
+        "border_subtle": [
+          212,
+          212,
+          212
+        ],
+        "border_accent": [
+          23,
+          23,
+          23
+        ],
+        "text_primary": [
+          17,
+          17,
+          17
+        ],
+        "text_secondary": [
+          64,
+          64,
+          64
+        ],
+        "text_muted": [
+          82,
+          82,
+          82
+        ],
+        "status_running": [
+          38,
+          38,
+          38
+        ],
+        "status_attention": [
+          146,
+          64,
+          14
+        ],
+        "status_stopped": [
+          82,
+          82,
+          82
+        ],
+        "status_error": [
+          185,
+          28,
+          28
+        ],
+        "context_warn": [
+          194,
+          65,
+          12
+        ],
+        "accent_primary": [
+          23,
+          23,
+          23
+        ],
+        "accent_primary_hover": [
+          46,
+          46,
+          46
+        ],
+        "accent_text": [
+          23,
+          23,
+          23
+        ],
+        "helper_accent": [
+          64,
+          64,
+          64
+        ],
+        "helper_text": [
+          38,
+          38,
+          38
+        ],
+        "terminal_bg": [
+          250,
+          250,
+          250
+        ],
+        "terminal_fg": [
+          17,
+          17,
+          17
+        ],
+        "terminal_cursor": [
+          23,
+          23,
+          23
+        ]
       },
       "states": {
-        "idle": { "hex": "#525252", "rgb": [82, 82, 82] },
-        "thinking": { "hex": "#171717", "rgb": [23, 23, 23] },
-        "working": { "hex": "#92400E", "rgb": [146, 64, 14] },
-        "happy": { "hex": "#262626", "rgb": [38, 38, 38] },
-        "alert": { "hex": "#B91C1C", "rgb": [185, 28, 28] },
-        "sleeping": { "hex": "#D4D4D4", "rgb": [212, 212, 212] }
+        "idle": {
+          "hex": "#525252",
+          "rgb": [
+            82,
+            82,
+            82
+          ]
+        },
+        "thinking": {
+          "hex": "#171717",
+          "rgb": [
+            23,
+            23,
+            23
+          ]
+        },
+        "working": {
+          "hex": "#92400E",
+          "rgb": [
+            146,
+            64,
+            14
+          ]
+        },
+        "happy": {
+          "hex": "#262626",
+          "rgb": [
+            38,
+            38,
+            38
+          ]
+        },
+        "alert": {
+          "hex": "#B91C1C",
+          "rgb": [
+            185,
+            28,
+            28
+          ]
+        },
+        "sleeping": {
+          "hex": "#D4D4D4",
+          "rgb": [
+            212,
+            212,
+            212
+          ]
+        }
       },
       "terminal": {
         "ansiPreset": "theme_default",
         "ansi": [
-          "#1D1F21", "#CC6666", "#B5BD68", "#F0C674",
-          "#81A2BE", "#B294BB", "#8ABEB7", "#C5C8C6",
-          "#666666", "#D54E53", "#B9CA4A", "#E7C547",
-          "#7AA6DA", "#C397D8", "#70C0B1", "#EAEAEA"
+          "#1D1F21",
+          "#CC6666",
+          "#B5BD68",
+          "#F0C674",
+          "#81A2BE",
+          "#B294BB",
+          "#8ABEB7",
+          "#C5C8C6",
+          "#666666",
+          "#D54E53",
+          "#B9CA4A",
+          "#E7C547",
+          "#7AA6DA",
+          "#C397D8",
+          "#70C0B1",
+          "#EAEAEA"
         ]
       }
     }
+  ],
+  "buddySlotMap": {
+    "owo_bot": "accent_primary",
+    "neko": "accent_primary",
+    "hoot": "border_accent",
+    "bolt": "status_attention",
+    "byte": "border_accent",
+    "clack": "text_muted",
+    "cloud": "border_accent",
+    "hex": "helper_accent",
+    "moth": "helper_accent",
+    "pincer": "status_error",
+    "pip": "status_running",
+    "shell": "text_muted",
+    "spark": "status_attention",
+    "sprout": "status_running",
+    "squid": "helper_accent",
+    "wisp": "status_running"
+  },
+  "ambientPresets": [
+    "harmonic_ribbons",
+    "topographic_isolines",
+    "constellation_telemetry",
+    "voice_oscilloscope",
+    "architectural_horizon",
+    "watchmaker_orbital_arcs"
   ]
 }

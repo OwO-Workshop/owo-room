@@ -1350,6 +1350,114 @@
         }
       },
       "frame_hex": "000000627b2274797065223a22726571222c226964223a3131392c226d6574686f64223a22617070726f76616c2e63616e63656c222c22706172616d73223a7b22617070726f76616c5f6964223a226170725f30313233343536373839616263646566227d7d"
+    },
+    {
+      "id": "ui_close_surface_req",
+      "description": "LIFE-01 ui.close request targeting a single named surface",
+      "payload_schema": "ui.schema.json#/$defs/uiCloseParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 121,
+        "method": "ui.close",
+        "params": {
+          "surface": "config"
+        }
+      },
+      "frame_hex": "000000497b2274797065223a22726571222c226964223a3132312c226d6574686f64223a2275692e636c6f7365222c22706172616d73223a7b2273757266616365223a22636f6e666967227d7d"
+    },
+    {
+      "id": "ui_close_all_req",
+      "description": "LIFE-01 ui.close request closing all open UI surfaces",
+      "payload_schema": "ui.schema.json#/$defs/uiCloseParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 123,
+        "method": "ui.close",
+        "params": {
+          "all": true
+        }
+      },
+      "frame_hex": "000000417b2274797065223a22726571222c226964223a3132332c226d6574686f64223a2275692e636c6f7365222c22706172616d73223a7b22616c6c223a747275657d7d"
+    },
+    {
+      "id": "ui_close_res",
+      "description": "LIFE-01 ui.close response with closed_count",
+      "payload_schema": "ui.schema.json#/$defs/uiCloseResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 121,
+        "ok": true,
+        "result": {
+          "closed_count": 1
+        }
+      },
+      "frame_hex": "0000003d7b2274797065223a22726573222c226964223a3132312c226f6b223a747275652c22726573756c74223a7b22636c6f7365645f636f756e74223a317d7d"
+    },
+    {
+      "id": "lifecycle_close_windows_req",
+      "description": "LIFE-01 lifecycle.close_windows daemon-to-peer hook request",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleCloseWindowsParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 122,
+        "method": "lifecycle.close_windows",
+        "params": {
+          "all": true
+        }
+      },
+      "frame_hex": "000000507b2274797065223a22726571222c226964223a3132322c226d6574686f64223a226c6966656379636c652e636c6f73655f77696e646f7773222c22706172616d73223a7b22616c6c223a747275657d7d"
+    },
+    {
+      "id": "lifecycle_close_windows_res",
+      "description": "LIFE-01 lifecycle.close_windows peer response with hidden flag",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleCloseWindowsResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 122,
+        "ok": true,
+        "result": {
+          "closed_count": 2,
+          "hidden": true
+        }
+      },
+      "frame_hex": "0000004b7b2274797065223a22726573222c226964223a3132322c226f6b223a747275652c22726573756c74223a7b22636c6f7365645f636f756e74223a322c2268696464656e223a747275657d7d"
+    },
+    {
+      "id": "lifecycle_quit_req",
+      "description": "LIFE-01 lifecycle.quit daemon-to-peer graceful shutdown request",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleQuitParams",
+      "payload_field": "params",
+      "envelope": {
+        "type": "req",
+        "id": 124,
+        "method": "lifecycle.quit",
+        "params": {
+          "reason": "component_restart",
+          "deadline_ms": 5000
+        }
+      },
+      "frame_hex": "0000006c7b2274797065223a22726571222c226964223a3132342c226d6574686f64223a226c6966656379636c652e71756974222c22706172616d73223a7b22726561736f6e223a22636f6d706f6e656e745f72657374617274222c22646561646c696e655f6d73223a353030307d7d"
+    },
+    {
+      "id": "lifecycle_quit_res",
+      "description": "LIFE-01 lifecycle.quit ACK-before-exit response",
+      "payload_schema": "lifecycle.schema.json#/$defs/lifecycleQuitResult",
+      "payload_field": "result",
+      "envelope": {
+        "type": "res",
+        "id": 124,
+        "ok": true,
+        "result": {
+          "accepted": true,
+          "exiting": true
+        }
+      },
+      "frame_hex": "0000004b7b2274797065223a22726573222c226964223a3132342c226f6b223a747275652c22726573756c74223a7b226163636570746564223a747275652c2265786974696e67223a747275657d7d"
     }
   ]
 }

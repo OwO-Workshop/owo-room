@@ -110,6 +110,57 @@
     return 'owo_brass';
   }
 
+  function isEmbedded() {
+    if (typeof document === 'undefined' || !document.documentElement) {
+      return false;
+    }
+    const el = document.documentElement;
+    if (el.dataset && el.dataset.owoEmbedded === 'true') {
+      return true;
+    }
+    return typeof el.getAttribute === 'function' && el.getAttribute('data-owo-embedded') === 'true';
+  }
+
+  function syncEmbeddedMode(force) {
+    let embedded = false;
+    if (typeof force === 'boolean') {
+      embedded = force;
+    } else if (isEmbedded()) {
+      embedded = true;
+    } else if (transport() === 'owo-ui') {
+      embedded = true;
+    } else if (typeof location !== 'undefined' && typeof location.search === 'string' && location.search.length > 1) {
+      try {
+        const params = new URLSearchParams(location.search);
+        const flag = params.get('embedded');
+        embedded = flag === '1' || flag === 'true';
+      } catch (_err) {
+        embedded = false;
+      }
+    }
+
+    if (typeof document !== 'undefined' && document.documentElement) {
+      const el = document.documentElement;
+      if (embedded) {
+        if (typeof el.setAttribute === 'function') {
+          el.setAttribute('data-owo-embedded', 'true');
+        } else if (el.dataset) {
+          el.dataset.owoEmbedded = 'true';
+        }
+      } else {
+        if (typeof el.removeAttribute === 'function') {
+          el.removeAttribute('data-owo-embedded');
+        } else if (el.dataset) {
+          delete el.dataset.owoEmbedded;
+        }
+      }
+      if (typeof CustomEvent === 'function' && typeof el.dispatchEvent === 'function') {
+        el.dispatchEvent(new CustomEvent('owo:embedded-change', { detail: { embedded } }));
+      }
+    }
+    return embedded;
+  }
+
   function validateIconBase(rawBase) {
     const base = rawBase === undefined ? './assets/product-icons/svg' : rawBase;
     if (typeof base !== 'string') {
@@ -480,6 +531,8 @@
     normalizeTheme,
     applyTheme,
     getTheme,
+    isEmbedded,
+    syncEmbeddedMode,
     mountProductBadge,
     transport,
     setToken,

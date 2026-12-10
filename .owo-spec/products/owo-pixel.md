@@ -144,6 +144,19 @@ Per [`policies/security.md`](../policies/security.md) and `schemas/v1/pixel.sche
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 10)
+
+Normative visual design: [Figma Page 10 — OwO Pixel](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-11) (`1` unified frame), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses chrome into a single `32px` compact tool strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked Single Unified Studio View (No Multi-Tab Split):**
+  - **Top (`32px`):** Compact tool strip + **`🔒 Human Takeover Lock`** status/toggle.
+  - **Center:** Zero-WASM HTML5 Canvas2D pixel viewport.
+  - **Bottom:** **Animation Timeline** (`idle` / `walk` / `blink` tags + frame strip).
+  - **Right Rail:** **Layers + Palette + Color Picker**.
+
+---
+
 ## 8. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/pixel.toml` against `schemas/v1/pixel.schema.json`, and ships canonical `16x16` 2-color **OwO Buddy** presets matching `assets/owo-buddies/`.

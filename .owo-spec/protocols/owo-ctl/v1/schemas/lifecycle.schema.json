@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/lifecycle.schema.json",
+  "title": "owo-ctl Standard Peer Lifecycle Hooks Payloads",
+  "description": "Schemas for lifecycle.close_windows and lifecycle.quit peer hooks advertised via the standard 'lifecycle' capability, enforcing the ACK-before-exit contract.",
+  "anyOf": [
+    { "$ref": "#/$defs/lifecycleCloseWindowsParams" },
+    { "$ref": "#/$defs/lifecycleCloseWindowsResult" },
+    { "$ref": "#/$defs/lifecycleQuitParams" },
+    { "$ref": "#/$defs/lifecycleQuitResult" }
+  ],
+  "$defs": {
+    "lifecycleCloseWindowsParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Peer hook params to close or hide product UI windows/WebViews/HUDs without terminating the process. Requires either 'surface' (with optional all=false) or all=true.",
+      "properties": {
+        "surface": { "$ref": "abilities.schema.json#/$defs/surfaceId" },
+        "all": { "type": "boolean" }
+      },
+      "oneOf": [
+        {
+          "required": ["surface"],
+          "properties": {
+            "all": { "const": false }
+          }
+        },
+        {
+          "required": ["all"],
+          "additionalProperties": false,
+          "properties": {
+            "all": { "const": true }
+          }
+        }
+      ]
+    },
+    "lifecycleCloseWindowsResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["closed_count"],
+      "properties": {
+        "closed_count": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "hidden": {
+          "type": "boolean",
+          "description": "True when windows/panels were hidden rather than destroyed."
+        }
+      }
+    },
+    "lifecycleQuitParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Peer hook params requesting graceful shutdown. Peer MUST flush the lifecycleQuitResult frame onto the socket before initiating subsystem teardown and process exit.",
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 500,
+          "maximum": 60000
+        }
+      }
+    },
+    "lifecycleQuitResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["accepted", "exiting"],
+      "description": "ACK-before-exit acknowledgement flushed before peer teardown and exit.",
+      "properties": {
+        "accepted": { "const": true },
+        "exiting": { "const": true }
+      }
+    }
+  }
+}

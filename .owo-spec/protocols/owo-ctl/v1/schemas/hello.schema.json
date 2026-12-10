@@ -34,7 +34,8 @@
     },
     "capability": {
       "type": "string",
-      "pattern": "^[a-z][a-z0-9_.-]{1,63}$"
+      "pattern": "^[a-z][a-z0-9_.-]{1,63}$",
+      "description": "Capability token advertised by owod or a peer. Standard peer capability 'lifecycle' advertises support for lifecycle.close_windows and lifecycle.quit (ACK-before-exit)."
     },
     "clientIdentity": {
       "type": "object",

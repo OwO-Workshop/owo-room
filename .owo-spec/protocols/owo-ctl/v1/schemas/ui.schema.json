@@ -1,11 +1,13 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/protocols/owo-ctl/v1/schemas/ui.schema.json",
-  "title": "owo-ctl Hub UI Deep-Link & Active Surface Payloads",
-  "description": "Schemas for ui.open and ui.active_surface hub RPCs across OwO Mux WKWebView and ephemeral loopback browser modes.",
-  "oneOf": [
+  "title": "owo-ctl Hub UI Deep-Link, Close & Active Surface Payloads",
+  "description": "Schemas for ui.open, ui.close, and ui.active_surface hub RPCs across OwO Mux WKWebView and ephemeral loopback browser modes.",
+  "anyOf": [
     { "$ref": "#/$defs/uiOpenParams" },
     { "$ref": "#/$defs/uiOpenResult" },
+    { "$ref": "#/$defs/uiCloseParams" },
+    { "$ref": "#/$defs/uiCloseResult" },
     { "$ref": "#/$defs/uiActiveSurfaceParams" },
     { "$ref": "#/$defs/uiActiveSurfaceResult" }
   ],
@@ -57,6 +59,41 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 512
+        }
+      }
+    },
+    "uiCloseParams": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Close a specific UI surface (surface set, optional all=false) or all open UI surfaces (all=true, surface omitted). Rejects empty or conflicting invocations.",
+      "properties": {
+        "surface": { "$ref": "abilities.schema.json#/$defs/surfaceId" },
+        "all": { "type": "boolean" }
+      },
+      "oneOf": [
+        {
+          "required": ["surface"],
+          "properties": {
+            "all": { "const": false }
+          }
+        },
+        {
+          "required": ["all"],
+          "additionalProperties": false,
+          "properties": {
+            "all": { "const": true }
+          }
+        }
+      ]
+    },
+    "uiCloseResult": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["closed_count"],
+      "properties": {
+        "closed_count": {
+          "type": "integer",
+          "minimum": 0
         }
       }
     },

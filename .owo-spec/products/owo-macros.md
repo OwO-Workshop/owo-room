@@ -115,6 +115,17 @@ Per [`CHARTER.md`](../CHARTER.md) Pillar 2 and [`policies/security.md`](../polic
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 14)
+
+Normative visual design: [Figma Page 14 — OwO Macros](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-15) (`2` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 2-Tab Layout (`Keymap · Setup`):**
+  1. **`Keymap`** — System-wide custom key, global hotkey, and HID intercept mapping (**can map anything**, including `owo-pad`, `wooting-uwu`, and `custom` profiles) + Macro Slot Action Editor.
+  2. **`Setup`** — Accessibility / Automation TCC permission status and daemon health.
+
+---
+
 ## 6. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh`, validates `~/.config/owo/macros.toml` against `schemas/v1/macros.schema.json`, and renders its `owo ui macros` surface using `.owo-spec/tokens/`, `.owo-spec/themes/`, and `.owo-spec/ui-kit/`.

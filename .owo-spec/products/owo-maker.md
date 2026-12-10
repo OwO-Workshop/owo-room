@@ -63,6 +63,19 @@ Per [`policies/security.md`](../policies/security.md) and [`schemas/v1/maker.sch
 
 ---
 
+## Embedded UI Contract (`[data-owo-embedded="true"]` · Figma Page 09)
+
+Normative visual design: [Figma Page 09 — OwO Maker](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-10) (`3` frames), [`policies/ui-design-governance.md`](../policies/ui-design-governance.md), and [`design/ui-grid-and-chrome.md`](../design/ui-grid-and-chrome.md).
+
+- **Embedded chrome (`html[data-owo-embedded="true"]`):** Hides `.owo-topbar`, collapses `.owo-sidebar` into a single `32px` inline tab strip (`--owo-subnav-height: 32px`), and inherits host theme CSS variables with zero per-app chrome overrides and zero MCP visual overrides.
+- **Locked 3-Tab Layout (`Runs · Health · Config` — NO Approvals tab):**
+  1. **`Runs`** — Local CAD/ECAD/Blender/DFM runs (`.step`/`.stl`/`.glb`/Gerbers) with **1-click Send to OwO Print** handoff.
+  2. **`Health`** — Local `ADR-0014` toolchain status (`build123d`, `KiCad 10`, `Blender 5.2.1 LTS`, offline DFM checker).
+  3. **`Config`** — Local workspace paths and toolchain preferences.
+  - **No `Approvals` tab:** All Pillar 5 Micro-Approvals live centrally in **OwO Control → Approvals** ([Figma Page 07](https://www.figma.com/design/vEAXvPK7qIWqYlbe8EB2Zc?node-id=46-8)).
+
+---
+
 ## 5. Interfaces & Integration Points
 
 - **With OwO Spec:** Syncs `.owo-spec/` via `scripts/sync-spec.sh` and validates `~/.config/owo/maker.toml` against `schemas/v1/maker.schema.json`.
