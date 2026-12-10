@@ -1,0 +1,657 @@
+//! Zero-idle-port ephemeral guest HTTP/WSS listener (`axum` + `rust-embed`).
+//!
+//! Enforces:
+//! - `ZERO_IDLE_PORTS = true`: zero sockets bound while `Idle`.
+//! - Strict bind-address policy: `127.0.0.1:0` for `Funnel`/`Serve`/`Custom`, validated
+//!   RFC1918/ULA IP for `Lan`, never `0.0.0.0` or `::`.
+//! - `/healthz`, `/r/{id}` (constant-time `RoomId` check, `404` otherwise), `/ws`
+//!   (`Origin` CSWSH validation + heartbeat + `64 KiB` limit), and `rust-embed` static assets.
+//! - Security headers (`CSP`, `Referrer-Policy`, `X-Content-Type-Options`, `Cache-Control`).
+//! - `< 250ms` teardown sending WebSocket Close `1001` to all connected clients.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::extract::{ConnectInfo, Path, Request, State, WebSocketUpgrade};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
+};
+use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use owo_room_core::ZERO_IDLE_PORTS;
+use owo_room_core::config::IngressMode;
+use owo_room_core::lifecycle::{ActiveRoomSession, LifecycleError, RoomLifecycle, RoomState};
+use owo_room_core::token::RoomId;
+use rust_embed::Embed;
+use serde_json::json;
+use thiserror::Error;
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, broadcast, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::heartbeat::{HeartbeatConfig, run_heartbeat_loop};
+use crate::rate_limit::{
+    ClientIpPolicy, RateLimitConfig, RateLimiter, SocketCap, extract_client_ip, retry_after_secs,
+};
+
+/// Strict Content-Security-Policy for the ephemeral guest WebRTC SPA.
+pub const GUEST_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+
+/// Maximum graceful drain window during room teardown before aborting stalled tasks.
+/// Keeps total teardown strictly below the `250ms` SLA.
+const TEARDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(120);
+
+#[derive(Embed)]
+#[folder = "assets/"]
+struct GuestAssets;
+
+/// Typed fail-closed errors for bind-address validation and listener lifecycle.
+#[derive(Debug, Error)]
+pub enum ListenerError {
+    /// Lifecycle state-machine error (invalid transition, bad `max_peers`, bad origin).
+    #[error(transparent)]
+    Lifecycle(#[from] LifecycleError),
+
+    /// Wildcard bind address (`0.0.0.0` or `::`) is strictly forbidden.
+    #[error("refusing to bind wildcard address {addr} (0.0.0.0 and :: are forbidden)")]
+    WildcardBindForbidden { addr: IpAddr },
+
+    /// `--lan` mode requires an explicit RFC1918 IPv4 or ULA IPv6 interface IP.
+    #[error("lan ingress mode requires a validated RFC1918/ULA interface IP")]
+    MissingLanInterfaceIp,
+
+    /// Supplied `--lan` IP is not a valid RFC1918 IPv4 or ULA (`fc00::/7`) IPv6 address.
+    #[error("address {addr} is not a valid RFC1918 IPv4 or ULA IPv6 LAN address")]
+    InvalidLanAddress { addr: IpAddr },
+
+    /// Underlying OS socket bind error.
+    #[error("failed to bind ephemeral guest listener on {addr}: {source}")]
+    BindFailed {
+        addr: SocketAddr,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// Returns `true` iff `ip` is an RFC 1918 IPv4 private address (`10/8`, `172.16/12`,
+/// `192.168/16`) or an RFC 4193 IPv6 Unique Local Address (`fc00::/7`).
+#[must_use]
+pub const fn is_rfc1918_or_ula(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 10 || (a == 172 && b >= 16 && b <= 31) || (a == 192 && b == 168)
+        }
+        IpAddr::V6(v6) => (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+/// Resolves and validates the bind [`SocketAddr`] for `mode`.
+///
+/// - `Funnel`, `Serve`, `Custom` -> strictly `127.0.0.1:0` (never `0.0.0.0`).
+/// - `Lan` -> strictly `<validated RFC1918/ULA IP>:0` (never `0.0.0.0`, `::`, loopback, or public).
+pub fn resolve_bind_addr(
+    mode: IngressMode,
+    lan_interface_ip: Option<IpAddr>,
+) -> Result<SocketAddr, ListenerError> {
+    match mode {
+        IngressMode::Funnel | IngressMode::Serve | IngressMode::Custom => {
+            Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        }
+        IngressMode::Lan => {
+            let ip = lan_interface_ip.ok_or(ListenerError::MissingLanInterfaceIp)?;
+            if ip.is_unspecified() {
+                return Err(ListenerError::WildcardBindForbidden { addr: ip });
+            }
+            if !is_rfc1918_or_ula(ip) {
+                return Err(ListenerError::InvalidLanAddress { addr: ip });
+            }
+            Ok(SocketAddr::new(ip, 0))
+        }
+    }
+}
+
+/// Returns the fail-closed [`ClientIpPolicy`] for a given [`IngressMode`].
+#[must_use]
+pub const fn client_ip_policy_for_mode(mode: IngressMode) -> ClientIpPolicy {
+    match mode {
+        IngressMode::Funnel | IngressMode::Serve | IngressMode::Custom => {
+            ClientIpPolicy::TrustedLoopbackProxy
+        }
+        IngressMode::Lan => ClientIpPolicy::DirectPeerOnly,
+    }
+}
+
+/// Validates a WebSocket `Origin` header against the active room's `expected_origin`
+/// (CSWSH defense: rejects missing, non-ASCII, or mismatched `Origin` headers).
+#[must_use]
+pub fn validate_ws_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
+    let Some(origin_val) = headers.get(ORIGIN) else {
+        return false;
+    };
+    let Ok(origin_str) = origin_val.to_str() else {
+        return false;
+    };
+    !origin_str.is_empty() && origin_str == expected_origin
+}
+
+/// Configuration for starting an ephemeral [`RoomServer`] session.
+#[derive(Debug, Clone)]
+pub struct StartRoomParams {
+    /// Bounded peer cap (`2..=5`).
+    pub max_peers: u8,
+    /// Ingress mode (`Funnel | Serve | Lan | Custom`).
+    pub ingress_mode: IngressMode,
+    /// Expected `https://` origin used for `/ws` CSWSH validation and universal join links.
+    pub expected_origin: String,
+    /// Required when `ingress_mode == IngressMode::Lan`: validated RFC1918/ULA interface IP.
+    pub lan_interface_ip: Option<IpAddr>,
+    /// Optional client-IP policy override (defaults to `client_ip_policy_for_mode(ingress_mode)`).
+    pub client_ip_policy_override: Option<ClientIpPolicy>,
+    /// Rate limiter configuration (defaults to `10/60s`, burst `5`, `4096` LRU).
+    pub rate_limit: RateLimitConfig,
+    /// Global concurrent socket cap (defaults to `32`).
+    pub max_concurrent_sockets: usize,
+    /// WebSocket heartbeat and frame-size configuration (defaults to `25s`/`10s`/`64 KiB`).
+    pub heartbeat: HeartbeatConfig,
+}
+
+impl StartRoomParams {
+    /// Creates standard parameters for a loopback-bound session (`Serve`/`Funnel`/`Custom`).
+    #[must_use]
+    pub fn loopback(
+        max_peers: u8,
+        ingress_mode: IngressMode,
+        expected_origin: impl Into<String>,
+    ) -> Self {
+        Self {
+            max_peers,
+            ingress_mode,
+            expected_origin: expected_origin.into(),
+            lan_interface_ip: None,
+            client_ip_policy_override: None,
+            rate_limit: RateLimitConfig::default(),
+            max_concurrent_sockets: crate::rate_limit::MAX_CONCURRENT_SOCKETS,
+            heartbeat: HeartbeatConfig::default(),
+        }
+    }
+}
+
+/// Permit holder stored in request extensions so `/ws` upgrades can transfer ownership
+/// of the socket slot into the long-lived WebSocket task.
+#[derive(Clone)]
+struct PermitSlot(Arc<Mutex<Option<OwnedSemaphorePermit>>>);
+
+impl PermitSlot {
+    fn new(permit: OwnedSemaphorePermit) -> Self {
+        Self(Arc::new(Mutex::new(Some(permit))))
+    }
+
+    fn take(&self) -> Option<OwnedSemaphorePermit> {
+        self.0.lock().ok().and_then(|mut guard| guard.take())
+    }
+}
+
+#[derive(Clone)]
+struct AppState {
+    active_room_id: RoomId,
+    expected_origin: String,
+    client_ip_policy: ClientIpPolicy,
+    rate_limiter: RateLimiter,
+    socket_cap: SocketCap,
+    heartbeat: HeartbeatConfig,
+    ws_shutdown_tx: broadcast::Sender<()>,
+    ws_tasks: Arc<Mutex<JoinSet<()>>>,
+}
+
+struct RunningServer {
+    local_addr: SocketAddr,
+    http_shutdown_tx: Option<oneshot::Sender<()>>,
+    ws_shutdown_tx: broadcast::Sender<()>,
+    server_task: JoinHandle<()>,
+    ws_tasks: Arc<Mutex<JoinSet<()>>>,
+    socket_cap: SocketCap,
+}
+
+/// Zero-idle-port ephemeral guest HTTP/WSS server driven by [`RoomLifecycle`].
+///
+/// While in [`RoomState::Idle`], holds zero bound sockets (`ZERO_IDLE_PORTS = true`).
+pub struct RoomServer {
+    lifecycle: RoomLifecycle,
+    running: Option<RunningServer>,
+}
+
+impl RoomServer {
+    /// Creates a new `RoomServer` in [`RoomState::Idle`] with zero bound ports.
+    #[must_use]
+    pub const fn new() -> Self {
+        const { assert!(ZERO_IDLE_PORTS) };
+        Self {
+            lifecycle: RoomLifecycle::new(),
+            running: None,
+        }
+    }
+
+    /// Returns the current [`RoomState`].
+    #[must_use]
+    pub const fn state(&self) -> RoomState {
+        self.lifecycle.state()
+    }
+
+    /// Returns the active [`ActiveRoomSession`], if any.
+    #[must_use]
+    pub const fn session(&self) -> Option<&ActiveRoomSession> {
+        self.lifecycle.session()
+    }
+
+    /// Returns the bound ephemeral [`SocketAddr`] when active, or `None` when idle.
+    #[must_use]
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.running.as_ref().map(|r| r.local_addr)
+    }
+
+    /// Returns the number of currently active sockets on the guest listener (`0` when idle).
+    #[must_use]
+    pub fn active_sockets(&self) -> usize {
+        self.running
+            .as_ref()
+            .map_or(0, |r| r.socket_cap.active_sockets())
+    }
+
+    /// Transitions `Idle -> Starting -> Active`, binding the ephemeral `TcpListener` only
+    /// during start and rolling back to `Idle` if binding fails.
+    pub async fn start(&mut self, params: StartRoomParams) -> Result<SocketAddr, ListenerError> {
+        let bind_addr = resolve_bind_addr(params.ingress_mode, params.lan_interface_ip)?;
+        let session = self.lifecycle.begin_start(
+            params.max_peers,
+            params.ingress_mode,
+            params.expected_origin.clone(),
+        )?;
+        let active_room_id = session.room_id();
+        let expected_origin = session.expected_origin().to_owned();
+
+        let listener = match TcpListener::bind(bind_addr).await {
+            Ok(l) => l,
+            Err(source) => {
+                let _ = self.lifecycle.abort_start();
+                return Err(ListenerError::BindFailed {
+                    addr: bind_addr,
+                    source,
+                });
+            }
+        };
+
+        let local_addr = match listener.local_addr() {
+            Ok(addr) => addr,
+            Err(source) => {
+                drop(listener);
+                let _ = self.lifecycle.abort_start();
+                return Err(ListenerError::BindFailed {
+                    addr: bind_addr,
+                    source,
+                });
+            }
+        };
+
+        let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
+        let (ws_shutdown_tx, _) = broadcast::channel::<()>(16);
+        let ws_tasks = Arc::new(Mutex::new(JoinSet::new()));
+        let socket_cap = SocketCap::with_max(params.max_concurrent_sockets);
+        let client_ip_policy = params
+            .client_ip_policy_override
+            .unwrap_or_else(|| client_ip_policy_for_mode(params.ingress_mode));
+
+        let state = AppState {
+            active_room_id,
+            expected_origin,
+            client_ip_policy,
+            rate_limiter: RateLimiter::with_config(params.rate_limit),
+            socket_cap: socket_cap.clone(),
+            heartbeat: params.heartbeat,
+            ws_shutdown_tx: ws_shutdown_tx.clone(),
+            ws_tasks: Arc::clone(&ws_tasks),
+        };
+
+        let app = build_router(state);
+        let server_task = tokio::spawn(async move {
+            let service = app.into_make_service_with_connect_info::<SocketAddr>();
+            let _ = axum::serve(listener, service)
+                .with_graceful_shutdown(async move {
+                    let _ = http_shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let _ = self.lifecycle.finish_start()?;
+        self.running = Some(RunningServer {
+            local_addr,
+            http_shutdown_tx: Some(http_shutdown_tx),
+            ws_shutdown_tx,
+            server_task,
+            ws_tasks,
+            socket_cap,
+        });
+
+        Ok(local_addr)
+    }
+
+    /// Transitions `Active -> Stopping -> Idle`, sending WebSocket Close `1001` to all
+    /// connected clients, draining/aborting tasks within `< 250ms`, releasing the
+    /// `TcpListener`, and zeroizing all room secrets.
+    pub async fn stop(&mut self) -> Result<(), ListenerError> {
+        self.lifecycle.begin_stop()?;
+
+        if let Some(mut running) = self.running.take() {
+            // 1. Broadcast Close 1001 to all active WebSocket sessions.
+            let _ = running.ws_shutdown_tx.send(());
+
+            // 2. Stop accepting new HTTP/WS connections and drop the TcpListener.
+            if let Some(tx) = running.http_shutdown_tx.take() {
+                let _ = tx.send(());
+            }
+
+            // 3. Drain active WebSocket tasks and the server task within TEARDOWN_DRAIN_TIMEOUT.
+            let mut drained_ws = take_ws_tasks(&running.ws_tasks);
+            let drain_result = tokio::time::timeout(TEARDOWN_DRAIN_TIMEOUT, async {
+                while drained_ws.join_next().await.is_some() {}
+                let _ = (&mut running.server_task).await;
+            })
+            .await;
+
+            if drain_result.is_err() {
+                drained_ws.abort_all();
+                running.server_task.abort();
+                while drained_ws.join_next().await.is_some() {}
+                let _ = running.server_task.await;
+            }
+        }
+
+        self.lifecycle.finish_stop()?;
+        Ok(())
+    }
+}
+
+impl Default for RoomServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn take_ws_tasks(ws_tasks: &Arc<Mutex<JoinSet<()>>>) -> JoinSet<()> {
+    match ws_tasks.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(_) => JoinSet::new(),
+    }
+}
+
+fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz_handler))
+        .route("/r/{id}", get(room_spa_handler))
+        .route("/ws", get(ws_upgrade_handler))
+        .route("/assets/{*path}", get(static_asset_handler))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit_and_headers_middleware,
+        ))
+        .with_state(state)
+}
+
+async fn rate_limit_and_headers_middleware(
+    State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let client_ip = extract_client_ip(peer_addr.ip(), req.headers(), state.client_ip_policy);
+
+    if let Err(wait) = state.rate_limiter.check(client_ip) {
+        return too_many_requests_response(wait);
+    }
+
+    let permit = match state.socket_cap.try_acquire() {
+        Ok(p) => p,
+        Err(wait) => return too_many_requests_response(wait),
+    };
+
+    let permit_slot = PermitSlot::new(permit);
+    req.extensions_mut().insert(permit_slot.clone());
+
+    let path = req.uri().path().to_owned();
+    let mut response = next.run(req).await;
+    apply_security_headers(response.headers_mut(), is_sensitive_route(&path));
+    // Dropping `permit_slot` releases the socket slot unless `/ws` took ownership.
+    drop(permit_slot);
+    response
+}
+
+fn is_sensitive_route(path: &str) -> bool {
+    path == "/healthz" || path == "/ws" || path.starts_with("/r/")
+}
+
+fn too_many_requests_response(wait: Duration) -> Response {
+    let secs = retry_after_secs(wait);
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({ "error": "rate_limited", "retry_after_secs": secs }).to_string(),
+    )
+        .into_response();
+    if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
+        resp.headers_mut().insert(RETRY_AFTER, val);
+    }
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    apply_security_headers(resp.headers_mut(), true);
+    resp
+}
+
+fn apply_security_headers(headers: &mut HeaderMap, no_store: bool) {
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(GUEST_CSP_HEADER),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    if no_store {
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+}
+
+async fn healthz_handler() -> Response {
+    let mut resp = (StatusCode::OK, json!({ "status": "ok" }).to_string()).into_response();
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    resp
+}
+
+async fn room_spa_handler(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let Ok(parsed_id) = RoomId::parse(&id) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if parsed_id != state.active_room_id {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_embedded_file("index.html")
+}
+
+async fn static_asset_handler(Path(path): Path<String>) -> Response {
+    if path.is_empty()
+        || path.contains("..")
+        || path.starts_with('/')
+        || path.contains('\\')
+        || path.contains('\0')
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    serve_embedded_file(&path)
+}
+
+fn serve_embedded_file(path: &str) -> Response {
+    let Some(file) = GuestAssets::get(path) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let content_type = mime_for_path(path);
+    let mut resp = (StatusCode::OK, file.data.into_owned()).into_response();
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    resp
+}
+
+fn mime_for_path(path: &str) -> &'static str {
+    if path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".js") {
+        "application/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+async fn ws_upgrade_handler(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+    req_permit: axum::Extension<PermitSlot>,
+) -> Response {
+    if !validate_ws_origin(&headers, &state.expected_origin) {
+        return (StatusCode::FORBIDDEN, "invalid or missing Origin").into_response();
+    }
+
+    // Transfer the socket cap permit into the upgraded WebSocket task so it stays
+    // held until the WebSocket connection closes.
+    let ws_permit = req_permit.0.take();
+    let heartbeat_cfg = state.heartbeat;
+    let shutdown_rx = state.ws_shutdown_tx.subscribe();
+    let ws_tasks = Arc::clone(&state.ws_tasks);
+
+    ws.max_message_size(heartbeat_cfg.max_message_bytes)
+        .max_frame_size(heartbeat_cfg.max_message_bytes)
+        .on_upgrade(move |socket| async move {
+            let task = async move {
+                let _permit = ws_permit;
+                let _ = run_heartbeat_loop(socket, heartbeat_cfg, shutdown_rx).await;
+            };
+            if let Ok(mut guard) = ws_tasks.lock() {
+                // Reap any completed tasks opportunistically to keep JoinSet bounded.
+                while guard.try_join_next().is_some() {}
+                guard.spawn(task);
+            } else {
+                task.await;
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv6Addr;
+
+    #[test]
+    fn bind_address_invariants_reject_wildcard_and_non_lan_ips() -> Result<(), ListenerError> {
+        // Funnel, Serve, Custom always bind strictly 127.0.0.1:0
+        for mode in [IngressMode::Funnel, IngressMode::Serve, IngressMode::Custom] {
+            let addr = resolve_bind_addr(mode, None)?;
+            assert_eq!(addr, SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0));
+        }
+
+        // Valid RFC1918 and ULA LAN addresses accepted
+        for valid_lan in [
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
+            IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 31, 255, 254)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100)),
+            IpAddr::V6(Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0xfc12, 0x3456, 0, 0, 0, 0, 0, 1)),
+        ] {
+            let addr = resolve_bind_addr(IngressMode::Lan, Some(valid_lan))?;
+            assert_eq!(addr, SocketAddr::new(valid_lan, 0));
+        }
+
+        // Wildcard 0.0.0.0 and :: strictly forbidden
+        assert!(matches!(
+            resolve_bind_addr(IngressMode::Lan, Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED))),
+            Err(ListenerError::WildcardBindForbidden { .. })
+        ));
+        assert!(matches!(
+            resolve_bind_addr(IngressMode::Lan, Some(IpAddr::V6(Ipv6Addr::UNSPECIFIED))),
+            Err(ListenerError::WildcardBindForbidden { .. })
+        ));
+
+        // Missing LAN IP rejected
+        assert!(matches!(
+            resolve_bind_addr(IngressMode::Lan, None),
+            Err(ListenerError::MissingLanInterfaceIp)
+        ));
+
+        // Loopback, public, link-local, and non-RFC1918 172.x rejected in --lan mode
+        for invalid_lan in [
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)),
+            IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 15, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 32, 0, 1)),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)),
+        ] {
+            assert!(
+                matches!(
+                    resolve_bind_addr(IngressMode::Lan, Some(invalid_lan)),
+                    Err(ListenerError::InvalidLanAddress { .. })
+                ),
+                "expected InvalidLanAddress for {invalid_lan}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ws_origin_validation_rejects_missing_and_foreign_origins() {
+        let expected = "https://room.tail1234.ts.net";
+        let mut headers = HeaderMap::new();
+        assert!(!validate_ws_origin(&headers, expected));
+
+        if let Ok(val) = HeaderValue::from_str(expected) {
+            headers.insert(ORIGIN, val);
+        }
+        assert!(validate_ws_origin(&headers, expected));
+
+        for foreign in [
+            "",
+            "http://room.tail1234.ts.net",
+            "https://evil.example",
+            "https://room.tail1234.ts.net.evil.example",
+            "https://room.tail1234.ts.net/",
+            "null",
+        ] {
+            headers.clear();
+            if let Ok(val) = HeaderValue::from_str(foreign) {
+                headers.insert(ORIGIN, val);
+            }
+            assert!(
+                !validate_ws_origin(&headers, expected),
+                "expected Origin rejection for {foreign:?}"
+            );
+        }
+    }
+}
