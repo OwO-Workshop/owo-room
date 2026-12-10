@@ -1,9 +1,9 @@
 // In-browser terminal renderer backend for OwO Room Phase 3 co-working.
-// Prefers locally bundled `ghostty-web` WASM (`/assets/terminal/ghostty-web.wasm`)
-// and falls back automatically to locally bundled `@xterm/xterm`-compatible pure DOM.
+// Defaults to the locally bundled pure-DOM xterm renderer and optionally loads
+// a real `ghostty-web` WASM module when explicitly provided via `wasmUrl` or `loadWasm`.
 // Strictly zero external CDNs, zero inline styles, and zero HTML string sinks.
 
-const DEFAULT_WASM_URL = '/assets/terminal/ghostty-web.wasm';
+const DEFAULT_WASM_URL = null;
 const DEFAULT_COLS = 80;
 const DEFAULT_ROWS = 24;
 const MAX_SCROLLBACK_LINES = 2000;
@@ -253,11 +253,17 @@ export class TerminalBackend {
   }
 
   async init(containerEl) {
-    try {
-      this.wasmExports = await this._loadWasmExports();
-      this.wasmExports.reset(DEFAULT_COLS, DEFAULT_ROWS);
-      this.rendererName = 'ghostty-web';
-    } catch (_err) {
+    if (typeof this.loadWasm === 'function' || this.wasmUrl) {
+      try {
+        this.wasmExports = await this._loadWasmExports();
+        this.wasmExports.reset(DEFAULT_COLS, DEFAULT_ROWS);
+        this.rendererName = 'ghostty-web';
+      } catch (_err) {
+        this.wasmExports = null;
+        this.jsParserState = { state: 0 };
+        this.rendererName = 'xterm';
+      }
+    } else {
       this.wasmExports = null;
       this.jsParserState = { state: 0 };
       this.rendererName = 'xterm';

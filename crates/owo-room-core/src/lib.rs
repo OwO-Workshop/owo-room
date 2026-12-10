@@ -29,6 +29,47 @@ pub const REQUIRE_VISIBLE_REC_INDICATOR: bool = true;
 /// Hard invariant: remote PTY input is never permitted without explicit per-pane host approval.
 pub const ALLOW_UNAPPROVED_REMOTE_INPUT: bool = false;
 
+/// Single source of truth for `.owo-spec` CSS/font assets synced into `ui/room/`.
+pub const SHARED_UI_KIT_ASSETS: &[(&str, &[u8])] = &[
+    (
+        "vendor/tokens.css",
+        include_bytes!("../../../ui/room/tokens/tokens.css"),
+    ),
+    (
+        "vendor/themes.css",
+        include_bytes!("../../../ui/room/themes/themes.css"),
+    ),
+    (
+        "vendor/owo-ui.css",
+        include_bytes!("../../../ui/room/ui-kit/owo-ui.css"),
+    ),
+    (
+        "vendor/fonts/sub-SpaceGrotesk-700.woff2",
+        include_bytes!("../../../ui/room/ui-kit/fonts/sub-SpaceGrotesk-700.woff2"),
+    ),
+    (
+        "vendor/fonts/sub-JetBrainsMono-400.woff2",
+        include_bytes!("../../../ui/room/ui-kit/fonts/sub-JetBrainsMono-400.woff2"),
+    ),
+    (
+        "vendor/fonts/OFL-SpaceGrotesk.txt",
+        include_bytes!("../../../ui/room/ui-kit/fonts/OFL-SpaceGrotesk.txt"),
+    ),
+    (
+        "vendor/fonts/OFL-JetBrainsMono.txt",
+        include_bytes!("../../../ui/room/ui-kit/fonts/OFL-JetBrainsMono.txt"),
+    ),
+];
+
+/// Looks up a shared `.owo-spec` UI-kit asset by its `/assets/<path>` relative key.
+#[must_use]
+pub fn shared_ui_kit_asset(path: &str) -> Option<&'static [u8]> {
+    SHARED_UI_KIT_ASSETS
+        .iter()
+        .find(|(p, _)| *p == path)
+        .map(|(_, bytes)| *bytes)
+}
+
 /// Returns the workspace crate version string.
 #[must_use]
 pub const fn version() -> &'static str {
