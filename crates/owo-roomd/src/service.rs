@@ -35,7 +35,7 @@ use crate::daemon::{
     set_current_thread_utility_qos,
 };
 use crate::policy::{CallerContext, ClaimedActor, RoomPolicy};
-use crate::speak_watcher::{SpeakWatcher, SpeakWatcherConfig, default_speak_control_socket_path};
+use crate::speak_watcher::{SpeakWatcher, SpeakWatcherConfig};
 
 /// Accept-loop poll slice so `SIGTERM` / `SIGINT` / `update.drain` exit promptly.
 const ACCEPT_POLL_SLICE: Duration = Duration::from_millis(50);
@@ -93,7 +93,7 @@ impl RoomServiceConfig {
             socket_path,
             config_path,
             owod_socket_path: None,
-            speak_socket_path: default_speak_control_socket_path(),
+            speak_socket_path: None,
             approvals_dir: None,
             policy_path: None,
             launchd: false,
@@ -352,8 +352,9 @@ pub fn run_daemon(
         Some(dir) => AdmitApprovalStore::with_fallback_dir(dir),
         None => AdmitApprovalStore::new(),
     };
-    let speak_watcher = if let Some(speak_sock) = cfg.speak_socket_path.clone() {
-        let mut watch_cfg = SpeakWatcherConfig::new(cfg.owod_socket_path.clone(), speak_sock);
+    let speak_watcher = if cfg.owod_socket_path.is_some() || cfg.speak_socket_path.is_some() {
+        let mut watch_cfg =
+            SpeakWatcherConfig::new(cfg.owod_socket_path.clone(), cfg.speak_socket_path.clone());
         watch_cfg.peer_policy = cfg.peer_policy.clone();
         match SpeakWatcher::start(watch_cfg) {
             Ok(w) => Some(w),

@@ -487,19 +487,10 @@ impl ControlRpcDispatcher {
                 ParsedAction::SpeakMeetingStart => SpeakMeetingAction::Start,
                 _ => SpeakMeetingAction::Stop,
             };
-            let speak_path = self
-                .speak_bridge
-                .speak_socket_path
-                .as_deref()
-                .ok_or_else(|| {
-                    RpcCallError::SpeakBridge(SpeakBridgeError::Unavailable(
-                        "speak/control.sock path is not configured".to_owned(),
-                    ))
-                })?;
             let result = invoke_speak_meeting(
                 action,
                 self.speak_bridge.owod_socket_path.as_deref(),
-                speak_path,
+                self.speak_bridge.speak_socket_path.as_deref(),
                 &self.speak_bridge.peer_policy,
             )?;
             if let Some(active) = result.active {

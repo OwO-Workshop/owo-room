@@ -397,7 +397,7 @@ pub const PARITY_TOOLS: &[ParityTool] = &[
         idempotent: false,
         cli_flags: &[],
     },
-    // AllowSafety (3 actions — instant kill-switches, never blocked by approval prompts)
+    // AllowSafety (5 actions — instant kill-switches and host-only Speak controls)
     ParityTool {
         action: "stop_room",
         cli_subcommand: "stop_room",

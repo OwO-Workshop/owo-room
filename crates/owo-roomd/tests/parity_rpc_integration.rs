@@ -169,7 +169,7 @@ fn service_rpc_v1_end_to_end_parity_approval_and_ingress_roundtrip()
 
     let server = RunningControlServer::start(sock.clone(), approvals_dir.clone(), policy_path)?;
 
-    // 1. Service RPC v1 `service/describe` exposes all 16 PARITY_TOOLS entries.
+    // 1. Service RPC v1 `service/describe` exposes all 18 PARITY_TOOLS entries.
     let mut stream = UnixStream::connect(&server.socket_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);

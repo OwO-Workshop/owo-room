@@ -9,10 +9,11 @@
 //! - A single shared watcher slot fans out state updates to all subscribers without multiplying
 //!   socket connections.
 //! - When `OwO Speak` is absent, the watcher sleeps on macOS `kqueue` `EVFILT_VNODE`
-//!   (`owo_ctl::DirWatcher`) with zero busy-spin polling.
+//!   (`owo_ctl::DirWatcher`) with zero busy-spin polling; stale sockets and immediate disconnects
+//!   back off via `owo_ctl::ReconnectMachine`.
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -20,20 +21,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    ClientIdentity, CommandInvokeParams, CtlClient, CtlError, DirWatcher, Envelope,
+    BackoffConfig, ClientIdentity, CommandInvokeParams, CtlClient, DirWatcher, Envelope,
     HANDSHAKE_TIMEOUT_MS, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
-    PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest, StateDeltaParams, StateWatchParams,
-    StateWatchResult, read_frame, set_nosigpipe, verify_peer_with_policy, wait_ready,
+    PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest, ReconnectMachine, ReconnectState,
+    StateDeltaParams, StateWatchParams, StateWatchResult, read_frame, set_nosigpipe,
+    verify_peer_with_policy, wait_ready,
 };
 use owo_room_core::{REQUIRE_VISIBLE_REC_INDICATOR, SERVICE_ID, version};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::ctl_client::to_map as ctl_to_map;
+use crate::ctl_client::{is_security_error, to_map as ctl_to_map};
 use crate::daemon::set_current_thread_utility_qos;
 
 /// Target `owod` service identifier for `OwO Speak`.
@@ -119,8 +121,6 @@ pub enum SpeakBridgeTransport {
 pub struct SpeakBridgeResult {
     /// Transport used (`owod` or `control_sock`).
     pub transport: SpeakBridgeTransport,
-    /// Action executed.
-    pub action: SpeakMeetingAction,
     /// Reported meeting active state after the action, if returned by `OwO Speak`.
     pub active: Option<bool>,
 }
@@ -258,8 +258,8 @@ pub fn default_speak_control_socket_path() -> Option<PathBuf> {
 pub struct SpeakWatcherConfig {
     /// Optional `owod.sock` path (primary `state.watch` path).
     pub owod_socket_path: Option<PathBuf>,
-    /// Pillar 1 fallback `speak/control.sock` path.
-    pub speak_socket_path: PathBuf,
+    /// Optional Pillar 1 fallback `speak/control.sock` path.
+    pub speak_socket_path: Option<PathBuf>,
     /// Kernel peer authentication policy enforced on both sockets.
     pub peer_policy: PeerAuthPolicy,
 }
@@ -267,7 +267,7 @@ pub struct SpeakWatcherConfig {
 impl SpeakWatcherConfig {
     /// Creates a [`SpeakWatcherConfig`] with default fail-closed peer authentication.
     #[must_use]
-    pub fn new(owod_socket_path: Option<PathBuf>, speak_socket_path: PathBuf) -> Self {
+    pub fn new(owod_socket_path: Option<PathBuf>, speak_socket_path: Option<PathBuf>) -> Self {
         Self {
             owod_socket_path,
             speak_socket_path,
@@ -276,18 +276,16 @@ impl SpeakWatcherConfig {
     }
 }
 
-type StateCallback = Box<dyn Fn(SpeakRecordingState) + Send + Sync>;
-
 struct WatcherSharedState {
     current: SpeakRecordingState,
     subscribers: Vec<mpsc::Sender<SpeakRecordingState>>,
-    callbacks: Vec<StateCallback>,
 }
 
 struct SpeakWatcherShared {
     inner: Mutex<WatcherSharedState>,
     connections_opened: AtomicU64,
     dormant_vnode_waits: AtomicU64,
+    backoff_waits: AtomicU64,
 }
 
 impl SpeakWatcherShared {
@@ -296,10 +294,10 @@ impl SpeakWatcherShared {
             inner: Mutex::new(WatcherSharedState {
                 current: SpeakRecordingState::default(),
                 subscribers: Vec::new(),
-                callbacks: Vec::new(),
             }),
             connections_opened: AtomicU64::new(0),
             dormant_vnode_waits: AtomicU64::new(0),
+            backoff_waits: AtomicU64::new(0),
         }
     }
 
@@ -320,9 +318,6 @@ impl SpeakWatcherShared {
         }
         guard.current = next;
         guard.subscribers.retain(|tx| tx.send(next).is_ok());
-        for cb in &guard.callbacks {
-            cb(next);
-        }
     }
 
     fn subscribe(&self) -> mpsc::Receiver<SpeakRecordingState> {
@@ -334,16 +329,6 @@ impl SpeakWatcherShared {
         let _ = tx.send(guard.current);
         guard.subscribers.push(tx);
         rx
-    }
-
-    fn add_callback(&self, cb: StateCallback) {
-        let mut guard = match self.inner.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let current = guard.current;
-        cb(current);
-        guard.callbacks.push(cb);
     }
 }
 
@@ -388,27 +373,12 @@ impl SpeakWatcher {
         }
     }
 
-    /// Returns the latest observed [`SpeakRecordingState`].
-    #[must_use]
-    pub fn state(&self) -> SpeakRecordingState {
-        self.shared.current()
-    }
-
     /// Subscribes to live [`SpeakRecordingState`] updates on this single shared watcher slot.
     ///
     /// Immediately delivers the current state snapshot, then every subsequent transition.
     #[must_use]
     pub fn subscribe(&self) -> mpsc::Receiver<SpeakRecordingState> {
         self.shared.subscribe()
-    }
-
-    /// Registers a callback invoked on every [`SpeakRecordingState`] transition (and immediately
-    /// with the current state).
-    pub fn on_change<F>(&self, cb: F)
-    where
-        F: Fn(SpeakRecordingState) + Send + Sync + 'static,
-    {
-        self.shared.add_callback(Box::new(cb));
     }
 
     /// Returns the total number of upstream socket connections opened by this watcher slot.
@@ -421,6 +391,12 @@ impl SpeakWatcher {
     #[must_use]
     pub fn dormant_vnode_waits(&self) -> u64 {
         self.shared.dormant_vnode_waits.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of backoff sleeps performed after stale-socket or disconnect errors.
+    #[must_use]
+    pub fn backoff_waits(&self) -> u64 {
+        self.shared.backoff_waits.load(Ordering::Acquire)
     }
 
     /// Signals the background watcher thread to exit and joins it.
@@ -442,7 +418,7 @@ impl Drop for SpeakWatcher {
     }
 }
 
-/// Cloneable read/subscribe handle backed by a single [`SpeakWatcher`] slot.
+/// Cloneable read handle backed by a single [`SpeakWatcher`] slot.
 #[derive(Clone)]
 pub struct SpeakStateHandle {
     shared: Arc<SpeakWatcherShared>,
@@ -463,12 +439,6 @@ impl SpeakStateHandle {
         self.shared.current()
     }
 
-    /// Subscribes to live [`SpeakRecordingState`] updates.
-    #[must_use]
-    pub fn subscribe(&self) -> mpsc::Receiver<SpeakRecordingState> {
-        self.shared.subscribe()
-    }
-
     /// Updates state directly (for tests or local bridge synchronization).
     pub fn set_state(&self, next: SpeakRecordingState) {
         self.shared.publish(next);
@@ -481,7 +451,7 @@ impl SpeakStateHandle {
 pub fn invoke_speak_meeting(
     action: SpeakMeetingAction,
     owod_socket_path: Option<&Path>,
-    speak_socket_path: &Path,
+    speak_socket_path: Option<&Path>,
     peer_policy: &PeerAuthPolicy,
 ) -> Result<SpeakBridgeResult, SpeakBridgeError> {
     let mut owod_err: Option<String> = None;
@@ -500,17 +470,18 @@ pub fn invoke_speak_meeting(
         }
     }
 
-    if !speak_socket_path.exists() {
-        let reason = owod_err.unwrap_or_else(|| {
-            format!(
-                "speak/control.sock not found at {}",
-                speak_socket_path.display()
-            )
-        });
+    let Some(speak_path) = speak_socket_path else {
+        let reason =
+            owod_err.unwrap_or_else(|| "speak/control.sock path is not configured".to_owned());
+        return Err(SpeakBridgeError::Unavailable(reason));
+    };
+    if !speak_path.exists() {
+        let reason = owod_err
+            .unwrap_or_else(|| format!("speak/control.sock not found at {}", speak_path.display()));
         return Err(SpeakBridgeError::Unavailable(reason));
     }
 
-    invoke_via_control_sock(speak_socket_path, action, peer_policy)
+    invoke_via_control_sock(speak_path, action, peer_policy)
 }
 
 fn invoke_via_owod(
@@ -520,7 +491,7 @@ fn invoke_via_owod(
 ) -> Result<SpeakBridgeResult, SpeakBridgeError> {
     let mut client = CtlClient::connect_with_policy(owod_path, BRIDGE_IO_TIMEOUT, peer_policy)
         .map_err(|err| {
-            if is_ctl_security_error(&err) {
+            if is_security_error(&err) {
                 SpeakBridgeError::SecurityViolation(err.to_string())
             } else {
                 SpeakBridgeError::Unavailable(err.to_string())
@@ -529,7 +500,7 @@ fn invoke_via_owod(
 
     let hello = build_hello_params(&["command.invoke"]);
     client.handshake(&hello).map_err(|err| {
-        if is_ctl_security_error(&err) {
+        if is_security_error(&err) {
             SpeakBridgeError::SecurityViolation(err.to_string())
         } else {
             SpeakBridgeError::Protocol(err.to_string())
@@ -547,16 +518,9 @@ fn invoke_via_owod(
         .call("command.invoke", map)
         .map_err(|err| SpeakBridgeError::Protocol(err.to_string()))?;
 
-    let active = resp
-        .get("output")
-        .and_then(Value::as_object)
-        .and_then(|o| o.get("active"))
-        .and_then(Value::as_bool)
-        .or_else(|| resp.get("active").and_then(Value::as_bool));
-
+    let active = extract_active_bool(&Value::Object(resp));
     Ok(SpeakBridgeResult {
         transport: SpeakBridgeTransport::Owod,
-        action,
         active,
     })
 }
@@ -574,11 +538,9 @@ fn invoke_via_control_sock(
     });
     match send_control_sock_oneshot(speak_socket_path, &cmd_frame, peer_policy) {
         Ok(data) => {
-            let active = extract_active_bool(&data);
             return Ok(SpeakBridgeResult {
                 transport: SpeakBridgeTransport::ControlSock,
-                action,
-                active,
+                active: extract_active_bool(&data),
             });
         }
         Err(SpeakBridgeError::SecurityViolation(msg)) => {
@@ -591,11 +553,9 @@ fn invoke_via_control_sock(
 
     let op_frame = json!({ "op": action.control_sock_op() });
     let data = send_control_sock_oneshot(speak_socket_path, &op_frame, peer_policy)?;
-    let active = extract_active_bool(&data);
     Ok(SpeakBridgeResult {
         transport: SpeakBridgeTransport::ControlSock,
-        action,
-        active,
+        active: extract_active_bool(&data),
     })
 }
 
@@ -625,8 +585,7 @@ fn send_control_sock_oneshot(
         .and_then(|()| stream.flush())
         .map_err(|err| SpeakBridgeError::Protocol(format!("write failed: {err}")))?;
 
-    let mut line_buf = Vec::new();
-    let line = read_bounded_ndjson_line(&mut stream, &mut line_buf, MAX_SPEAK_NDJSON_LINE_BYTES)
+    let line = read_bounded_ndjson_line(&mut stream, MAX_SPEAK_NDJSON_LINE_BYTES)
         .map_err(|err| SpeakBridgeError::Protocol(format!("read failed: {err}")))?
         .ok_or_else(|| {
             SpeakBridgeError::Protocol("unexpected EOF from speak/control.sock".to_owned())
@@ -668,18 +627,8 @@ fn build_hello_params(capabilities: &[&str]) -> HelloParams {
     }
 }
 
-fn is_ctl_security_error(err: &CtlError) -> bool {
-    matches!(
-        err,
-        CtlError::SymlinkRefused(_)
-            | CtlError::InsecurePermissions { .. }
-            | CtlError::PeerAuth(_)
-            | CtlError::PeerUidMismatch { .. }
-    )
-}
-
 /// Connects to `speak/control.sock` with symlink rejection, `0600` mode check, `SO_NOSIGPIPE`,
-/// and kernel `getpeereid()` + `LOCAL_PEERTOKEN` verification.
+/// optional I/O timeouts, and kernel `getpeereid()` + `LOCAL_PEERTOKEN` verification.
 fn connect_verified_speak_socket(
     socket_path: &Path,
     peer_policy: &PeerAuthPolicy,
@@ -711,10 +660,15 @@ fn connect_verified_speak_socket(
     let stream = UnixStream::connect(socket_path).map_err(|err| {
         SpeakBridgeError::Unavailable(format!("{}: {err}", socket_path.display()))
     })?;
-    let _ = set_nosigpipe(stream.as_raw_fd());
+    set_nosigpipe(stream.as_raw_fd())
+        .map_err(|err| SpeakBridgeError::Protocol(format!("SO_NOSIGPIPE failed: {err}")))?;
     if let Some(t) = timeout {
-        let _ = stream.set_read_timeout(Some(t));
-        let _ = stream.set_write_timeout(Some(t));
+        stream
+            .set_read_timeout(Some(t))
+            .map_err(|err| SpeakBridgeError::Protocol(format!("set_read_timeout failed: {err}")))?;
+        stream.set_write_timeout(Some(t)).map_err(|err| {
+            SpeakBridgeError::Protocol(format!("set_write_timeout failed: {err}"))
+        })?;
     }
     verify_peer_with_policy(stream.as_raw_fd(), peer_policy)
         .map_err(|err| SpeakBridgeError::SecurityViolation(err.to_string()))?;
@@ -738,17 +692,25 @@ fn run_speak_watcher_loop(
     shutdown: &AtomicBool,
 ) {
     let mut vnode_watcher: Option<(PathBuf, DirWatcher)> = None;
+    let mut reconnect = ReconnectMachine::new(
+        BackoffConfig::default(),
+        u64::from(std::process::id()) ^ 0x5350_4541_4B00_0001,
+    );
 
     while !shutdown.load(Ordering::Acquire) {
-        let mut tried_any_active = false;
+        let mut attempted_existing_socket = false;
+        let mut had_active_session = false;
 
         // 1. Primary path: `owod.sock` `state.watch` (`service_id: "speak", key: "runtime"`).
         if let Some(ref owod_path) = config.owod_socket_path
             && owod_path.exists()
         {
+            attempted_existing_socket = true;
+            reconnect.on_connect_start();
             match run_owod_watch_session(owod_path, config, shared, shutdown) {
                 OwodWatchOutcome::Disconnected => {
-                    tried_any_active = true;
+                    had_active_session = true;
+                    reconnect.on_handshake_complete();
                     shared.publish(SpeakRecordingState::default());
                     if shutdown.load(Ordering::Acquire) {
                         break;
@@ -769,15 +731,15 @@ fn run_speak_watcher_loop(
         }
 
         // 2. Pillar 1 fallback: `~/Library/Application Support/owo/speak/control.sock` `watch_events`.
-        if config.speak_socket_path.exists() {
-            match run_control_sock_watch_session(
-                &config.speak_socket_path,
-                config,
-                shared,
-                shutdown,
-            ) {
+        if let Some(ref speak_path) = config.speak_socket_path
+            && speak_path.exists()
+        {
+            attempted_existing_socket = true;
+            reconnect.on_connect_start();
+            match run_control_sock_watch_session(speak_path, config, shared, shutdown) {
                 Ok(()) => {
-                    tried_any_active = true;
+                    had_active_session = true;
+                    reconnect.on_handshake_complete();
                     shared.publish(SpeakRecordingState::default());
                     if shutdown.load(Ordering::Acquire) {
                         break;
@@ -797,11 +759,17 @@ fn run_speak_watcher_loop(
             break;
         }
 
-        // 3. Dormant `EVFILT_VNODE` wait when OwO Speak is absent (zero busy-spin polling).
-        if !tried_any_active {
+        // 3. If a socket existed on disk (stale socket, failed connect, or immediate disconnect),
+        //    back off via `ReconnectMachine` instead of spinning 100% CPU.
+        if attempted_existing_socket || had_active_session {
             shared.publish(SpeakRecordingState::default());
-            wait_dormant_vnode(config, &mut vnode_watcher, shared, shutdown);
+            wait_backoff_or_vnode(&mut reconnect, config, &mut vnode_watcher, shared, shutdown);
+            continue;
         }
+
+        // 4. Dormant `EVFILT_VNODE` wait when neither socket exists on disk (zero busy-spin).
+        shared.publish(SpeakRecordingState::default());
+        wait_dormant_vnode(config, &mut vnode_watcher, shared, shutdown);
     }
 
     shared.publish(SpeakRecordingState::default());
@@ -818,7 +786,7 @@ fn run_owod_watch_session(
         match CtlClient::connect_with_policy(owod_path, connect_timeout, &config.peer_policy) {
             Ok(c) => c,
             Err(err) => {
-                return if is_ctl_security_error(&err) {
+                return if is_security_error(&err) {
                     OwodWatchOutcome::SecurityViolation
                 } else {
                     OwodWatchOutcome::Unavailable
@@ -828,7 +796,7 @@ fn run_owod_watch_session(
 
     let hello = build_hello_params(&["state.watch"]);
     if let Err(err) = client.handshake(&hello) {
-        return if is_ctl_security_error(&err) {
+        return if is_security_error(&err) {
             OwodWatchOutcome::SecurityViolation
         } else {
             OwodWatchOutcome::Unavailable
@@ -845,7 +813,7 @@ fn run_owod_watch_session(
     let result_map = match client.call("state.watch", params_map) {
         Ok(m) => m,
         Err(err) => {
-            return if is_ctl_security_error(&err) {
+            return if is_security_error(&err) {
                 OwodWatchOutcome::SecurityViolation
             } else {
                 OwodWatchOutcome::SpeakNotPublished
@@ -870,7 +838,11 @@ fn run_owod_watch_session(
             speak_available: true,
             recording,
         });
-    } else if config.speak_socket_path.exists() {
+    } else if config
+        .speak_socket_path
+        .as_deref()
+        .is_some_and(Path::exists)
+    {
         // `owod` is running, but `speak.runtime` is not published via `owod`; use Pillar 1 fallback.
         return OwodWatchOutcome::SpeakNotPublished;
     } else {
@@ -989,33 +961,86 @@ fn nearest_existing_dir(path: &Path) -> Option<PathBuf> {
     None
 }
 
+fn ensure_dir_watcher<'a>(
+    config: &SpeakWatcherConfig,
+    cached: &'a mut Option<(PathBuf, DirWatcher)>,
+) -> Option<(&'a PathBuf, &'a mut DirWatcher)> {
+    let target_dir = config
+        .speak_socket_path
+        .as_deref()
+        .and_then(nearest_existing_dir)
+        .or_else(|| {
+            config
+                .owod_socket_path
+                .as_deref()
+                .and_then(nearest_existing_dir)
+        })?;
+
+    let needs_reopen = cached
+        .as_ref()
+        .is_none_or(|(watched, _)| watched != &target_dir);
+    if needs_reopen {
+        *cached = DirWatcher::new(&target_dir)
+            .ok()
+            .map(|w| (target_dir.clone(), w));
+    }
+    cached.as_mut().map(|(p, w)| (&*p, w))
+}
+
+fn wait_backoff_or_vnode(
+    reconnect: &mut ReconnectMachine,
+    config: &SpeakWatcherConfig,
+    cached: &mut Option<(PathBuf, DirWatcher)>,
+    shared: &SpeakWatcherShared,
+    shutdown: &AtomicBool,
+) {
+    let delay = reconnect.on_failure();
+    let deadline = Instant::now() + delay;
+    shared.backoff_waits.fetch_add(1, Ordering::AcqRel);
+
+    if let Some((_, watcher)) = ensure_dir_watcher(config, cached) {
+        while matches!(watcher.wait_change(Duration::ZERO), Ok(true)) {}
+    }
+
+    while !shutdown.load(Ordering::Acquire) {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let slice = (deadline - now).min(ACTIVE_POLL_SLICE);
+        if let Some((_, watcher)) = cached.as_mut() {
+            match watcher.wait_change(slice) {
+                Ok(true) => {
+                    reconnect.on_dir_event();
+                    return;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    *cached = None;
+                    thread::sleep(slice);
+                }
+            }
+        } else {
+            thread::sleep(slice);
+        }
+    }
+
+    if matches!(reconnect.state(), ReconnectState::WaitingBackoff { .. }) {
+        reconnect.on_dir_event();
+    }
+}
+
 fn wait_dormant_vnode(
     config: &SpeakWatcherConfig,
     cached: &mut Option<(PathBuf, DirWatcher)>,
     shared: &SpeakWatcherShared,
     shutdown: &AtomicBool,
 ) {
-    let target_dir = nearest_existing_dir(&config.speak_socket_path).or_else(|| {
-        config
-            .owod_socket_path
-            .as_deref()
-            .and_then(nearest_existing_dir)
-    });
-
-    let Some(dir) = target_dir else {
+    let Some((watched_dir, watcher)) = ensure_dir_watcher(config, cached) else {
         thread::sleep(DORMANT_VNODE_SLICE);
         return;
     };
-
-    let needs_reopen = cached.as_ref().is_none_or(|(watched, _)| watched != &dir);
-    if needs_reopen {
-        *cached = DirWatcher::new(&dir).ok().map(|w| (dir.clone(), w));
-    }
-
-    let Some((_, watcher)) = cached.as_mut() else {
-        thread::sleep(DORMANT_VNODE_SLICE);
-        return;
-    };
+    let watched_dir = watched_dir.clone();
 
     // Drain any stale events before checking existence to avoid missing a concurrent create.
     while matches!(watcher.wait_change(Duration::ZERO), Ok(true)) {}
@@ -1023,15 +1048,19 @@ fn wait_dormant_vnode(
     shared.dormant_vnode_waits.fetch_add(1, Ordering::AcqRel);
 
     while !shutdown.load(Ordering::Acquire) {
-        // Re-check immediately in case socket or target directory appeared right before wait.
-        if config.speak_socket_path.exists()
+        if config
+            .speak_socket_path
+            .as_deref()
+            .is_some_and(Path::exists)
             || config.owod_socket_path.as_deref().is_some_and(Path::exists)
         {
             return;
         }
-        // If a deeper parent directory (e.g. `.../owo/speak`) was just created, re-arm on it.
-        if let Some(deeper) = nearest_existing_dir(&config.speak_socket_path)
-            && deeper != dir
+        if let Some(deeper) = config
+            .speak_socket_path
+            .as_deref()
+            .and_then(nearest_existing_dir)
+            && deeper != watched_dir
         {
             return;
         }
@@ -1049,38 +1078,21 @@ fn wait_dormant_vnode(
 
 fn read_bounded_ndjson_line(
     stream: &mut UnixStream,
-    buf: &mut Vec<u8>,
     max_bytes: usize,
 ) -> io::Result<Option<String>> {
-    let mut byte = [0u8; 1];
-    loop {
-        match stream.read(&mut byte) {
-            Ok(0) => {
-                if buf.is_empty() {
-                    return Ok(None);
-                }
-                let line = String::from_utf8(std::mem::take(buf))
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                return Ok(Some(line));
-            }
-            Ok(_) => {
-                if byte[0] == b'\n' {
-                    let line = String::from_utf8(std::mem::take(buf))
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    return Ok(Some(line));
-                }
-                if buf.len() >= max_bytes {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "NDJSON line exceeds maximum allowed size",
-                    ));
-                }
-                buf.push(byte[0]);
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        }
+    let mut reader = BufReader::new(stream).take((max_bytes + 1) as u64);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line)?;
+    if n == 0 {
+        return Ok(None);
     }
+    if line.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "NDJSON line exceeds maximum allowed size",
+        ));
+    }
+    Ok(Some(line))
 }
 
 #[cfg(test)]
@@ -1122,9 +1134,9 @@ mod tests {
         expected: SpeakRecordingState,
         timeout: Duration,
     ) -> bool {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = Instant::now() + timeout;
         loop {
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 return false;
             }
@@ -1176,7 +1188,6 @@ mod tests {
 
     #[test]
     fn control_sock_ndjson_event_parser_table() {
-        // Active live_state values -> Some(true)
         for active_state in [
             "meeting",
             "listening",
@@ -1203,7 +1214,6 @@ mod tests {
             );
         }
 
-        // Idle/non-recording live_state values -> Some(false)
         for idle_state in ["idle", "ready", "stopped", "paused", "error"] {
             let line = json!({
                 "ok": true,
@@ -1221,7 +1231,6 @@ mod tests {
             );
         }
 
-        // meeting_state_changed -> Some(active)
         let start_meeting = json!({
             "ok": true,
             "data": {
@@ -1246,7 +1255,6 @@ mod tests {
         .to_string();
         assert_eq!(parse_control_sock_event_line(&stop_meeting), Some(false));
 
-        // Non-recording events and errors -> None
         let committed = json!({
             "ok": true,
             "data": {
@@ -1298,7 +1306,6 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = TestDir::new("owod")?;
         let owod_sock = dir.path().join("owod.sock");
-        let missing_speak = dir.path().join("speak/control.sock");
 
         let listener = CtlUnixListener::bind(&owod_sock)?;
         let server_done = Arc::new(AtomicBool::new(false));
@@ -1323,7 +1330,6 @@ mod tests {
             let max_frame = session.max_frame_bytes();
             let mut stream = session.into_inner();
 
-            // Expect `state.watch` request
             let Ok(Envelope::Req { id, method, params }) = read_frame(&mut stream, max_frame)
             else {
                 return;
@@ -1361,10 +1367,10 @@ mod tests {
             );
 
             let deltas = [
-                (true, false, false),  // meeting_active: true
-                (false, true, false),  // dictating: true
-                (false, false, false), // both false
-                (true, true, true),    // removed: true -> resets to false
+                (true, false, false),
+                (false, true, false),
+                (false, false, false),
+                (true, true, true),
             ];
             for (idx, (meeting, dictating, removed)) in deltas.into_iter().enumerate() {
                 thread::sleep(Duration::from_millis(30));
@@ -1398,11 +1404,10 @@ mod tests {
             }
         });
 
-        let watcher = SpeakWatcher::start(SpeakWatcherConfig::new(Some(owod_sock), missing_speak))?;
+        let watcher = SpeakWatcher::start(SpeakWatcherConfig::new(Some(owod_sock), None))?;
         let rx1 = watcher.subscribe();
         let rx2 = watcher.subscribe();
 
-        // Both subscribers see recording: true then cleared to false on removed: true.
         assert!(wait_for_state(
             &rx1,
             SpeakRecordingState {
@@ -1428,7 +1433,6 @@ mod tests {
             Duration::from_secs(3),
         ));
 
-        // Single shared watcher slot: 2 subscribers share 1 upstream connection.
         assert_eq!(watcher.connections_opened(), 1);
 
         server_done.store(true, Ordering::Release);
@@ -1445,14 +1449,12 @@ mod tests {
         let speak_dir = dir.path().join("s");
         let speak_sock = speak_dir.join("c.s");
 
-        // Start watcher while `speak/` directory and `control.sock` do NOT exist yet.
         let watcher = SpeakWatcher::start(SpeakWatcherConfig::new(
             Some(missing_owod),
-            speak_sock.clone(),
+            Some(speak_sock),
         ))?;
         let rx = watcher.subscribe();
 
-        // Wait briefly: watcher must sit dormant on EVFILT_VNODE with zero connections opened.
         thread::sleep(Duration::from_millis(120));
         assert_eq!(watcher.connections_opened(), 0);
         assert!(
@@ -1461,8 +1463,6 @@ mod tests {
             watcher.dormant_vnode_waits()
         );
 
-        // Now create `speak/control.sock` with `0600` atomically (staging dir rename)
-        // so `EVFILT_VNODE` wakes the watcher automatically with zero permission race.
         let staging_dir = dir.path().join("t");
         fs::create_dir_all(&staging_dir)?;
         fs::set_permissions(&staging_dir, fs::Permissions::from_mode(0o700))?;
@@ -1477,9 +1477,8 @@ mod tests {
             let Ok((mut stream, _)) = listener.accept() else {
                 return;
             };
-            let mut buf = Vec::new();
             let Ok(Some(req_line)) =
-                read_bounded_ndjson_line(&mut stream, &mut buf, MAX_SPEAK_NDJSON_LINE_BYTES)
+                read_bounded_ndjson_line(&mut stream, MAX_SPEAK_NDJSON_LINE_BYTES)
             else {
                 return;
             };
@@ -1567,13 +1566,35 @@ mod tests {
     }
 
     #[test]
+    fn stale_speak_socket_backs_off_without_busy_spin() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("st")?;
+        let stale_sock = dir.path().join("c.s");
+        {
+            let _listener = UnixListener::bind(&stale_sock)?;
+            fs::set_permissions(&stale_sock, fs::Permissions::from_mode(0o600))?;
+            // Dropping listener leaves a stale socket file on disk (ECONNREFUSED).
+        }
+
+        let watcher = SpeakWatcher::start(SpeakWatcherConfig::new(None, Some(stale_sock)))?;
+        thread::sleep(Duration::from_millis(200));
+        let waits = watcher.backoff_waits();
+        assert!(
+            (1..=5).contains(&waits),
+            "stale socket must back off via ReconnectMachine without busy-spinning, got {waits} waits"
+        );
+        assert_eq!(watcher.connections_opened(), 0);
+        watcher.stop();
+        Ok(())
+    }
+
+    #[test]
     fn host_bridge_dispatches_via_owod_and_falls_back_to_control_sock()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = TestDir::new("bridge")?;
-        let owod_sock = dir.path().join("owod.sock");
-        let speak_sock = dir.path().join("speak.sock");
+        let dir = TestDir::new("br")?;
+        let owod_sock = dir.path().join("o.s");
+        let speak_sock = dir.path().join("s.s");
 
-        // 1. Primary path: owod.sock command.invoke
+        // 1. Primary path: owod.sock command.invoke (works even when speak_socket_path is None)
         let owod_listener = CtlUnixListener::bind(&owod_sock)?;
         let owod_server = thread::spawn(move || {
             let Ok((stream, peer)) = owod_listener.accept_verified() else {
@@ -1615,7 +1636,7 @@ mod tests {
         let res = invoke_speak_meeting(
             SpeakMeetingAction::Start,
             Some(&owod_sock),
-            &speak_sock,
+            None,
             &PeerAuthPolicy::default(),
         )?;
         assert_eq!(res.transport, SpeakBridgeTransport::Owod);
@@ -1630,9 +1651,7 @@ mod tests {
             let Ok((mut stream, _)) = speak_listener.accept() else {
                 return;
             };
-            let mut buf = Vec::new();
-            let Ok(Some(line)) =
-                read_bounded_ndjson_line(&mut stream, &mut buf, MAX_SPEAK_NDJSON_LINE_BYTES)
+            let Ok(Some(line)) = read_bounded_ndjson_line(&mut stream, MAX_SPEAK_NDJSON_LINE_BYTES)
             else {
                 return;
             };
@@ -1656,7 +1675,7 @@ mod tests {
         let res = invoke_speak_meeting(
             SpeakMeetingAction::Stop,
             Some(&owod_sock),
-            &speak_sock,
+            Some(&speak_sock),
             &PeerAuthPolicy::default(),
         )?;
         assert_eq!(res.transport, SpeakBridgeTransport::ControlSock);

@@ -237,7 +237,7 @@ fn set_phase(phase: &AtomicU8, next: ClientPhase) {
     phase.store(next as u8, Ordering::Release);
 }
 
-fn is_security_error(err: &CtlError) -> bool {
+pub(crate) fn is_security_error(err: &CtlError) -> bool {
     matches!(
         err,
         CtlError::SymlinkRefused(_)
