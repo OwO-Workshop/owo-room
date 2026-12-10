@@ -9,9 +9,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    CommandInvokeParams, ErrorCode, ErrorObject, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION,
-    PeerAuthPolicy, PollInterest, ServiceHealthStatus, UpdateDrainParams, UpdatePrepareParams,
-    VerifiedPeer, wait_ready,
+    CommandInvokeParams, ErrorCode, ErrorObject, LogContext, LogLevel, MIN_PROTOCOL_VERSION,
+    PROTOCOL_VERSION, PeerAuthPolicy, PollInterest, ServiceHealthStatus, UpdateDrainParams,
+    UpdatePrepareParams, VerifiedPeer, wait_ready,
 };
 use owo_room_core::approval::AdmitApprovalStore;
 use owo_room_core::config::{ConfigError, RoomConfig};
@@ -34,6 +34,7 @@ use crate::daemon::{
     CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, SessionGuard,
     set_current_thread_utility_qos,
 };
+use crate::logging::{LoggingConfigWatcher, emit_room_log};
 use crate::mux_sync::{MuxSyncConfig, MuxSyncHandle};
 use crate::policy::{CallerContext, ClaimedActor, RoomPolicy};
 use crate::speak_watcher::{SpeakWatcher, SpeakWatcherConfig};
@@ -64,6 +65,8 @@ pub struct RoomServiceConfig {
     pub socket_path: PathBuf,
     /// Path to `~/.config/owo/room.toml`.
     pub config_path: PathBuf,
+    /// Optional path to `~/.config/owo/owo.toml` for standalone `kqueue` `[logging]` hot reload.
+    pub owo_config_path: Option<PathBuf>,
     /// Optional `owod.sock` path for outbound control-plane registration.
     pub owod_socket_path: Option<PathBuf>,
     /// Optional Pillar 1 fallback `speak/control.sock` path (defaults to `~/Library/Application Support/owo/speak/control.sock`).
@@ -95,6 +98,7 @@ impl RoomServiceConfig {
         Self {
             socket_path,
             config_path,
+            owo_config_path: None,
             owod_socket_path: None,
             speak_socket_path: None,
             mux_socket_path: None,
@@ -353,6 +357,18 @@ pub fn run_daemon_with_mux(
             RoomConfig::default()
         }
     };
+    let logging_watcher = cfg
+        .owo_config_path
+        .as_ref()
+        .filter(|p| p.parent().is_some_and(std::path::Path::exists))
+        .and_then(|path| match LoggingConfigWatcher::start(path.clone()) {
+            Ok(w) => Some(w),
+            Err(err) => {
+                eprintln!("owo-roomd: logging config watcher disabled: {err}");
+                None
+            }
+        });
+
     let config_watcher = if cfg.config_path.parent().is_some_and(|p| p.exists()) {
         match ConfigWatcher::start(cfg.config_path.clone(), initial_cfg) {
             Ok(w) => Some(w),
@@ -432,6 +448,7 @@ pub fn run_daemon_with_mux(
     let ctl_handle = if let Some(owod_sock) = cfg.owod_socket_path.clone() {
         let mut client_cfg = CtlClientConfig::new(owod_sock, listener.path().map(PathBuf::from));
         client_cfg.peer_policy = cfg.peer_policy.clone();
+        client_cfg.subscribe_logging = true;
         match CtlClientHandle::spawn_with_dispatcher(
             client_cfg,
             session_guard.clone(),
@@ -455,6 +472,22 @@ pub fn run_daemon_with_mux(
         Arc::clone(&shutdown),
         config_watcher,
     ));
+
+    let mut start_fields = Map::new();
+    start_fields.insert("launchd".to_owned(), Value::Bool(cfg.launchd));
+    start_fields.insert("zero_idle_ports".to_owned(), Value::Bool(ZERO_IDLE_PORTS));
+    start_fields.insert("has_owod".to_owned(), Value::Bool(ctl_handle.is_some()));
+    start_fields.insert(
+        "has_logging_watcher".to_owned(),
+        Value::Bool(logging_watcher.is_some()),
+    );
+    emit_room_log(
+        LogLevel::Info,
+        "room::service",
+        "daemon.started",
+        LogContext::default(),
+        start_fields,
+    );
 
     let mut workers: Vec<JoinHandle<()>> = Vec::new();
 
@@ -486,10 +519,23 @@ pub fn run_daemon_with_mux(
             match listener.accept_verified() {
                 Ok((stream, peer)) => {
                     let Some(permit) = service.connection_gate().try_enter() else {
-                        eprintln!(
-                            "owo-roomd: refused peer pid={}: connection limit ({}) reached",
-                            peer.pid,
-                            service.connection_gate().max_connections()
+                        let mut fields = Map::new();
+                        fields.insert(
+                            "peer_pid".to_owned(),
+                            Value::Number(serde_json::Number::from(peer.pid)),
+                        );
+                        fields.insert(
+                            "max_connections".to_owned(),
+                            Value::Number(serde_json::Number::from(
+                                service.connection_gate().max_connections(),
+                            )),
+                        );
+                        emit_room_log(
+                            LogLevel::Warn,
+                            "room::service",
+                            "control.connection_refused",
+                            LogContext::default(),
+                            fields,
                         );
                         drop(stream);
                         continue;
@@ -542,7 +588,15 @@ pub fn run_daemon_with_mux(
                     break;
                 }
                 Err(err) => {
-                    eprintln!("owo-roomd: accept/auth rejected peer: {err}");
+                    let mut fields = Map::new();
+                    fields.insert("error".to_owned(), Value::String(err.to_string()));
+                    emit_room_log(
+                        LogLevel::Warn,
+                        "room::service",
+                        "control.accept_rejected",
+                        LogContext::default(),
+                        fields,
+                    );
                     break;
                 }
             }
@@ -551,6 +605,9 @@ pub fn run_daemon_with_mux(
 
     if let Some(handle) = ctl_handle {
         handle.stop();
+    }
+    if let Some(watcher) = logging_watcher {
+        watcher.stop();
     }
     if let Some(watcher) = speak_watcher {
         watcher.stop();
@@ -562,6 +619,19 @@ pub fn run_daemon_with_mux(
     for worker in workers {
         let _ = worker.join();
     }
+
+    let mut stop_fields = Map::new();
+    stop_fields.insert(
+        "uptime_secs".to_owned(),
+        Value::Number(serde_json::Number::from(service.uptime_secs())),
+    );
+    emit_room_log(
+        LogLevel::Info,
+        "room::service",
+        "daemon.shutdown",
+        LogContext::default(),
+        stop_fields,
+    );
 
     // Release any active OwO Mux session before exiting on SIGTERM / SIGINT / update.drain.
     mux_sync.on_room_stopped();

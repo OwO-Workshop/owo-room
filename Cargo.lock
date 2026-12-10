@@ -555,6 +555,7 @@ dependencies = [
  "axum",
  "futures-util",
  "lru",
+ "owo-ctl",
  "owo-room-core",
  "rust-embed",
  "serde",

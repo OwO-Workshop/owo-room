@@ -2,7 +2,7 @@
 //! running on `QOS_CLASS_UTILITY` with atomic-rename detection and last-known-good rollback.
 
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,11 +12,14 @@ use std::time::Duration;
 
 use owo_ctl::error::CtlError;
 use owo_ctl::io_poll::DirWatcher;
+use owo_ctl::{LogContext, LogLevel};
 use owo_room_core::config::RoomConfig;
 use owo_room_core::paths::{PathError, open_dir_nofollow};
+use serde_json::{Map, Value};
 use thiserror::Error;
 
 use crate::daemon::set_current_thread_utility_qos;
+use crate::logging::emit_room_log;
 
 const WATCH_WAIT_TIMEOUT: Duration = Duration::from_millis(50);
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(2);
@@ -171,13 +174,58 @@ fn watch_loop<F>(
 {
     let mut last_fingerprint = file_fingerprint(config_path);
 
+    while wait_for_file_change(&mut dir_watcher, config_path, &mut last_fingerprint, stop) {
+        match RoomConfig::load_from_path(config_path) {
+            Ok(new_cfg) => {
+                let mut guard = match config.write() {
+                    Ok(g) => g,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if *guard != new_cfg {
+                    *guard = new_cfg.clone();
+                    drop(guard);
+                    let mut fields = Map::new();
+                    fields.insert(
+                        "max_peers".to_owned(),
+                        Value::Number(serde_json::Number::from(new_cfg.session.max_peers)),
+                    );
+                    emit_room_log(
+                        LogLevel::Info,
+                        "room::config_watch",
+                        "config.reloaded",
+                        LogContext::default(),
+                        fields,
+                    );
+                    on_event(WatchEvent::Reloaded(new_cfg));
+                }
+            }
+            Err(err) => {
+                let err_msg = err.to_string();
+                log_reload_error(&err_msg);
+                on_event(WatchEvent::Rejected {
+                    path: config_path.to_path_buf(),
+                    error: err_msg,
+                });
+            }
+        }
+    }
+}
+
+/// Waits for `target_path`'s [`FileFingerprint`] to change using `dir_watcher` with a
+/// bounded 2 ms trailing debounce. Returns `true` when a change occurred or `false` on `stop`.
+pub(crate) fn wait_for_file_change(
+    dir_watcher: &mut DirWatcher,
+    target_path: &Path,
+    last_fingerprint: &mut Option<FileFingerprint>,
+    stop: &AtomicBool,
+) -> bool {
     while !stop.load(Ordering::Acquire) {
         match dir_watcher.wait_change(WATCH_WAIT_TIMEOUT) {
             Ok(true) => {
                 // Coalesce rapid atomic rename/write bursts with a bounded 2 ms trailing debounce.
                 for _ in 0..MAX_DEBOUNCE_ITERS {
                     if stop.load(Ordering::Acquire) {
-                        return;
+                        return false;
                     }
                     match dir_watcher.wait_change(DEBOUNCE_WINDOW) {
                         Ok(true) => continue,
@@ -188,76 +236,40 @@ fn watch_loop<F>(
             Ok(false) => {}
             Err(_) => {
                 if stop.load(Ordering::Acquire) {
-                    break;
+                    return false;
                 }
+                thread::sleep(WATCH_WAIT_TIMEOUT);
             }
         }
 
         if stop.load(Ordering::Acquire) {
-            break;
+            return false;
         }
 
-        // Skip unrelated directory events (e.g. sibling configs or pre-rename temp files),
-        // while still detecting in-place writes on timeout wakes.
-        let current_fingerprint = file_fingerprint(config_path);
-        if current_fingerprint == last_fingerprint {
-            continue;
-        }
-        last_fingerprint = current_fingerprint;
-
-        match RoomConfig::load_from_path(config_path) {
-            Ok(new_cfg) => {
-                let mut guard = match config.write() {
-                    Ok(g) => g,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                if *guard != new_cfg {
-                    *guard = new_cfg.clone();
-                    drop(guard);
-                    on_event(WatchEvent::Reloaded(new_cfg));
-                }
-            }
-            Err(err) => {
-                let err_msg = err.to_string();
-                log_reload_error(config_path, &err_msg);
-                on_event(WatchEvent::Rejected {
-                    path: config_path.to_path_buf(),
-                    error: err_msg,
-                });
-            }
+        // Skip unrelated directory events while still detecting in-place writes on timeout wakes.
+        let current_fingerprint = file_fingerprint(target_path);
+        if current_fingerprint != *last_fingerprint {
+            *last_fingerprint = current_fingerprint;
+            return true;
         }
     }
+    false
 }
 
-fn log_reload_error(path: &Path, error: &str) {
-    let escaped_path = escape_json_str(&path.display().to_string());
-    let escaped_err = escape_json_str(error);
-    let _ = writeln!(
-        io::stderr(),
-        "{{\"level\":\"error\",\"event\":\"config_reload_failed\",\"path\":\"{escaped_path}\",\"error\":\"{escaped_err}\"}}"
+fn log_reload_error(error: &str) {
+    let mut fields = Map::new();
+    fields.insert("error".to_owned(), Value::String(error.to_owned()));
+    emit_room_log(
+        LogLevel::Error,
+        "room::config_watch",
+        "config.reload_failed",
+        LogContext::default(),
+        fields,
     );
 }
 
-fn escape_json_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
-            }
-            c => out.push(c),
-        }
-    }
-    out
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
+pub(crate) struct FileFingerprint {
     ino: u64,
     size: u64,
     mtime: i64,
@@ -265,7 +277,7 @@ struct FileFingerprint {
     is_symlink: bool,
 }
 
-fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
+pub(crate) fn file_fingerprint(path: &Path) -> Option<FileFingerprint> {
     let meta = fs::symlink_metadata(path).ok()?;
     Some(FileFingerprint {
         ino: meta.ino(),

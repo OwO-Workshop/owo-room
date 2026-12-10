@@ -179,12 +179,21 @@ where
 
             let explicit_config = config.is_some();
             let config_path = config.unwrap_or_else(|| paths.config_file());
+            let owo_config_path = paths.config_dir().join("owo.toml");
+            if let Err(log_err) = owo_roomd::logging::init_room_logger(Some(&owo_config_path), None)
+            {
+                let _ = writeln!(
+                    err,
+                    "{DAEMON_BIN_NAME}: structured logger disabled (continuing): {log_err}"
+                );
+            }
             let owod_socket_path = owo_ctl::resolve_socket_path().ok();
 
             let mut svc_cfg = RoomServiceConfig::new(socket_path, config_path);
             svc_cfg.launchd = launchd;
             svc_cfg.explicit_socket = explicit_socket;
             svc_cfg.explicit_config = explicit_config;
+            svc_cfg.owo_config_path = Some(owo_config_path);
             svc_cfg.owod_socket_path = owod_socket_path;
             svc_cfg.speak_socket_path =
                 owo_roomd::speak_watcher::default_speak_control_socket_path();

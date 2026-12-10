@@ -36,17 +36,18 @@ use axum::routing::get;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, StreamExt};
-use owo_ctl::{PeerAuthPolicy, set_nosigpipe, verify_peer_with_policy};
+use owo_ctl::{LogContext, LogLevel, PeerAuthPolicy, set_nosigpipe, verify_peer_with_policy};
 use owo_room_core::ALLOW_UNAPPROVED_REMOTE_INPUT;
 use owo_room_core::approval::ApprovalId;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream as TokioUnixStream;
 use tokio::sync::broadcast;
 
 use crate::kill_switch::{ActivePtyStreamGuard, KillSwitch};
+use crate::logging::emit_room_log;
 use crate::pty_audit::{PtyAuditEvent, PtyAuditLogger};
 use crate::pty_grants::{GrantEvent, PtyGrant, PtyGrantStore, PtyMode};
 
@@ -235,19 +236,23 @@ async fn pty_ws_upgrade_handler(
 ) -> Response {
     // Fail-closed: kill-switch active -> uniform 403.
     if state.kill_switch.is_triggered() {
+        emit_pty_reject("kill_switch");
         return uniform_forbidden_response();
     }
 
     // Parse NonZeroU64 session_id -> invalid or 0 returns uniform 403.
     let Ok(parsed_u64) = session_id_raw.parse::<u64>() else {
+        emit_pty_reject("invalid_session_id");
         return uniform_forbidden_response();
     };
     let Some(session_id) = NonZeroU64::new(parsed_u64) else {
+        emit_pty_reject("invalid_session_id");
         return uniform_forbidden_response();
     };
 
     // Authenticate peer identity -> missing/invalid returns uniform 403.
     let Some(peer_id) = (state.peer_auth)(&headers) else {
+        emit_pty_reject("unauthenticated");
         return uniform_forbidden_response();
     };
 
@@ -257,11 +262,13 @@ async fn pty_ws_upgrade_handler(
             .grants
             .lookup_and_subscribe(&peer_id, session_id, Instant::now())
     else {
+        emit_pty_reject("no_active_grant");
         return uniform_forbidden_response();
     };
 
     // Register stream with kill-switch atomically before upgrade.
     let Ok(stream_guard) = state.kill_switch.register_stream() else {
+        emit_pty_reject("kill_switch");
         return uniform_forbidden_response();
     };
 
@@ -391,6 +398,7 @@ async fn run_pty_bridge_session(
             mode: current_grant.mode,
         },
     );
+    emit_pty_lifecycle("pty.connected", &current_grant, None);
 
     let mut watch_violations: u32 = 0;
     let disconnect_reason: String;
@@ -465,6 +473,7 @@ async fn run_pty_bridge_session(
                             disconnect_reason = "client_write_failed".to_owned();
                             break;
                         }
+                        emit_pty_lifecycle("pty.grant_elevated", &current_grant, None);
                     }
                     Ok(GrantEvent::Revoked { reason }) => {
                         let _ = send_ws_close(&mut ws_tx, WS_CLOSE_POLICY_VIOLATION, &reason).await;
@@ -640,6 +649,7 @@ async fn run_pty_bridge_session(
         }
     }
 
+    emit_pty_lifecycle("pty.disconnected", &current_grant, Some(&disconnect_reason));
     record_audit(
         state.audit.as_deref(),
         &PtyAuditEvent::PtyDisconnected {
@@ -647,6 +657,41 @@ async fn run_pty_bridge_session(
             mux_session_id: current_grant.mux_session_id.get(),
             reason: disconnect_reason,
         },
+    );
+}
+
+fn emit_pty_reject(reason: &str) {
+    let mut fields = Map::new();
+    fields.insert("reason".to_owned(), Value::String(reason.to_owned()));
+    emit_room_log(
+        LogLevel::Warn,
+        "room::pty_bridge",
+        "pty.handshake_rejected",
+        LogContext::default(),
+        fields,
+    );
+}
+
+fn emit_pty_lifecycle(event: &str, grant: &PtyGrant, reason: Option<&str>) {
+    let mut fields = Map::new();
+    fields.insert("peer_id".to_owned(), Value::String(grant.peer_id.clone()));
+    fields.insert(
+        "mux_session_id".to_owned(),
+        Value::Number(serde_json::Number::from(grant.mux_session_id.get())),
+    );
+    fields.insert(
+        "mode".to_owned(),
+        Value::String(grant.mode.as_str().to_owned()),
+    );
+    if let Some(r) = reason {
+        fields.insert("reason".to_owned(), Value::String(r.to_owned()));
+    }
+    emit_room_log(
+        LogLevel::Info,
+        "room::pty_bridge",
+        event,
+        LogContext::default(),
+        fields,
     );
 }
 

@@ -13,9 +13,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use owo_ctl::{LogContext, LogLevel};
+use serde_json::{Map, Value};
 use thiserror::Error;
 use tokio::sync::{Notify, watch};
 
+use crate::logging::emit_room_log;
 use crate::pty_audit::{PtyAuditEvent, PtyAuditLogger};
 use crate::pty_grants::PtyGrantStore;
 
@@ -166,6 +169,27 @@ impl KillSwitch {
                 elapsed_ms,
             });
         }
+        let mut fields = Map::new();
+        fields.insert("newly_triggered".to_owned(), Value::Bool(newly_triggered));
+        fields.insert(
+            "revoked_grant_count".to_owned(),
+            Value::Number(serde_json::Number::from(revoked_grant_count)),
+        );
+        fields.insert(
+            "severed_stream_count".to_owned(),
+            Value::Number(serde_json::Number::from(severed_stream_count)),
+        );
+        fields.insert(
+            "elapsed_ms".to_owned(),
+            Value::Number(serde_json::Number::from(elapsed_ms)),
+        );
+        emit_room_log(
+            LogLevel::Warn,
+            "room::kill_switch",
+            "pty.kill_switch_triggered",
+            LogContext::default(),
+            fields,
+        );
         KillSwitchReport {
             newly_triggered,
             revoked_grant_count,

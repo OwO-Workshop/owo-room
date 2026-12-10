@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
 lru = "0.19"
+owo-ctl = { version = "2.0.0", path = "../../.owo-spec/crates/owo-ctl" }
 owo-room-core.workspace = true
 rust-embed = "8"
 serde.workspace = true
