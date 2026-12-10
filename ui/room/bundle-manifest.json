@@ -5,8 +5,8 @@
   "entry": "index.html",
   "files": {
     "app.js": {
-      "sha256": "cf29c12a636fad8d55165f48ebf45946a4af34122bc4641da088b86626f70c20",
-      "bytes": 26513
+      "sha256": "a159db1725f9b4aeb39eb12bdfc0c23562ba37c91ef83be791065d6a3e649e4d",
+      "bytes": 30543
     },
     "assets/product-icons/svg/owo-room.svg": {
       "sha256": "519f125d3ab36a256f70a37a0d4aed1ca8ee49365a543475c9c0be9186cf4c02",
@@ -17,8 +17,8 @@
       "bytes": 8861
     },
     "styles.css": {
-      "sha256": "a9d35fda2885514806a7d1c527fb531b009f4ab181b9ff007e226e2c9ee17b50",
-      "bytes": 2547
+      "sha256": "cde2de3e6f60035baf9df88098896279db7a48746e14d8e747a54311358a77d5",
+      "bytes": 2505
     },
     "themes/themes.css": {
       "sha256": "595d02da9f607f2e492a2ccaf38be53ecd211ba7890799c6446818a9aff37247",

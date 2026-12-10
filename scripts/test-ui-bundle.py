@@ -6,7 +6,6 @@ import json
 import os
 import re
 import shutil
-import stat
 import subprocess
 import sys
 import tempfile
@@ -54,6 +53,41 @@ class RoomComponentManifestTests(unittest.TestCase):
 
         for req in schema["required"]:
             self.assertIn(req, manifest)
+
+        self.assertEqual(manifest["schema_version"], 1)
+        self.assertEqual(manifest["service_id"], "room")
+        self.assertEqual(manifest["display_name"], "OwO Room")
+        self.assertEqual(manifest["binary_path"], "libexec/owo-roomd")
+        self.assertEqual(manifest["default_policy_tier"], "read-only")
+        self.assertEqual(manifest["config_schema_path"], "share/owo/schemas/room.schema.json")
+        self.assertEqual(manifest["csp_opt_in"], [])
+        self.assertIs(manifest["supports_mux_metal_stage"], False)
+        self.assertLessEqual(len(manifest["direct_socket"].encode("utf-8")), 103)
+        self.assertRegex(manifest["config_file"], r"^[a-z0-9][a-z0-9_-]{0,31}\.toml$")
+
+        purge = manifest["purge_metadata"]
+        purge_allowed = set(schema["$defs"]["purgeMetadata"]["properties"].keys())
+        self.assertEqual(set(purge.keys()) - purge_allowed, set())
+        self.assertEqual(
+            purge,
+            {
+                "runtime_dir": "room",
+                "bundle_id": "dev.constdecimalserrno.owo-room",
+                "keychain_service": "dev.constdecimalserrno.owo-room",
+                "tcc_reset": False,
+            },
+        )
+
+        cold = manifest["cold_start"]
+        cold_allowed = set(schema["$defs"]["coldStart"]["properties"].keys())
+        self.assertEqual(set(cold.keys()) - cold_allowed, set())
+        self.assertEqual(
+            cold,
+            {
+                "kind": "launchd",
+                "label": "dev.constdecimalserrno.owo-roomd",
+            },
+        )
 
         self.assertIn("ui_surface", manifest)
         ui_surface = manifest["ui_surface"]

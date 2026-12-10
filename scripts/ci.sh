@@ -44,66 +44,6 @@ else
   echo "cargo-deny not installed in PATH; skipping local deny check (enforced in CI)"
 fi
 
-echo "==> Validating share/owo/components/room.json against component-manifest.schema.json"
-python3 - <<'PY'
-import json
-import re
-import sys
-
-with open(".owo-spec/schemas/v1/component-manifest.schema.json", "r", encoding="utf-8") as fh:
-    schema = json.load(fh)
-with open("share/owo/components/room.json", "r", encoding="utf-8") as fh:
-    manifest = json.load(fh)
-
-assert isinstance(manifest, dict), "room.json must be a JSON object"
-allowed_keys = set(schema["properties"].keys())
-unknown = set(manifest.keys()) - allowed_keys
-assert not unknown, f"room.json contains unknown keys (additionalProperties: false): {sorted(unknown)}"
-assert "csp" not in manifest, "room.json must not contain legacy 'csp' key"
-
-for req in schema["required"]:
-    assert req in manifest, f"room.json missing required key: {req}"
-
-assert manifest["schema_version"] == 1
-assert manifest["service_id"] == "room"
-assert manifest["display_name"] == "OwO Room"
-assert manifest["binary_path"] == "libexec/owo-roomd"
-assert manifest["default_policy_tier"] == "read-only"
-assert manifest["config_schema_path"] == "share/owo/schemas/room.schema.json"
-assert manifest["csp_opt_in"] == []
-assert manifest["supports_mux_metal_stage"] is False
-assert len(manifest["direct_socket"].encode("utf-8")) <= 103
-assert re.match(r"^[a-z0-9][a-z0-9_-]{0,31}\.toml$", manifest["config_file"])
-
-ui_surface = manifest["ui_surface"]
-ui_allowed = set(schema["$defs"]["uiSurface"]["properties"].keys())
-assert not (set(ui_surface.keys()) - ui_allowed), f"unknown ui_surface keys: {set(ui_surface.keys()) - ui_allowed}"
-for req in schema["$defs"]["uiSurface"]["required"]:
-    assert req in ui_surface, f"ui_surface missing required key: {req}"
-assert ui_surface["surface"] == "room"
-assert ui_surface["bundle_dir"] == "share/owo/ui/room"
-assert ui_surface["icon"] == "owo-room"
-
-purge = manifest["purge_metadata"]
-purge_allowed = set(schema["$defs"]["purgeMetadata"]["properties"].keys())
-assert not (set(purge.keys()) - purge_allowed), f"unknown purge_metadata keys: {set(purge.keys()) - purge_allowed}"
-assert purge == {
-    "runtime_dir": "room",
-    "bundle_id": "dev.constdecimalserrno.owo-room",
-    "keychain_service": "dev.constdecimalserrno.owo-room",
-    "tcc_reset": False,
-}, f"unexpected purge_metadata: {purge}"
-
-cold = manifest["cold_start"]
-cold_allowed = set(schema["$defs"]["coldStart"]["properties"].keys())
-assert not (set(cold.keys()) - cold_allowed), f"unknown cold_start keys: {set(cold.keys()) - cold_allowed}"
-assert cold == {
-    "kind": "launchd",
-    "label": "dev.constdecimalserrno.owo-roomd",
-}, f"unexpected cold_start: {cold}"
-print("room.json validated cleanly against component-manifest.schema.json")
-PY
-
 echo "==> Rendering and linting launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl"
 CI_TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/owo-room-ci.XXXXXX")"
 trap 'rm -rf -- "$CI_TMP_DIR"' EXIT

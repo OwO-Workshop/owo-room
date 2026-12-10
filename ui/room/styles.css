@@ -32,10 +32,6 @@
   gap: 16px;
 }
 
-.room-banners:empty {
-  display: none;
-}
-
 .room-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.1fr) minmax(0, 0.9fr);

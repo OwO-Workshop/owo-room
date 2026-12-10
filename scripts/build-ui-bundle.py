@@ -64,7 +64,7 @@ EXTERNAL_ASSET_RE = re.compile(
     )
     """
 )
-INLINE_SCRIPT_RE = re.compile(r"<script\b(?![^>]*\bsrc=)[^>]*>", re.IGNORECASE)
+INLINE_SCRIPT_RE = re.compile(r"<script\b(?![^>]*\s+src\s*=)[^>]*>", re.IGNORECASE)
 INLINE_STYLE_TAG_RE = re.compile(r"<style\b[^>]*>", re.IGNORECASE)
 INLINE_HANDLER_RE = re.compile(r"\bon[a-z]+\s*=", re.IGNORECASE)
 INLINE_STYLE_ATTR_RE = re.compile(r"\bstyle\s*=", re.IGNORECASE)
@@ -127,6 +127,8 @@ def sync_spec_assets(bundle_dir: Path, *, check_only: bool) -> None:
                     f"synced asset '{dst_rel}' drifted from .owo-spec/{src_rel}; run scripts/build-ui-bundle.py"
                 )
         else:
+            if dst.is_symlink():
+                raise BundleError(f"symlink refused at destination path: '{dst}'")
             dst.parent.mkdir(parents=True, exist_ok=True)
             os.chmod(dst.parent, 0o755)
             dst.write_bytes(src_bytes)
@@ -295,7 +297,9 @@ def main(argv: list[str]) -> int:
         if args.check:
             if not manifest_path.exists() or manifest_path.is_symlink():
                 raise BundleError(f"missing {manifest_path}")
-            check_mode_and_type(manifest_path, expect_dir=False)
+            st = check_mode_and_type(manifest_path, expect_dir=False)
+            if st.st_size > MAX_MANIFEST_BYTES:
+                raise BundleError("bundle-manifest.json exceeds 256 KiB limit")
             actual = manifest_path.read_text(encoding="utf-8")
             if actual != expected:
                 raise BundleError(

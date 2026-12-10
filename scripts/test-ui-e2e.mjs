@@ -139,12 +139,12 @@ function sendJson(res, status, obj) {
 
 function handleApi(pathname, method, body, backend, res) {
   if (pathname === '/api/theme' && method === 'GET') {
-    sendJson(res, 200, { preset: backend.theme });
+    sendJson(res, 200, { active_preset: backend.theme });
     return;
   }
   if (pathname === '/api/theme' && method === 'POST') {
     backend.theme = body.preset || 'owo_brass';
-    sendJson(res, 200, { preset: backend.theme });
+    sendJson(res, 200, { active_preset: backend.theme });
     return;
   }
   if (pathname === '/api/approve/confirm' && method === 'POST') {
@@ -168,7 +168,7 @@ function handleApi(pathname, method, body, backend, res) {
     sendJson(res, 503, { error: 'owo-roomd socket unavailable' });
     return;
   }
-  if (backend.daemonMode === 'starting' && tool === 'owo_room_status') {
+  if (backend.daemonMode === 'starting' && tool === 'status') {
     sendJson(res, 200, {
       daemon_state: 'starting',
       message: 'OwO Room daemon (owo-roomd) is starting up...',
@@ -177,7 +177,7 @@ function handleApi(pathname, method, body, backend, res) {
   }
 
   switch (tool) {
-    case 'owo_room_status':
+    case 'status':
       sendJson(res, 200, {
         service: 'room',
         version: '0.1.0',
@@ -187,26 +187,25 @@ function handleApi(pathname, method, body, backend, res) {
         shared_terminal_count: backend.terminals.length,
         recording_active: backend.recording.recording,
         ingress_status: backend.ingressStatus,
-        knocks: backend.knocks,
       });
       return;
-    case 'owo_room_list_peers':
+    case 'list_peers':
       sendJson(res, 200, { peers: backend.peers });
       return;
-    case 'owo_room_get_recording_state':
+    case 'get_recording_state':
       sendJson(res, 200, {
         speak_available: backend.recording.speak_available,
         recording: backend.recording.recording,
         require_visible_indicator: true,
       });
       return;
-    case 'owo_room_list_shared_terminals':
+    case 'list_shared_terminals':
       sendJson(res, 200, { terminals: backend.terminals, allow_unapproved_remote_input: false });
       return;
-    case 'owo_room_list_approvals':
+    case 'list_approvals':
       sendJson(res, 200, { approvals: backend.knocks });
       return;
-    case 'owo_room_start_room': {
+    case 'start_room': {
       const mode = body.private ? 'serve' : body.lan ? 'lan' : body.url ? 'custom' : 'funnel';
       backend.room = {
         room_id: 'rm_test_01',
@@ -219,38 +218,52 @@ function handleApi(pathname, method, body, backend, res) {
       sendJson(res, 200, { status: 'started', room: backend.room });
       return;
     }
-    case 'owo_room_stop_room':
+    case 'stop_room':
       backend.room = null;
       backend.peers = [];
       backend.knocks = [];
       backend.terminals = [];
       sendJson(res, 200, { status: 'stopped' });
       return;
-    case 'owo_room_admit_peer': {
-      const knock = backend.knocks.find(
-        (k) => (body.peer_id && k.peer_id === body.peer_id) || (body.knock_id && k.knock_id === body.knock_id)
-      );
-      const peerId = body.peer_id || (knock && knock.peer_id) || 'peer-unknown';
-      backend.knocks = backend.knocks.filter((k) => k.peer_id !== peerId && k.knock_id !== body.knock_id);
+    case 'admit_peer': {
+      const knock = backend.knocks.find((k) => {
+        const meta = k.metadata || {};
+        return (
+          (body.peer_id && (k.peer_id === body.peer_id || meta.peer_id === body.peer_id)) ||
+          (body.knock_id && (k.knock_id === body.knock_id || meta.knock_id === body.knock_id))
+        );
+      });
+      const knockMeta = (knock && knock.metadata) || {};
+      const peerId = body.peer_id || (knock && knock.peer_id) || knockMeta.peer_id || 'peer-unknown';
+      backend.knocks = backend.knocks.filter((k) => {
+        const meta = k.metadata || {};
+        return (
+          k.peer_id !== peerId &&
+          meta.peer_id !== peerId &&
+          k.knock_id !== body.knock_id &&
+          meta.knock_id !== body.knock_id
+        );
+      });
       backend.peers.push({
         peer_id: peerId,
-        display_name: (knock && knock.display_name) || peerId,
+        display_name: (knock && knock.display_name) || knockMeta.display_name || peerId,
         admitted_at_unix_ms: Date.now(),
       });
       sendJson(res, 200, { status: 'admitted', peer_id: peerId });
       return;
     }
-    case 'owo_room_reject_knock':
-      backend.knocks = backend.knocks.filter(
-        (k) => k.knock_id !== body.knock_id && k.peer_id !== body.knock_id
-      );
+    case 'reject_knock':
+      backend.knocks = backend.knocks.filter((k) => {
+        const meta = k.metadata || {};
+        return k.knock_id !== body.knock_id && meta.knock_id !== body.knock_id && k.peer_id !== body.knock_id;
+      });
       sendJson(res, 200, { status: 'rejected' });
       return;
-    case 'owo_room_kick_peer':
+    case 'kick_peer':
       backend.peers = backend.peers.filter((p) => p.peer_id !== body.peer_id);
       sendJson(res, 200, { status: 'kicked', peer_id: body.peer_id });
       return;
-    case 'owo_room_share_terminal':
+    case 'share_terminal':
       backend.terminals.push({
         pane_id: body.pane_id,
         read_only: body.read_only !== false,
@@ -259,7 +272,7 @@ function handleApi(pathname, method, body, backend, res) {
       });
       sendJson(res, 200, { status: 'shared', pane_id: body.pane_id });
       return;
-    case 'owo_room_revoke_terminal_share':
+    case 'revoke_terminal_share':
       backend.terminals = backend.terminals.filter((t) => t.pane_id !== body.pane_id);
       sendJson(res, 200, { status: 'revoked', pane_id: body.pane_id });
       return;
@@ -321,9 +334,11 @@ async function run() {
   });
 
   try {
-    // 1. Load under STRICT_CSP and assert zero errors / violations.
+    // 1. Load under STRICT_CSP, verify #t=<token> scrubbed from location.hash, and assert zero errors / violations.
     await page.goto(`http://127.0.0.1:${port}/room#t=${token}`, { waitUntil: 'networkidle' });
     await page.waitForSelector('.owo-product-badge');
+    const hashAfterBoot = await page.evaluate(() => location.hash);
+    assert.equal(hashAfterBoot, '', 'loopback bearer token must be scrubbed from location.hash');
 
     // 2. Iterate all 9 OwOUI.PRESETS themes.
     const presets = await page.evaluate(() => Array.from(window.OwOUI.PRESETS));
@@ -365,25 +380,31 @@ async function run() {
     await page.click('#btn-start-room');
     await page.waitForFunction(() => document.getElementById('room-status-pill').textContent.includes('Active'));
 
-    // 4. Knocking guests -> Pillar 5 OwOUI.confirmApproval for Approve and Deny.
+    // 4. Knocking guests (using real owo-roomd nested ApprovalCard.metadata shape) -> Pillar 5 OwOUI.confirmApproval for Approve and Deny.
     backend.knocks.push(
       {
-        knock_id: 'knk_alice',
         approval_id: 'apr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-        peer_id: 'peer-alice',
-        display_name: 'Alice',
-        fingerprint: 'fp-alice-1234',
         action: 'owo_room_admit_peer',
         state: 'pending',
+        metadata: {
+          knock_id: 'knk_alice',
+          peer_id: 'peer-alice',
+          display_name: 'Alice',
+          fingerprint: 'fp-alice-1234',
+          user_agent: 'Safari/18',
+        },
       },
       {
-        knock_id: 'knk_mallory',
         approval_id: 'apr_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
-        peer_id: 'peer-mallory',
-        display_name: 'Mallory',
-        fingerprint: 'fp-mallory-9999',
         action: 'owo_room_admit_peer',
         state: 'pending',
+        metadata: {
+          knock_id: 'knk_mallory',
+          peer_id: 'peer-mallory',
+          display_name: 'Mallory',
+          fingerprint: 'fp-mallory-9999',
+          user_agent: 'Chrome/132',
+        },
       }
     );
     await page.click('#btn-refresh');

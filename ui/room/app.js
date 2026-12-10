@@ -8,13 +8,15 @@
   const state = {
     daemonState: 'starting', // 'online' | 'starting' | 'offline'
     daemonMessage: '',
-    room: null, // { room_id, ingress, max_peers, join_link, host_call_url }
+    room: null,
     ingressStatus: { available: true, mode: 'funnel', reason: '' },
     peers: [],
     knocks: [],
     terminals: [],
     recording: { speak_available: false, recording: false },
     busy: false,
+    pollInFlight: false,
+    pollSeq: 0,
     pollTimer: null,
   };
 
@@ -28,15 +30,47 @@
     if (typeof location === 'undefined' || !location.hash) {
       return;
     }
-    const match = location.hash.match(/^#t=([0-9a-f]{32,128})/i);
+    const match = location.hash.match(/^#t=([0-9a-f]{32,128})(?:\/|$)/i);
     if (match && window.OwOUI && typeof window.OwOUI.setToken === 'function') {
       window.OwOUI.setToken(match[1]);
+      if (typeof window.history !== 'undefined' && typeof window.history.replaceState === 'function') {
+        window.history.replaceState(null, '', location.pathname + location.search);
+      }
     }
   }
 
-  async function svcCall(tool, body) {
+  // owo-control proxies POST /api/svc/<service>/<action> using unprefixed action names
+  // (normalize_wire_tool_name strips the "owo_room_" prefix).
+  async function svcCall(action, body) {
     const payload = body === undefined ? {} : body;
-    return window.OwOUI.call(`/api/svc/room/${tool}`, payload, { method: 'POST' });
+    return window.OwOUI.call(`/api/svc/room/${action}`, payload, { method: 'POST' });
+  }
+
+  function isApprovalStaged(res) {
+    return Boolean(
+      res &&
+        (res.status === 'approval_required' ||
+          res.status === 'prompt_user_required' ||
+          res.approval_required === true)
+    );
+  }
+
+  function normalizeKnock(raw) {
+    if (!raw || typeof raw !== 'object') {
+      return null;
+    }
+    const meta = raw.metadata && typeof raw.metadata === 'object' ? raw.metadata : {};
+    return {
+      knock_id: raw.knock_id || meta.knock_id || '',
+      approval_id: raw.approval_id || raw.id || '',
+      peer_id: raw.peer_id || meta.peer_id || '',
+      display_name: raw.display_name || meta.display_name || '',
+      fingerprint: raw.fingerprint || meta.fingerprint || '',
+      user_agent: raw.user_agent || meta.user_agent || '',
+      action: raw.action || '',
+      kind: raw.kind || '',
+      state: raw.state || 'pending',
+    };
   }
 
   function setHidden(el, hidden) {
@@ -117,6 +151,14 @@
     return '';
   }
 
+  function isSelectedIngressUnavailable() {
+    if (!state.ingressStatus || state.ingressStatus.available !== false) {
+      return false;
+    }
+    const selectedMode = byId('ingress-select').value;
+    return !state.ingressStatus.mode || state.ingressStatus.mode === selectedMode;
+  }
+
   function renderBanners() {
     const daemonBanner = byId('banner-daemon');
     const ingressBanner = byId('banner-ingress');
@@ -136,7 +178,7 @@
       setHidden(daemonBanner, true);
     }
 
-    if (state.daemonState === 'online' && state.ingressStatus && state.ingressStatus.available === false) {
+    if (state.daemonState === 'online' && isSelectedIngressUnavailable()) {
       const detail =
         state.ingressStatus.reason ||
         'Selected ingress is unavailable (Tailscale not logged in or Funnel disabled).';
@@ -225,20 +267,16 @@
       atCapacity ? 'alert' : active ? 'working' : 'idle'
     );
 
+    const ingressUnavailable = isSelectedIngressUnavailable();
     if (state.daemonState !== 'online') {
       setPill(ingressPill, 'Unavailable', 'alert');
-    } else if (state.ingressStatus && state.ingressStatus.available === false) {
+    } else if (ingressUnavailable) {
       setPill(ingressPill, 'Ingress Unavailable', 'alert');
     } else {
-      const modeLabel = (state.ingressStatus && state.ingressStatus.mode) || ingressSelect.value;
-      setPill(ingressPill, `Ready (${modeLabel})`, 'happy');
+      setPill(ingressPill, `Ready (${ingressSelect.value})`, 'happy');
     }
 
-    const canStart =
-      state.daemonState === 'online' &&
-      !active &&
-      !state.busy &&
-      !(state.ingressStatus && state.ingressStatus.available === false);
+    const canStart = state.daemonState === 'online' && !active && !state.busy && !ingressUnavailable;
     btnStart.disabled = !canStart;
     btnStop.disabled = state.daemonState !== 'online' || !active || state.busy;
 
@@ -311,6 +349,7 @@
       denyBtn.type = 'button';
       denyBtn.className = 'owo-btn';
       denyBtn.textContent = 'Deny';
+      denyBtn.disabled = state.busy;
       denyBtn.addEventListener('click', () => {
         void handleDenyKnock(knock);
       });
@@ -447,9 +486,20 @@
     renderTerminals();
   }
 
-  async function refreshState() {
+  async function refreshState(options) {
+    const force = Boolean(options && options.force);
+    if (!force && (state.busy || state.pollInFlight)) {
+      return;
+    }
+
+    const seq = ++state.pollSeq;
+    state.pollInFlight = true;
     try {
-      const status = await svcCall('owo_room_status', {});
+      const status = await svcCall('status', {});
+      if (seq !== state.pollSeq) {
+        return;
+      }
+
       if (status && (status.daemon_state === 'starting' || status.daemon_state === 'offline')) {
         state.daemonState = status.daemon_state;
         state.daemonMessage =
@@ -474,28 +524,45 @@
         state.ingressStatus = { available: true, mode: byId('ingress-select').value, reason: '' };
       }
 
-      const [peersRes, recRes, termsRes, approvalsRes] = await Promise.all([
-        svcCall('owo_room_list_peers', {}),
-        svcCall('owo_room_get_recording_state', {}),
-        svcCall('owo_room_list_shared_terminals', {}),
-        svcCall('owo_room_list_approvals', {}),
+      const [peersOut, recOut, termsOut, approvalsOut] = await Promise.allSettled([
+        svcCall('list_peers', {}),
+        svcCall('get_recording_state', {}),
+        svcCall('list_shared_terminals', {}),
+        svcCall('list_approvals', {}),
       ]);
+      if (seq !== state.pollSeq) {
+        return;
+      }
 
-      state.peers = Array.isArray(peersRes && peersRes.peers) ? peersRes.peers : [];
-      state.recording = {
-        speak_available: recRes && recRes.speak_available !== undefined ? Boolean(recRes.speak_available) : true,
-        recording: Boolean(recRes && recRes.recording),
-      };
-      state.terminals = Array.isArray(termsRes && termsRes.terminals) ? termsRes.terminals : [];
+      if (peersOut.status === 'fulfilled' && Array.isArray(peersOut.value && peersOut.value.peers)) {
+        state.peers = peersOut.value.peers;
+      }
+      if (recOut.status === 'fulfilled' && recOut.value) {
+        state.recording = {
+          speak_available: Boolean(
+            recOut.value.speak_available === true || recOut.value.recording === true
+          ),
+          recording: Boolean(recOut.value.recording),
+        };
+      }
+      if (termsOut.status === 'fulfilled' && Array.isArray(termsOut.value && termsOut.value.terminals)) {
+        state.terminals = termsOut.value.terminals;
+      }
 
       const rawKnocks = Array.isArray(status && status.knocks)
         ? status.knocks
-        : Array.isArray(approvalsRes && approvalsRes.approvals)
-          ? approvalsRes.approvals.filter((a) => a.action === 'owo_room_admit_peer' || a.kind === 'knock')
+        : approvalsOut.status === 'fulfilled' &&
+            Array.isArray(approvalsOut.value && approvalsOut.value.approvals)
+          ? approvalsOut.value.approvals.filter(
+              (a) => a.action === 'owo_room_admit_peer' || a.kind === 'knock'
+            )
           : [];
-      state.knocks = rawKnocks;
+      state.knocks = rawKnocks.map(normalizeKnock).filter(Boolean);
       renderAll();
     } catch (err) {
+      if (seq !== state.pollSeq) {
+        return;
+      }
       state.daemonState = 'offline';
       state.daemonMessage =
         err && typeof err.message === 'string'
@@ -506,6 +573,10 @@
       state.knocks = [];
       state.terminals = [];
       renderAll();
+    } finally {
+      if (seq === state.pollSeq) {
+        state.pollInFlight = false;
+      }
     }
   }
 
@@ -527,11 +598,16 @@
     }
 
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
     try {
-      await svcCall('owo_room_start_room', args);
-      window.OwOUI.toast('Room started', 'ok');
-      await refreshState();
+      const res = await svcCall('start_room', args);
+      if (isApprovalStaged(res)) {
+        window.OwOUI.toast('Room start staged for Pillar 5 approval', 'warn');
+      } else {
+        window.OwOUI.toast('Room started', 'ok');
+      }
+      await refreshState({ force: true });
     } catch (err) {
       window.OwOUI.toast(err.message || 'Failed to start room', 'error');
     } finally {
@@ -542,11 +618,12 @@
 
   async function handleStopRoom() {
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
     try {
-      await svcCall('owo_room_stop_room', {});
+      await svcCall('stop_room', {});
       window.OwOUI.toast('Room stopped — zero idle ports restored', 'ok');
-      await refreshState();
+      await refreshState({ force: true });
     } catch (err) {
       window.OwOUI.toast(err.message || 'Failed to stop room', 'error');
     } finally {
@@ -614,14 +691,9 @@
     }
 
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
     try {
-      if (knock.approval_id) {
-        await window.OwOUI.call('/api/approve/confirm', {
-          id: knock.approval_id,
-          decision: 'approve',
-        });
-      }
       const admitArgs = {};
       if (knock.peer_id) {
         admitArgs.peer_id = knock.peer_id;
@@ -629,9 +701,30 @@
       if (knock.knock_id) {
         admitArgs.knock_id = knock.knock_id;
       }
-      await svcCall('owo_room_admit_peer', admitArgs);
-      window.OwOUI.toast(`Admitted ${label}`, 'ok');
-      await refreshState();
+
+      if (knock.approval_id) {
+        try {
+          const confirmRes = await window.OwOUI.call('/api/approve/confirm', {
+            id: knock.approval_id,
+            decision: 'approve',
+          });
+          const token = confirmRes && (confirmRes.approval_token || confirmRes.token);
+          if (typeof token === 'string' && token.length > 0) {
+            admitArgs.approval_id = knock.approval_id;
+            admitArgs.approval_token = token;
+          }
+        } catch (_err) {
+          // Room-scoped approval IDs may not live in owo-control's approval store; fall through to admit_peer.
+        }
+      }
+
+      const res = await svcCall('admit_peer', admitArgs);
+      if (isApprovalStaged(res)) {
+        window.OwOUI.toast(`Admission for ${label} staged for Pillar 5 approval`, 'warn');
+      } else {
+        window.OwOUI.toast(`Admitted ${label}`, 'ok');
+      }
+      await refreshState({ force: true });
     } catch (err) {
       window.OwOUI.toast(err.message || 'Failed to admit guest', 'error');
     } finally {
@@ -643,20 +736,39 @@
   async function handleDenyKnock(knock) {
     const label = knock.display_name || knock.peer_id || 'guest';
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
     try {
+      let rejectedRemotely = false;
       if (knock.approval_id) {
-        await window.OwOUI.call('/api/approve/confirm', {
-          id: knock.approval_id,
-          decision: 'deny',
-        });
-      } else {
-        await svcCall('owo_room_reject_knock', {
-          knock_id: knock.knock_id || knock.peer_id || '',
-        });
+        try {
+          await window.OwOUI.call('/api/approve/confirm', {
+            id: knock.approval_id,
+            decision: 'deny',
+          });
+          rejectedRemotely = true;
+        } catch (_err) {
+          // Fall through to service reject_knock if supported.
+        }
       }
+      if (!rejectedRemotely) {
+        try {
+          await svcCall('reject_knock', {
+            knock_id: knock.knock_id || knock.peer_id || '',
+          });
+        } catch (err) {
+          if (!err || err.status !== 404) {
+            throw err;
+          }
+        }
+      }
+      state.knocks = state.knocks.filter(
+        (k) =>
+          (knock.knock_id ? k.knock_id !== knock.knock_id : true) &&
+          (knock.approval_id ? k.approval_id !== knock.approval_id : true)
+      );
       window.OwOUI.toast(`Denied ${label}`, 'warn');
-      await refreshState();
+      await refreshState({ force: true });
     } catch (err) {
       window.OwOUI.toast(err.message || 'Failed to deny knock', 'error');
     } finally {
@@ -667,11 +779,12 @@
 
   async function handleKickPeer(peerId) {
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
     try {
-      await svcCall('owo_room_kick_peer', { peer_id: peerId });
+      await svcCall('kick_peer', { peer_id: peerId });
       window.OwOUI.toast(`Kicked ${peerId}`, 'warn');
-      await refreshState();
+      await refreshState({ force: true });
     } catch (err) {
       window.OwOUI.toast(err.message || 'Failed to kick peer', 'error');
     } finally {
@@ -688,12 +801,17 @@
       return;
     }
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
     try {
-      await svcCall('owo_room_share_terminal', { pane_id: paneId, read_only: true });
+      const res = await svcCall('share_terminal', { pane_id: paneId, read_only: true });
       input.value = '';
-      window.OwOUI.toast(`Shared ${paneId} (watch)`, 'ok');
-      await refreshState();
+      if (isApprovalStaged(res)) {
+        window.OwOUI.toast(`Terminal share for ${paneId} staged for Pillar 5 approval`, 'warn');
+      } else {
+        window.OwOUI.toast(`Shared ${paneId} (watch)`, 'ok');
+      }
+      await refreshState({ force: true });
     } catch (err) {
       window.OwOUI.toast(err.message || 'Failed to share terminal', 'error');
     } finally {
@@ -704,11 +822,12 @@
 
   async function handleRevokeTerminal(paneId) {
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
     try {
-      await svcCall('owo_room_revoke_terminal_share', { pane_id: paneId });
+      await svcCall('revoke_terminal_share', { pane_id: paneId });
       window.OwOUI.toast(`Revoked terminal share ${paneId}`, 'warn');
-      await refreshState();
+      await refreshState({ force: true });
     } catch (err) {
       window.OwOUI.toast(err.message || 'Failed to revoke terminal share', 'error');
     } finally {
@@ -719,24 +838,20 @@
 
   async function handleKillSwitch() {
     state.busy = true;
+    state.pollSeq += 1;
     renderAll();
-    const errors = [];
     try {
-      const activeTerms = [...state.terminals];
-      for (const term of activeTerms) {
-        try {
-          await svcCall('owo_room_revoke_terminal_share', { pane_id: term.pane_id });
-        } catch (err) {
-          errors.push(err.message || `revoke ${term.pane_id}`);
-        }
-      }
-      if (state.room) {
-        try {
-          await svcCall('owo_room_stop_room', {});
-        } catch (err) {
-          errors.push(err.message || 'stop room');
-        }
-      }
+      // Fire all terminal revocations and unconditional idempotent stop_room concurrently.
+      const tasks = state.terminals.map((term) =>
+        svcCall('revoke_terminal_share', { pane_id: term.pane_id })
+      );
+      tasks.push(svcCall('stop_room', {}));
+
+      const results = await Promise.allSettled(tasks);
+      const errors = results
+        .filter((r) => r.status === 'rejected')
+        .map((r) => (r.reason && r.reason.message) || 'kill-switch call failed');
+
       state.terminals = [];
       state.peers = [];
       state.knocks = [];
@@ -748,7 +863,7 @@
       } else {
         window.OwOUI.toast('Kill-Switch engaged — terminal shares revoked and room stopped', 'warn');
       }
-      await refreshState();
+      await refreshState({ force: true });
     } finally {
       state.busy = false;
       renderAll();
@@ -776,8 +891,9 @@
     }
     try {
       const res = await window.OwOUI.call('/api/theme', undefined, { method: 'GET' });
-      if (res && typeof res.preset === 'string') {
-        const applied = window.OwOUI.applyTheme(res.preset);
+      const activePreset = res && (res.active_preset || res.preset);
+      if (typeof activePreset === 'string' && activePreset.length > 0) {
+        const applied = window.OwOUI.applyTheme(activePreset);
         if (select) {
           select.value = applied;
         }
@@ -792,12 +908,13 @@
       void handleThemeChange(ev.target.value);
     });
     byId('btn-refresh').addEventListener('click', () => {
-      void refreshState();
+      void refreshState({ force: true });
     });
     byId('btn-kill-switch').addEventListener('click', () => {
       void handleKillSwitch();
     });
     byId('ingress-select').addEventListener('change', () => {
+      renderBanners();
       renderTopbarAndSession();
     });
     byId('btn-start-room').addEventListener('click', () => {
@@ -828,7 +945,7 @@
     wireEvents();
     renderAll();
     await loadInitialTheme();
-    await refreshState();
+    await refreshState({ force: true });
     state.pollTimer = setInterval(() => {
       void refreshState();
     }, POLL_INTERVAL_MS);
