@@ -27,7 +27,11 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
+libc = "0.2"
 owo-room-core = { version = "0.1.0", path = "crates/owo-room-core" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
 
 [profile.release]
 opt-level = 3
