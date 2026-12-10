@@ -13,8 +13,9 @@ use owo_ctl::{
     PeerAuthPolicy, PollInterest, ServiceHealthStatus, UpdateDrainParams, UpdatePrepareParams,
     VerifiedPeer, wait_ready,
 };
+use owo_room_core::approval::AdmitApprovalStore;
 use owo_room_core::config::{ConfigError, RoomConfig};
-use owo_room_core::{ZERO_IDLE_PORTS, version};
+use owo_room_core::{SERVICE_ID, ZERO_IDLE_PORTS, version};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
@@ -23,15 +24,17 @@ use crate::control::{
     ControlError, ControlHandler, ControlListener, LAUNCHD_CONTROL_SOCKET_NAME,
     serve_control_connection,
 };
+use crate::control_rpc::ControlRpcDispatcher;
 use crate::ctl_client::{
     CtlClientConfig, CtlClientHandle, evaluate_update_drain, evaluate_update_prepare,
-    handle_room_command, to_map as ctl_to_map,
+    to_map as ctl_to_map,
 };
 use crate::ctl_manifest::build_ability_manifest;
 use crate::daemon::{
     CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, SessionGuard,
     set_current_thread_utility_qos,
 };
+use crate::policy::{CallerContext, ClaimedActor, RoomPolicy};
 
 /// Accept-loop poll slice so `SIGTERM` / `SIGINT` / `update.drain` exit promptly.
 const ACCEPT_POLL_SLICE: Duration = Duration::from_millis(50);
@@ -61,6 +64,10 @@ pub struct RoomServiceConfig {
     pub config_path: PathBuf,
     /// Optional `owod.sock` path for outbound control-plane registration.
     pub owod_socket_path: Option<PathBuf>,
+    /// Optional standalone `0600` directory for persisted Pillar 5 `apr_<hex>.json` approval cards.
+    pub approvals_dir: Option<PathBuf>,
+    /// Optional `mcp-policy.toml` path for fail-closed policy enforcement.
+    pub policy_path: Option<PathBuf>,
     /// When `true`, strictly requires adopting `control.sock` from `launchd`.
     pub launchd: bool,
     /// When `true`, `--socket <path>` was explicitly supplied (skip auto `launchd` probe).
@@ -83,6 +90,8 @@ impl RoomServiceConfig {
             socket_path,
             config_path,
             owod_socket_path: None,
+            approvals_dir: None,
+            policy_path: None,
             launchd: false,
             explicit_socket: false,
             explicit_config: false,
@@ -97,6 +106,7 @@ impl RoomServiceConfig {
 pub struct RoomService {
     session_guard: SessionGuard,
     connection_gate: ConnectionGate,
+    dispatcher: ControlRpcDispatcher,
     shutdown: Arc<AtomicBool>,
     started: Instant,
     config_watcher: Option<ConfigWatcher>,
@@ -112,13 +122,43 @@ impl RoomService {
         shutdown: Arc<AtomicBool>,
         config_watcher: Option<ConfigWatcher>,
     ) -> Self {
+        let dispatcher = ControlRpcDispatcher::new(
+            session_guard.clone(),
+            AdmitApprovalStore::new(),
+            RoomPolicy::standard_loaded(),
+        );
+        Self::with_dispatcher(
+            session_guard,
+            connection_gate,
+            dispatcher,
+            shutdown,
+            config_watcher,
+        )
+    }
+
+    /// Creates a new [`RoomService`] using a pre-configured [`ControlRpcDispatcher`].
+    #[must_use]
+    pub fn with_dispatcher(
+        session_guard: SessionGuard,
+        connection_gate: ConnectionGate,
+        dispatcher: ControlRpcDispatcher,
+        shutdown: Arc<AtomicBool>,
+        config_watcher: Option<ConfigWatcher>,
+    ) -> Self {
         Self {
             session_guard,
             connection_gate,
+            dispatcher,
             shutdown,
             started: Instant::now(),
             config_watcher,
         }
+    }
+
+    /// Returns a reference to the shared [`ControlRpcDispatcher`].
+    #[must_use]
+    pub fn dispatcher(&self) -> &ControlRpcDispatcher {
+        &self.dispatcher
     }
 
     /// Returns a handle to the daemon's [`SessionGuard`].
@@ -163,11 +203,29 @@ impl RoomService {
 impl ControlHandler for RoomService {
     fn handle_request(
         &self,
-        _peer: &VerifiedPeer,
+        peer: &VerifiedPeer,
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Map<String, Value>, ErrorObject> {
+        let default_caller =
+            CallerContext::direct(format!("pid:{}", peer.pid), ClaimedActor::Unspecified);
         match method {
+            "ping" => value_to_map(json!({
+                "ok": true,
+                "service": SERVICE_ID,
+                "version": version(),
+                "pid": std::process::id(),
+            })),
+            "health" => value_to_map(json!({
+                "status": "ok",
+                "service": SERVICE_ID,
+                "version": version(),
+                "uptime_secs": self.uptime_secs(),
+                "details": {
+                    "active_call": self.session_guard.has_active_call(),
+                    "zero_idle_ports": ZERO_IDLE_PORTS,
+                }
+            })),
             "health.get" => {
                 let status = json!({
                     "daemon_status": ServiceHealthStatus::Healthy,
@@ -184,6 +242,20 @@ impl ControlHandler for RoomService {
             }
             "abilities.get" => {
                 ctl_to_map(&build_ability_manifest()).map_err(|e| e.to_error_object())
+            }
+            "service/describe" => {
+                ctl_to_map(&self.dispatcher.service_describe()).map_err(|e| e.to_error_object())
+            }
+            "ctl/call" => self
+                .dispatcher
+                .handle_ctl_call(params, &default_caller)
+                .map_err(|e| e.to_error_object()),
+            "tools/call" => {
+                let mcp_caller =
+                    CallerContext::mcp(format!("pid:{}", peer.pid), ClaimedActor::Unspecified);
+                self.dispatcher
+                    .handle_ctl_call(params, &mcp_caller)
+                    .map_err(|e| e.to_error_object())
             }
             "update.prepare" => {
                 let req: UpdatePrepareParams = serde_json::from_value(Value::Object(params))
@@ -209,7 +281,7 @@ impl ControlHandler for RoomService {
                     .map_err(|err| {
                         ErrorObject::new(ErrorCode::InvalidParams, format!("command.invoke: {err}"))
                     })?;
-                handle_room_command(&req, &self.session_guard, self.uptime_secs())
+                self.dispatcher.handle_command_invoke(&req, &default_caller)
             }
             other => Err(ErrorObject::new(
                 ErrorCode::MethodNotFound,
@@ -272,10 +344,30 @@ pub fn run_daemon(
         None
     };
 
+    let approvals = match cfg.approvals_dir.clone() {
+        Some(dir) => AdmitApprovalStore::with_fallback_dir(dir),
+        None => AdmitApprovalStore::new(),
+    };
+    let dispatcher = match cfg.policy_path.clone() {
+        Some(policy_path) => {
+            ControlRpcDispatcher::with_policy_path(session_guard.clone(), approvals, policy_path)
+        }
+        None => ControlRpcDispatcher::new(
+            session_guard.clone(),
+            approvals,
+            RoomPolicy::standard_loaded(),
+        ),
+    };
+
     let ctl_handle = if let Some(owod_sock) = cfg.owod_socket_path.clone() {
         let mut client_cfg = CtlClientConfig::new(owod_sock, listener.path().map(PathBuf::from));
         client_cfg.peer_policy = cfg.peer_policy.clone();
-        match CtlClientHandle::spawn(client_cfg, session_guard.clone(), Arc::clone(&shutdown)) {
+        match CtlClientHandle::spawn_with_dispatcher(
+            client_cfg,
+            session_guard.clone(),
+            dispatcher.clone(),
+            Arc::clone(&shutdown),
+        ) {
             Ok(handle) => Some(handle),
             Err(err) => {
                 eprintln!("owo-roomd: failed to spawn owod.sock client: {err}");
@@ -286,9 +378,10 @@ pub fn run_daemon(
         None
     };
 
-    let service = Arc::new(RoomService::new(
+    let service = Arc::new(RoomService::with_dispatcher(
         session_guard,
         ConnectionGate::new(cfg.max_connections),
+        dispatcher,
         Arc::clone(&shutdown),
         config_watcher,
     ));

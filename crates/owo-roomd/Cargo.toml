@@ -23,3 +23,5 @@ rust-embed = "8"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+toml.workspace = true
+zeroize.workspace = true

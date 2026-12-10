@@ -5,10 +5,12 @@ use std::path::Path;
 
 use owo_ctl::{
     AbilityManifest, CommandSpec, CtlError, EventSpec, MAX_EVENT_PAYLOAD_BYTES, MAX_SUN_PATH_BYTES,
-    RegisterParams, RiskTier, SurfaceSpec, is_valid_event_topic,
+    RegisterParams, SurfaceSpec, is_valid_event_topic,
 };
 use owo_room_core::{SERVICE_ID, version};
 use serde_json::{Map, Value, json};
+
+use crate::parity::PARITY_TOOLS;
 
 /// Maximum serialized byte size of an outbound `room.*` metadata event (`4 KiB`).
 pub const MAX_METADATA_EVENT_BYTES: usize = MAX_EVENT_PAYLOAD_BYTES;
@@ -80,208 +82,26 @@ pub fn build_register_params(direct_socket_path: Option<&Path>) -> RegisterParam
     }
 }
 
-/// Builds the canonical `AbilityManifest` (`commands[]`, `events[]`, `surfaces[]`) for `room`.
+/// Builds the canonical `AbilityManifest` (`commands[]`, `events[]`, `surfaces[]`) for `room`
+/// directly from [`PARITY_TOOLS`] (single source of truth; zero drift).
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
-    let empty_obj = value_to_object(json!({
-        "type": "object",
-        "properties": {},
-        "required": [],
-        "additionalProperties": false
-    }));
     let generic_obj = value_to_object(json!({ "type": "object" }));
-    let knock_id_schema = value_to_object(json!({
-        "type": "object",
-        "properties": {
-            "knock_id": { "type": "string", "minLength": 1, "maxLength": 128 }
-        },
-        "required": ["knock_id"],
-        "additionalProperties": false
-    }));
-    let peer_id_schema = value_to_object(json!({
-        "type": "object",
-        "properties": {
-            "peer_id": { "type": "string", "minLength": 1, "maxLength": 128 }
-        },
-        "required": ["peer_id"],
-        "additionalProperties": false
-    }));
-    let pane_id_schema = value_to_object(json!({
-        "type": "object",
-        "properties": {
-            "pane_id": { "type": "string", "minLength": 1, "maxLength": 128 }
-        },
-        "required": ["pane_id"],
-        "additionalProperties": false
-    }));
-    let grant_input_schema = value_to_object(json!({
-        "type": "object",
-        "properties": {
-            "pane_id": { "type": "string", "minLength": 1, "maxLength": 128 },
-            "peer_id": { "type": "string", "minLength": 1, "maxLength": 128 }
-        },
-        "required": ["pane_id", "peer_id"],
-        "additionalProperties": false
-    }));
-
-    let commands = vec![
-        // Lifecycle & read-only commands
-        cmd(
-            "room.version",
-            "Return owo-roomd version and protocol compatibility metadata.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::ReadOnly,
-            false,
-            true,
-        ),
-        cmd(
-            "room.health",
-            "Return owo-roomd health and active call status.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::ReadOnly,
-            false,
-            true,
-        ),
-        cmd(
-            "room.status",
-            "Inspect daemon state, active session status, ingress mode, idle timer, and OwO Speak REC broadcast state.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::ReadOnly,
-            false,
-            true,
-        ),
-        cmd(
-            "room.list_peers",
-            "List admitted peers, media/screen-share flags, and terminal co-working permissions.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::ReadOnly,
-            false,
-            true,
-        ),
-        cmd(
-            "room.list_knocks",
-            "List pending knocking-room requests with display names, timestamps, and remaining TTL.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::ReadOnly,
-            false,
-            true,
-        ),
-        cmd(
-            "room.get_join_link",
-            "Return the active session universal join link when a session is running.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::ReadOnly,
-            false,
-            true,
-        ),
-        cmd(
-            "room.coworking_status",
-            "Inspect Phase 3 shared panes, mode, and active remote input grants.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::ReadOnly,
-            false,
-            true,
-        ),
-        // Privileged session & co-working commands
-        cmd(
-            "room.start",
-            "Start a user-initiated room session and bind the ephemeral guest HTTPS/WSS plane.",
-            &generic_obj,
-            &generic_obj,
-            RiskTier::Privileged,
-            false,
-            false,
-        ),
-        cmd(
-            "room.admit_peer",
-            "Admit a knocking guest into the active room.",
-            &knock_id_schema,
-            &generic_obj,
-            RiskTier::Privileged,
-            false,
-            false,
-        ),
-        cmd(
-            "room.share_terminal",
-            "Share an OwO Mux pane in Phase 3 read-only co-working.",
-            &pane_id_schema,
-            &generic_obj,
-            RiskTier::Privileged,
-            false,
-            false,
-        ),
-        cmd(
-            "room.grant_terminal_input",
-            "Grant revocable remote PTY input on an already-shared pane.",
-            &grant_input_schema,
-            &generic_obj,
-            RiskTier::Privileged,
-            false,
-            false,
-        ),
-        // Config write & immediate kill-switches
-        cmd(
-            "room.config_write",
-            "Update ~/.config/owo/room.toml (forbids plaintext TURN secrets).",
-            &generic_obj,
-            &generic_obj,
-            RiskTier::Write,
-            false,
-            false,
-        ),
-        cmd(
-            "room.stop",
-            "Kill-switch: immediately terminate the active room and restore zero idle ports.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::Write,
-            false,
-            true,
-        ),
-        cmd(
-            "room.kick_peer",
-            "Kill-switch: immediately disconnect a peer and revoke any co-working grants.",
-            &peer_id_schema,
-            &generic_obj,
-            RiskTier::Write,
-            false,
-            false,
-        ),
-        cmd(
-            "room.reject_knock",
-            "Kill-switch: immediately reject and evict a pending knock from the lobby queue.",
-            &knock_id_schema,
-            &generic_obj,
-            RiskTier::Write,
-            false,
-            false,
-        ),
-        cmd(
-            "room.revoke_terminal_share",
-            "Kill-switch: immediately stop streaming a shared terminal pane and revoke remote input grants.",
-            &pane_id_schema,
-            &generic_obj,
-            RiskTier::Write,
-            false,
-            true,
-        ),
-        cmd(
-            "room.mute_local",
-            "Kill-switch: immediately mute local microphone/camera/screen-share tracks fail-closed.",
-            &empty_obj,
-            &generic_obj,
-            RiskTier::Write,
-            false,
-            true,
-        ),
-    ];
+    let commands: Vec<CommandSpec> = PARITY_TOOLS
+        .iter()
+        .map(|tool| CommandSpec {
+            name: tool.ctl_command.to_owned(),
+            description: tool.description.to_owned(),
+            input_schema: tool.input_schema(),
+            output_schema: generic_obj.clone(),
+            risk_tier: tool.tier.risk_tier(),
+            requires_approval: tool.tier.requires_approval(),
+            async_job: false,
+            idempotent: tool.idempotent,
+            deprecated: false,
+            since_version: None,
+        })
+        .collect();
 
     let events = vec![
         EventSpec {
@@ -408,29 +228,6 @@ fn scan_metadata_only_value(value: &Value) -> Result<(), CtlError> {
             Ok(())
         }
         _ => Ok(()),
-    }
-}
-
-fn cmd(
-    name: &str,
-    description: &str,
-    input_schema: &Map<String, Value>,
-    output_schema: &Map<String, Value>,
-    risk_tier: RiskTier,
-    requires_approval: bool,
-    idempotent: bool,
-) -> CommandSpec {
-    CommandSpec {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        input_schema: input_schema.clone(),
-        output_schema: output_schema.clone(),
-        risk_tier,
-        requires_approval,
-        async_job: false,
-        idempotent,
-        deprecated: false,
-        since_version: None,
     }
 }
 

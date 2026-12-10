@@ -11,19 +11,22 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use owo_ctl::{
-    BackoffConfig, ClientIdentity, CommandInvokeParams, CommandInvokeResult, CtlClient, CtlError,
-    DirWatcher, Envelope, ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams,
-    MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy,
-    PeerRole, PollInterest, ReadinessState, ReconnectMachine, ReconnectState, UpdateDrainParams,
-    UpdateDrainResult, UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, read_frame,
-    wait_ready, write_frame,
+    BackoffConfig, ClientIdentity, CommandInvokeParams, CtlClient, CtlError, DirWatcher, Envelope,
+    ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloParams, MAX_FRAME_BYTES,
+    MIN_PROTOCOL_VERSION, PROTOCOL_NAME, PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, PollInterest,
+    ReadinessState, ReconnectMachine, ReconnectState, UpdateDrainParams, UpdateDrainResult,
+    UpdatePrepareParams, UpdatePrepareResult, UpdateReadinessParams, read_frame, wait_ready,
+    write_frame,
 };
-use owo_room_core::{SERVICE_ID, ZERO_IDLE_PORTS, version};
+use owo_room_core::approval::AdmitApprovalStore;
+use owo_room_core::{SERVICE_ID, version};
 use serde::Serialize;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
+use crate::control_rpc::ControlRpcDispatcher;
 use crate::ctl_manifest::{ROOM_CAPABILITIES, build_register_params};
 use crate::daemon::{SessionGuard, set_current_thread_utility_qos};
+use crate::policy::{CallerContext, CallerTransport, ClaimedActor, RoomPolicy};
 
 /// Busy reason reported when `update.prepare` or `update.drain` is refused due to an active call.
 pub const BUSY_REASON_ACTIVE_CALL: &str = "active_room_call";
@@ -166,6 +169,21 @@ impl CtlClientHandle {
         session_guard: SessionGuard,
         shutdown: Arc<AtomicBool>,
     ) -> io::Result<Self> {
+        let dispatcher = ControlRpcDispatcher::new(
+            session_guard.clone(),
+            AdmitApprovalStore::new(),
+            RoomPolicy::standard_loaded(),
+        );
+        Self::spawn_with_dispatcher(config, session_guard, dispatcher, shutdown)
+    }
+
+    /// Spawns the `owod.sock` client worker thread sharing `dispatcher` with `room/control.sock`.
+    pub fn spawn_with_dispatcher(
+        config: CtlClientConfig,
+        session_guard: SessionGuard,
+        dispatcher: ControlRpcDispatcher,
+        shutdown: Arc<AtomicBool>,
+    ) -> io::Result<Self> {
         let phase = Arc::new(AtomicU8::new(ClientPhase::WaitingForHub as u8));
         let phase_worker = Arc::clone(&phase);
         let shutdown_worker = Arc::clone(&shutdown);
@@ -174,7 +192,13 @@ impl CtlClientHandle {
             .name("owo-room-ctl-client".to_owned())
             .spawn(move || {
                 let _ = set_current_thread_utility_qos();
-                run_ctl_client_loop(config, session_guard, phase_worker, shutdown_worker);
+                run_ctl_client_loop(
+                    config,
+                    session_guard,
+                    dispatcher,
+                    phase_worker,
+                    shutdown_worker,
+                );
             })?;
 
         Ok(Self {
@@ -226,10 +250,10 @@ fn is_security_error(err: &CtlError) -> bool {
 fn run_ctl_client_loop(
     config: CtlClientConfig,
     session_guard: SessionGuard,
+    dispatcher: ControlRpcDispatcher,
     phase: Arc<AtomicU8>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let started = Instant::now();
     let mut reconnect = ReconnectMachine::new(config.backoff, config.rng_seed);
     let mut watcher = config
         .owod_socket_path
@@ -337,7 +361,7 @@ fn run_ctl_client_loop(
             &mut stream,
             max_frame_bytes,
             &session_guard,
-            started,
+            &dispatcher,
             &phase,
             &shutdown,
         );
@@ -421,7 +445,7 @@ fn serve_owod_session(
     stream: &mut std::os::unix::net::UnixStream,
     max_frame_bytes: usize,
     session_guard: &SessionGuard,
-    started: Instant,
+    dispatcher: &ControlRpcDispatcher,
     phase: &Arc<AtomicU8>,
     shutdown: &Arc<AtomicBool>,
 ) -> SessionExit {
@@ -447,7 +471,7 @@ fn serve_owod_session(
                     stream,
                     max_frame_bytes,
                     session_guard,
-                    started.elapsed().as_secs(),
+                    dispatcher,
                     phase,
                     shutdown,
                 );
@@ -489,12 +513,36 @@ fn dispatch_owod_request(
     stream: &mut std::os::unix::net::UnixStream,
     max_frame_bytes: usize,
     session_guard: &SessionGuard,
-    uptime_secs: u64,
+    dispatcher: &ControlRpcDispatcher,
     phase: &Arc<AtomicU8>,
     shutdown: &Arc<AtomicBool>,
 ) -> (Result<Map<String, Value>, ErrorObject>, bool) {
+    let owod_caller = CallerContext {
+        transport: CallerTransport::OwodControlPlane,
+        claimed_actor: ClaimedActor::Unspecified,
+        caller_id: "owod".to_owned(),
+    };
     match method {
         "ping" => (Ok(Map::new()), false),
+        "service/describe" => (
+            to_map(&dispatcher.service_describe()).map_err(|e| e.to_error_object()),
+            false,
+        ),
+        "ctl/call" => (
+            dispatcher
+                .handle_ctl_call(raw_params, &owod_caller)
+                .map_err(|e| e.to_error_object()),
+            false,
+        ),
+        "tools/call" => {
+            let mcp_caller = CallerContext::mcp("owod:mcp", ClaimedActor::Unspecified);
+            (
+                dispatcher
+                    .handle_ctl_call(raw_params, &mcp_caller)
+                    .map_err(|e| e.to_error_object()),
+                false,
+            )
+        }
         "update.prepare" => {
             let parsed: Result<UpdatePrepareParams, _> =
                 serde_json::from_value(Value::Object(raw_params));
@@ -555,7 +603,7 @@ fn dispatch_owod_request(
             let parsed: Result<CommandInvokeParams, _> =
                 serde_json::from_value(Value::Object(raw_params));
             let res = match parsed {
-                Ok(params) => handle_room_command(&params, session_guard, uptime_secs),
+                Ok(params) => dispatcher.handle_command_invoke(&params, &owod_caller),
                 Err(err) => Err(ErrorObject::new(
                     ErrorCode::InvalidParams,
                     format!("command.invoke: {err}"),
@@ -571,49 +619,6 @@ fn dispatch_owod_request(
             false,
         ),
     }
-}
-
-/// Shared `command.invoke` dispatcher for both `control.sock` and `owod.sock` so both
-/// transports return identical `room.*` payloads.
-pub(crate) fn handle_room_command(
-    params: &CommandInvokeParams,
-    session_guard: &SessionGuard,
-    uptime_secs: u64,
-) -> Result<Map<String, Value>, ErrorObject> {
-    params.validate().map_err(|err| err.to_error_object())?;
-    let output_val = match params.command.as_str() {
-        "room.version" => json!({
-            "service": SERVICE_ID,
-            "version": version(),
-            "pid": std::process::id(),
-            "protocol_semver": PROTOCOL_VERSION.to_string(),
-        }),
-        "room.health" | "room.status" => json!({
-            "service": SERVICE_ID,
-            "version": version(),
-            "uptime_secs": uptime_secs,
-            "active_call": session_guard.has_active_call(),
-            "active_calls": session_guard.active_calls(),
-            "zero_idle_ports": ZERO_IDLE_PORTS,
-        }),
-        other => {
-            return Err(ErrorObject::new(
-                ErrorCode::MethodNotFound,
-                format!("command '{other}' is not implemented in daemon skeleton"),
-            ));
-        }
-    };
-    let output = match output_val {
-        Value::Object(map) => map,
-        _ => Map::new(),
-    };
-    let result = CommandInvokeResult {
-        command: params.command.clone(),
-        service_id: SERVICE_ID.to_owned(),
-        duration_ms: Some(0),
-        output,
-    };
-    to_map(&result).map_err(|e| e.to_error_object())
 }
 
 pub(crate) fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, CtlError> {
