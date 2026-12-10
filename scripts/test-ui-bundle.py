@@ -58,7 +58,7 @@ class RoomComponentManifestTests(unittest.TestCase):
         self.assertEqual(manifest["service_id"], "room")
         self.assertEqual(manifest["display_name"], "OwO Room")
         self.assertEqual(manifest["binary_path"], "libexec/owo-roomd")
-        self.assertEqual(manifest["default_policy_tier"], "read-only")
+        self.assertEqual(manifest["default_policy_tier"], "allow")
         self.assertEqual(manifest["config_schema_path"], "share/owo/schemas/room.schema.json")
         self.assertEqual(manifest["csp_opt_in"], [])
         self.assertIs(manifest["supports_mux_metal_stage"], False)

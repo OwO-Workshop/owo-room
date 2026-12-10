@@ -6,6 +6,7 @@
 //! Zero drift: `ctl_manifest.rs` (`AbilityManifest`) and `control_rpc.rs` (`service/describe` +
 //! `ctl/call`) both derive directly from [`PARITY_TOOLS`].
 
+use crate::policy::ServicePolicyTier;
 use owo_ctl::RiskTier;
 use owo_room_core::token::validate_https_origin;
 use serde::{Deserialize, Serialize};
@@ -42,10 +43,15 @@ impl ParityTier {
         matches!(self, Self::ReadOnly)
     }
 
-    /// Returns `true` when this tier always requires a Pillar 5 Micro-Approval Card.
+    /// Returns `true` when this tier requires a Pillar 5 Micro-Approval Card under the
+    /// effective [`ServicePolicyTier`] (`false` under default-open `Allow`; `true` only when
+    /// opted into `PromptUser`).
     #[must_use]
-    pub const fn requires_approval(self) -> bool {
-        matches!(self, Self::PromptUser)
+    pub const fn requires_approval(self, effective_tier: ServicePolicyTier) -> bool {
+        matches!(
+            (self, effective_tier),
+            (Self::PromptUser, ServicePolicyTier::PromptUser)
+        )
     }
 
     /// Returns `true` for emergency safety kill-switches (`AllowSafety`).
@@ -656,6 +662,19 @@ mod tests {
         assert_eq!(allow_safety, expected_allow_safety);
 
         assert_eq!(PARITY_TOOLS.len(), 18);
+    }
+
+    #[test]
+    fn requires_approval_is_dynamic_by_effective_policy_tier() {
+        assert!(!ParityTier::PromptUser.requires_approval(ServicePolicyTier::Allow));
+        assert!(ParityTier::PromptUser.requires_approval(ServicePolicyTier::PromptUser));
+        assert!(!ParityTier::PromptUser.requires_approval(ServicePolicyTier::ReadOnly));
+        assert!(!ParityTier::PromptUser.requires_approval(ServicePolicyTier::Deny));
+
+        assert!(!ParityTier::ReadOnly.requires_approval(ServicePolicyTier::Allow));
+        assert!(!ParityTier::ReadOnly.requires_approval(ServicePolicyTier::PromptUser));
+        assert!(!ParityTier::AllowSafety.requires_approval(ServicePolicyTier::Allow));
+        assert!(!ParityTier::AllowSafety.requires_approval(ServicePolicyTier::PromptUser));
     }
 
     #[test]

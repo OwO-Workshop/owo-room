@@ -490,7 +490,7 @@ async fn e2e_story_abc_start_knock_admit_relay_speak_rec_mux_and_zero_idle_stop(
     let policy_path = tmp.path().join("mcp-policy.toml");
     fs::write(
         &policy_path,
-        "schema_version = 1\n[services.room]\nmode = \"allow\"\n",
+        "schema_version = 1\n[services.room]\nmode = \"prompt-user\"\n",
     )?;
     fs::set_permissions(&policy_path, fs::Permissions::from_mode(0o600))?;
 

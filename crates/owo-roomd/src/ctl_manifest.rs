@@ -11,6 +11,7 @@ use owo_room_core::{SERVICE_ID, version};
 use serde_json::{Map, Value, json};
 
 use crate::parity::PARITY_TOOLS;
+use crate::policy::RoomPolicy;
 
 /// Maximum serialized byte size of an outbound `room.*` metadata event (`4 KiB`).
 pub const MAX_METADATA_EVENT_BYTES: usize = MAX_EVENT_PAYLOAD_BYTES;
@@ -83,9 +84,18 @@ pub fn build_register_params(direct_socket_path: Option<&Path>) -> RegisterParam
 }
 
 /// Builds the canonical `AbilityManifest` (`commands[]`, `events[]`, `surfaces[]`) for `room`
-/// directly from [`PARITY_TOOLS`] (single source of truth; zero drift).
+/// directly from [`PARITY_TOOLS`] (single source of truth; zero drift), computing
+/// `requires_approval` dynamically from the effective `mcp-policy.toml` (defaulting to `false`
+/// under absent / `allow` policy).
 #[must_use]
 pub fn build_ability_manifest() -> AbilityManifest {
+    build_ability_manifest_with_policy(&RoomPolicy::load_effective_default())
+}
+
+/// Builds the canonical `AbilityManifest` with `requires_approval` computed dynamically from
+/// `policy` (`false` under default-open `allow`; `true` only when opted into `prompt-user`).
+#[must_use]
+pub fn build_ability_manifest_with_policy(policy: &RoomPolicy) -> AbilityManifest {
     let generic_obj = value_to_object(json!({ "type": "object" }));
     let commands: Vec<CommandSpec> = PARITY_TOOLS
         .iter()
@@ -95,7 +105,7 @@ pub fn build_ability_manifest() -> AbilityManifest {
             input_schema: tool.input_schema(),
             output_schema: generic_obj.clone(),
             risk_tier: tool.tier.risk_tier(),
-            requires_approval: tool.tier.requires_approval(),
+            requires_approval: policy.requires_approval_for_action(tool.action),
             async_job: false,
             idempotent: tool.idempotent,
             deprecated: false,
@@ -266,6 +276,40 @@ mod tests {
             params.direct_socket_path.as_deref(),
             Some("/opt/owo/room/control.sock")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ability_manifest_computes_requires_approval_dynamically_from_policy()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Default-open Allow: zero actions require approval.
+        let allow_manifest = build_ability_manifest_with_policy(&RoomPolicy::standard_loaded());
+        assert!(
+            allow_manifest.commands.iter().all(|c| !c.requires_approval),
+            "under default Allow policy, requires_approval must be false for all commands"
+        );
+
+        // Opt-in PromptUser: mutating + speak_meeting_* require approval; ReadOnly + kill-switches do not.
+        let prompt_policy = RoomPolicy::parse_toml(
+            "schema_version = 1\n[services.room]\nmode = \"prompt-user\"\n",
+        )?;
+        let prompt_manifest = build_ability_manifest_with_policy(&prompt_policy);
+        for cmd in &prompt_manifest.commands {
+            let expected = matches!(
+                cmd.name.as_str(),
+                "room.start_room"
+                    | "room.admit_peer"
+                    | "room.share_terminal"
+                    | "room.config_write"
+                    | "room.speak_meeting_start"
+                    | "room.speak_meeting_stop"
+            );
+            assert_eq!(
+                cmd.requires_approval, expected,
+                "unexpected requires_approval for {} under prompt-user",
+                cmd.name
+            );
+        }
         Ok(())
     }
 

@@ -662,10 +662,12 @@ async fn control_plane_share_list_revoke_and_mux_status_transitions() -> TestRes
 
     let grants = Arc::new(PtyGrantStore::new());
     let ks = Arc::new(KillSwitch::new());
+    let prompt_policy =
+        RoomPolicy::parse_toml("schema_version = 1\n[services.room]\nmode = \"prompt-user\"\n")?;
     let dispatcher = ControlRpcDispatcher::new(
         SessionGuard::new(),
         AdmitApprovalStore::new(),
-        RoomPolicy::standard_loaded(),
+        prompt_policy,
     )
     .with_mux_sync(mux_sync)
     .with_pty_grants(Arc::clone(&grants))

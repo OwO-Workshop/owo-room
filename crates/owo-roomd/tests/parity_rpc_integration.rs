@@ -164,7 +164,7 @@ fn service_rpc_v1_end_to_end_parity_approval_and_ingress_roundtrip()
     let policy_path = dir.path().join("mcp-policy.toml");
     write_policy(
         &policy_path,
-        "schema_version = 1\n[services.room]\nmode = \"allow\"\n",
+        "schema_version = 1\n[services.room]\nmode = \"prompt-user\"\n",
     )?;
 
     let server = RunningControlServer::start(sock.clone(), approvals_dir.clone(), policy_path)?;
@@ -388,20 +388,21 @@ fn service_rpc_v1_end_to_end_parity_approval_and_ingress_roundtrip()
 }
 
 #[test]
-fn allow_safety_kill_switches_execute_immediately_under_restricted_and_missing_policy()
+fn allow_safety_kill_switches_execute_immediately_under_corrupt_policy()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = TestDir::new("safety")?;
     let sock = dir.path().join("control.sock");
     let approvals_dir = dir.path().join("approvals");
-    // Deliberately point at a MISSING policy file (strictest fail-closed state).
-    let missing_policy = dir.path().join("missing-mcp-policy.toml");
+    // Corrupt mcp-policy.toml must fail closed for non-safety actions while keeping kill-switches alive.
+    let corrupt_policy = dir.path().join("corrupt-mcp-policy.toml");
+    write_policy(&corrupt_policy, "not valid = [toml")?;
 
-    let server = RunningControlServer::start(sock, approvals_dir, missing_policy)?;
+    let server = RunningControlServer::start(sock, approvals_dir, corrupt_policy)?;
     let mut stream = UnixStream::connect(&server.socket_path)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
 
-    // Non-safety actions fail closed under missing policy.
+    // Non-safety actions fail closed under corrupt policy.
     let status_denied = rpc_roundtrip(
         &mut stream,
         &mut reader,
@@ -590,7 +591,6 @@ fn host_speak_meeting_bridge_and_remote_guest_rejection() -> Result<(), Box<dyn 
     for (id, action, transport) in [
         (1, "speak_meeting_start", "guest"),
         (2, "speak_meeting_stop", "remote_guest"),
-        (3, "speak_meeting_start", "mcp"),
     ] {
         let resp = rpc_roundtrip(
             &mut stream,
@@ -615,7 +615,28 @@ fn host_speak_meeting_bridge_and_remote_guest_rejection() -> Result<(), Box<dyn 
         "rejected callers must cause zero side effects on speak/control.sock"
     );
 
-    // 2. Host call over direct control plane succeeds and updates live recording state.
+    // 2. Under default-open `allow`, MCP callers may also invoke `speak_meeting_start` / `speak_meeting_stop`.
+    let mcp_start = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        3,
+        "ctl/call",
+        json!({
+            "name": "speak_meeting_start",
+            "arguments": {},
+            "transport": "mcp",
+            "caller_id": "agent:1"
+        }),
+    )?;
+    assert_eq!(
+        mcp_start
+            .get("result")
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_str),
+        Some("started")
+    );
+
+    // 3. Host call over direct control plane succeeds and updates live recording state.
     let start_resp = rpc_roundtrip(
         &mut stream,
         &mut reader,
@@ -659,11 +680,147 @@ fn host_speak_meeting_bridge_and_remote_guest_rejection() -> Result<(), Box<dyn 
             .and_then(Value::as_bool),
         Some(false)
     );
-    assert_eq!(speak_calls.load(Ordering::Acquire), 2);
+    assert_eq!(speak_calls.load(Ordering::Acquire), 3);
 
     shutdown.store(true, Ordering::Release);
     speak_stop.store(true, Ordering::Release);
     let _ = server_handle.join();
     let _ = speak_server.join();
+    Ok(())
+}
+
+#[test]
+fn live_policy_toggle_absent_prompt_user_read_only_deny_and_corrupt()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = TestDir::new("toggle")?;
+    let sock = dir.path().join("control.sock");
+    let approvals_dir = dir.path().join("approvals");
+    let policy_path = dir.path().join("mcp-policy.toml");
+
+    // Start with ABSENT mcp-policy.toml -> unlocked by default (Allow).
+    let server = RunningControlServer::start(sock, approvals_dir, policy_path.clone())?;
+    let mut stream = UnixStream::connect(&server.socket_path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    let mut reader = BufReader::new(stream.try_clone()?);
+
+    // 1. Absent policy -> start_room executes directly without approval prompt.
+    let started = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        1,
+        "ctl/call",
+        json!({
+            "name": "start_room",
+            "arguments": { "private": true },
+            "transport": "mcp",
+            "caller_id": "agent:sim"
+        }),
+    )?;
+    assert_eq!(
+        started.pointer("/result/status").and_then(Value::as_str),
+        Some("started"),
+        "absent policy must allow start_room directly: {started}"
+    );
+
+    // 2. Toggle to opt-in `prompt-user` -> start_room stages approval_required.
+    write_policy(
+        &policy_path,
+        "schema_version = 1\n[services.room]\nmode = \"prompt-user\"\n",
+    )?;
+    let gated = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        2,
+        "ctl/call",
+        json!({
+            "name": "start_room",
+            "arguments": { "lan": true },
+            "transport": "mcp",
+            "caller_id": "agent:sim"
+        }),
+    )?;
+    assert_eq!(
+        gated.pointer("/result/status").and_then(Value::as_str),
+        Some("approval_required"),
+        "prompt-user must gate start_room: {gated}"
+    );
+
+    // 3. Toggle to opt-in `read-only` -> status succeeds, start_room denied.
+    write_policy(
+        &policy_path,
+        "schema_version = 1\n[services.room]\nmode = \"read-only\"\n",
+    )?;
+    let ro_status = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        3,
+        "ctl/call",
+        json!({ "name": "status", "arguments": {}, "transport": "mcp", "caller_id": "agent:sim" }),
+    )?;
+    assert!(ro_status.get("error").is_none());
+    let ro_start = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        4,
+        "ctl/call",
+        json!({ "name": "start_room", "arguments": {}, "transport": "mcp", "caller_id": "agent:sim" }),
+    )?;
+    assert!(ro_start.get("error").is_some());
+
+    // 4. Toggle to opt-in `deny` -> status denied, stop_room kill-switch still allowed.
+    write_policy(
+        &policy_path,
+        "schema_version = 1\n[services.room]\nmode = \"deny\"\n",
+    )?;
+    let deny_status = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        5,
+        "ctl/call",
+        json!({ "name": "status", "arguments": {}, "transport": "mcp", "caller_id": "agent:sim" }),
+    )?;
+    assert!(deny_status.get("error").is_some());
+    let ks_stop = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        6,
+        "ctl/call",
+        json!({ "name": "stop_room", "arguments": {}, "transport": "mcp", "caller_id": "agent:sim" }),
+    )?;
+    assert_eq!(
+        ks_stop.pointer("/result/status").and_then(Value::as_str),
+        Some("stopped")
+    );
+
+    // 5. Corrupt file -> fails closed for status/start_room.
+    write_policy(&policy_path, "corrupt = [")?;
+    let corrupt_status = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        7,
+        "ctl/call",
+        json!({ "name": "status", "arguments": {}, "transport": "mcp", "caller_id": "agent:sim" }),
+    )?;
+    assert!(corrupt_status.get("error").is_some());
+
+    // 6. Remove policy file -> reverts to unlocked-by-default (Allow).
+    fs::remove_file(&policy_path)?;
+    let reopened = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        8,
+        "ctl/call",
+        json!({
+            "name": "start_room",
+            "arguments": { "lan": true },
+            "transport": "mcp",
+            "caller_id": "agent:sim"
+        }),
+    )?;
+    assert_eq!(
+        reopened.pointer("/result/status").and_then(Value::as_str),
+        Some("started")
+    );
+
     Ok(())
 }

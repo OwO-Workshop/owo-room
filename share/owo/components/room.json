@@ -17,7 +17,7 @@
   },
   "csp_opt_in": [],
   "supports_mux_metal_stage": false,
-  "default_policy_tier": "read-only",
+  "default_policy_tier": "allow",
   "purge_metadata": {
     "runtime_dir": "room",
     "bundle_id": "dev.constdecimalserrno.owo-room",

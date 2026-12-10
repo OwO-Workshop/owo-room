@@ -1433,12 +1433,14 @@ fn current_unix_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ctl_manifest::build_ability_manifest;
+    use crate::ctl_manifest::build_ability_manifest_with_policy;
     use crate::parity::ParityTier;
 
     #[test]
-    fn ability_manifest_and_service_describe_match_parity_tools_1_to_1() {
-        let manifest = build_ability_manifest();
+    fn ability_manifest_and_service_describe_match_parity_tools_1_to_1()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let allow_policy = RoomPolicy::standard_loaded();
+        let manifest = build_ability_manifest_with_policy(&allow_policy);
         let describe = build_service_describe();
 
         assert_eq!(describe.service, "room");
@@ -1448,9 +1450,10 @@ mod tests {
 
         for (idx, tool) in PARITY_TOOLS.iter().enumerate() {
             assert_eq!(manifest.commands[idx].name, tool.ctl_command);
-            assert_eq!(
-                manifest.commands[idx].requires_approval,
-                tool.tier.requires_approval()
+            assert!(
+                !manifest.commands[idx].requires_approval,
+                "default Allow policy must advertise requires_approval = false for {}",
+                tool.ctl_command
             );
             assert_eq!(describe.tools[idx].name, tool.mcp_tool);
             assert_eq!(describe.tools[idx].read_only, tool.tier.is_read_only());
@@ -1459,15 +1462,64 @@ mod tests {
                 tool.tier == ParityTier::AllowSafety
             );
         }
+
+        let prompt_policy = RoomPolicy::parse_toml(
+            "schema_version = 1\n[services.room]\nmode = \"prompt-user\"\n",
+        )?;
+        let prompt_manifest = build_ability_manifest_with_policy(&prompt_policy);
+        for (idx, tool) in PARITY_TOOLS.iter().enumerate() {
+            assert_eq!(
+                prompt_manifest.commands[idx].requires_approval,
+                prompt_policy.requires_approval_for_action(tool.action)
+            );
+        }
+        Ok(())
     }
 
     #[test]
-    fn ctl_call_decodes_start_room_ingress_flags_and_enforces_approval_flow()
+    fn ctl_call_executes_start_room_directly_under_default_allow_policy()
     -> Result<(), Box<dyn std::error::Error>> {
         let dispatcher = ControlRpcDispatcher::new(
             SessionGuard::new(),
             AdmitApprovalStore::new(),
             RoomPolicy::standard_loaded(),
+        );
+        let agent = CallerContext::mcp("agent:default-open", ClaimedActor::Agent);
+
+        let mut req = Map::new();
+        req.insert("private".to_owned(), Value::Bool(true));
+        let started = dispatcher.call_action("start_room", req, &agent)?;
+        assert_eq!(
+            started.get("status").and_then(Value::as_str),
+            Some("started")
+        );
+        assert_eq!(
+            started
+                .get("room")
+                .and_then(|r| r.get("ingress"))
+                .and_then(|i| i.get("mode"))
+                .and_then(Value::as_str),
+            Some("private")
+        );
+
+        let stopped = dispatcher.call_action("stop_room", Map::new(), &agent)?;
+        assert_eq!(
+            stopped.get("status").and_then(Value::as_str),
+            Some("stopped")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ctl_call_decodes_start_room_ingress_flags_and_enforces_approval_flow()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let prompt_policy = RoomPolicy::parse_toml(
+            "schema_version = 1\n[services.room]\nmode = \"prompt-user\"\n",
+        )?;
+        let dispatcher = ControlRpcDispatcher::new(
+            SessionGuard::new(),
+            AdmitApprovalStore::new(),
+            prompt_policy,
         );
         let agent = CallerContext::mcp("agent:test", ClaimedActor::Agent);
 
