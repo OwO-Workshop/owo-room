@@ -7,7 +7,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use owo_ctl::{CommandInvokeParams, CommandInvokeResult, ErrorCode, ErrorObject, PROTOCOL_VERSION};
+use owo_ctl::{
+    CommandInvokeParams, CommandInvokeResult, ErrorCode, ErrorObject, PROTOCOL_VERSION,
+    PeerAuthPolicy,
+};
 use owo_room_core::approval::{
     AdmitApprovalStore, ApprovalCard, ApprovalCardMetadata, ApprovalError, ApprovalId,
     ApprovalToken, canonicalize_json,
@@ -31,6 +34,10 @@ use crate::parity::{
 };
 use crate::policy::{
     CallerContext, CallerTransport, ClaimedActor, PolicyDecision, PolicyError, RoomPolicy,
+};
+use crate::speak_watcher::{
+    SpeakBridgeError, SpeakMeetingAction, SpeakStateHandle, default_speak_control_socket_path,
+    invoke_speak_meeting,
 };
 
 /// OwO Service RPC protocol version (`Service RPC v1`).
@@ -106,6 +113,10 @@ pub enum RpcCallError {
     #[error("APPROVAL_FAILED: {0}")]
     Approval(#[from] ApprovalError),
 
+    /// OwO Speak bridge transport is unavailable or returned an error.
+    #[error("SPEAK_UNAVAILABLE: {0}")]
+    SpeakBridge(#[from] SpeakBridgeError),
+
     /// Internal state lock or serialization error.
     #[error("INTERNAL_ERROR: {0}")]
     Internal(String),
@@ -121,6 +132,10 @@ impl RpcCallError {
             }
             Self::InvalidParams(msg) => ErrorObject::new(ErrorCode::InvalidParams, msg.clone()),
             Self::Approval(err) => ErrorObject::new(ErrorCode::Unauthorized, err.to_string()),
+            Self::SpeakBridge(SpeakBridgeError::SecurityViolation(msg)) => {
+                ErrorObject::new(ErrorCode::Unauthorized, msg.clone())
+            }
+            Self::SpeakBridge(err) => ErrorObject::new(ErrorCode::InternalError, err.to_string()),
             Self::Internal(msg) => ErrorObject::new(ErrorCode::InternalError, msg.clone()),
         }
     }
@@ -159,12 +174,36 @@ struct ControlRpcState {
     config_overrides: BTreeMap<String, Value>,
 }
 
+/// Socket configuration used by [`ControlRpcDispatcher`] to dispatch host-only
+/// `speak_meeting_start` / `speak_meeting_stop` actions.
+#[derive(Debug, Clone)]
+pub struct SpeakBridgeConfig {
+    /// Optional `owod.sock` path for primary `command.invoke`.
+    pub owod_socket_path: Option<PathBuf>,
+    /// Pillar 1 fallback `speak/control.sock` path.
+    pub speak_socket_path: Option<PathBuf>,
+    /// Kernel peer authentication policy enforced on both sockets.
+    pub peer_policy: PeerAuthPolicy,
+}
+
+impl Default for SpeakBridgeConfig {
+    fn default() -> Self {
+        Self {
+            owod_socket_path: None,
+            speak_socket_path: default_speak_control_socket_path(),
+            peer_policy: PeerAuthPolicy::default(),
+        }
+    }
+}
+
 /// Thread-safe control-plane RPC dispatcher shared by `room/control.sock` and `owod.sock`.
 #[derive(Clone)]
 pub struct ControlRpcDispatcher {
     session_guard: SessionGuard,
     started: Instant,
     policy_path: Option<PathBuf>,
+    speak_state: SpeakStateHandle,
+    speak_bridge: Arc<SpeakBridgeConfig>,
     state: Arc<Mutex<ControlRpcState>>,
 }
 
@@ -191,6 +230,20 @@ impl ControlRpcDispatcher {
         Self::build(session_guard, approvals, initial, Some(policy_path))
     }
 
+    /// Attaches a live [`SpeakStateHandle`] backed by the single shared `SpeakWatcher` slot.
+    #[must_use]
+    pub fn with_speak_state(mut self, speak_state: SpeakStateHandle) -> Self {
+        self.speak_state = speak_state;
+        self
+    }
+
+    /// Configures socket paths for host-only `speak_meeting_start` / `speak_meeting_stop` dispatch.
+    #[must_use]
+    pub fn with_speak_bridge(mut self, speak_bridge: SpeakBridgeConfig) -> Self {
+        self.speak_bridge = Arc::new(speak_bridge);
+        self
+    }
+
     fn build(
         session_guard: SessionGuard,
         approvals: AdmitApprovalStore,
@@ -201,6 +254,8 @@ impl ControlRpcDispatcher {
             session_guard,
             started: Instant::now(),
             policy_path,
+            speak_state: SpeakStateHandle::inert(),
+            speak_bridge: Arc::new(SpeakBridgeConfig::default()),
             state: Arc::new(Mutex::new(ControlRpcState {
                 approvals,
                 policy,
@@ -422,6 +477,49 @@ impl ControlRpcDispatcher {
             }
         }
 
+        if matches!(
+            parsed_action,
+            ParsedAction::SpeakMeetingStart | ParsedAction::SpeakMeetingStop
+        ) {
+            // Release mutex before outbound `owod.sock` / `speak/control.sock` socket I/O.
+            drop(guard);
+            let action = match parsed_action {
+                ParsedAction::SpeakMeetingStart => SpeakMeetingAction::Start,
+                _ => SpeakMeetingAction::Stop,
+            };
+            let speak_path = self
+                .speak_bridge
+                .speak_socket_path
+                .as_deref()
+                .ok_or_else(|| {
+                    RpcCallError::SpeakBridge(SpeakBridgeError::Unavailable(
+                        "speak/control.sock path is not configured".to_owned(),
+                    ))
+                })?;
+            let result = invoke_speak_meeting(
+                action,
+                self.speak_bridge.owod_socket_path.as_deref(),
+                speak_path,
+                &self.speak_bridge.peer_policy,
+            )?;
+            if let Some(active) = result.active {
+                let mut cur = self.speak_state.state();
+                cur.speak_available = true;
+                cur.recording = active;
+                self.speak_state.set_state(cur);
+            }
+            let status_str = match action {
+                SpeakMeetingAction::Start => "started",
+                SpeakMeetingAction::Stop => "stopped",
+            };
+            return value_to_map(json!({
+                "status": status_str,
+                "transport": result.transport,
+                "active": result.active,
+                "require_visible_indicator": REQUIRE_VISIBLE_REC_INDICATOR,
+            }));
+        }
+
         self.execute_action(&mut guard, parsed_action)
     }
 
@@ -447,21 +545,25 @@ impl ControlRpcDispatcher {
                 "active_calls": self.session_guard.active_calls(),
                 "zero_idle_ports": ZERO_IDLE_PORTS,
             }),
-            ParsedAction::Status => json!({
-                "service": SERVICE_ID,
-                "version": version(),
-                "uptime_secs": self.uptime_secs(),
-                "active_call": self.session_guard.has_active_call(),
-                "active_calls": self.session_guard.active_calls(),
-                "room": state.active_room,
-                "peer_count": state.peers.len(),
-                "shared_terminal_count": state.shared_terminals.len(),
-                "recording_active": state.recording_active,
-                "visible_rec_indicator": REQUIRE_VISIBLE_REC_INDICATOR,
-                "zero_idle_ports": ZERO_IDLE_PORTS,
-                "zero_cloud_relay": ZERO_CLOUD_RELAY,
-                "require_knocking_room": REQUIRE_KNOCKING_ROOM,
-            }),
+            ParsedAction::Status => {
+                let rec = self.speak_state.state();
+                json!({
+                    "service": SERVICE_ID,
+                    "version": version(),
+                    "uptime_secs": self.uptime_secs(),
+                    "active_call": self.session_guard.has_active_call(),
+                    "active_calls": self.session_guard.active_calls(),
+                    "room": state.active_room,
+                    "peer_count": state.peers.len(),
+                    "shared_terminal_count": state.shared_terminals.len(),
+                    "recording_active": rec.recording || state.recording_active,
+                    "speak_available": rec.speak_available,
+                    "visible_rec_indicator": REQUIRE_VISIBLE_REC_INDICATOR,
+                    "zero_idle_ports": ZERO_IDLE_PORTS,
+                    "zero_cloud_relay": ZERO_CLOUD_RELAY,
+                    "require_knocking_room": REQUIRE_KNOCKING_ROOM,
+                })
+            }
             ParsedAction::ListPeers => {
                 let peers: Vec<&PeerSummary> = state.peers.values().collect();
                 json!({ "peers": peers })
@@ -472,10 +574,14 @@ impl ControlRpcDispatcher {
                 "peer_count": state.peers.len(),
                 "zero_idle_ports": ZERO_IDLE_PORTS,
             }),
-            ParsedAction::GetRecordingState => json!({
-                "recording": state.recording_active,
-                "require_visible_indicator": REQUIRE_VISIBLE_REC_INDICATOR,
-            }),
+            ParsedAction::GetRecordingState => {
+                let rec = self.speak_state.state();
+                json!({
+                    "recording": rec.recording || state.recording_active,
+                    "speak_available": rec.speak_available,
+                    "require_visible_indicator": REQUIRE_VISIBLE_REC_INDICATOR,
+                })
+            }
             ParsedAction::ListSharedTerminals => {
                 let terminals: Vec<&SharedTerminalSummary> =
                     state.shared_terminals.values().collect();
@@ -575,6 +681,11 @@ impl ControlRpcDispatcher {
                     "was_shared": removed,
                 })
             }
+            ParsedAction::SpeakMeetingStart | ParsedAction::SpeakMeetingStop => {
+                return Err(RpcCallError::Internal(
+                    "speak meeting bridge actions are handled outside state lock".to_owned(),
+                ));
+            }
         };
         value_to_map(val)
     }
@@ -613,6 +724,8 @@ enum ParsedAction {
     RevokeTerminalShare {
         pane_id: String,
     },
+    SpeakMeetingStart,
+    SpeakMeetingStop,
 }
 
 fn parse_action_params(
@@ -629,6 +742,8 @@ fn parse_action_params(
         "list_shared_terminals" => Ok(ParsedAction::ListSharedTerminals),
         "list_approvals" => Ok(ParsedAction::ListApprovals),
         "stop_room" => Ok(ParsedAction::StopRoom),
+        "speak_meeting_start" => Ok(ParsedAction::SpeakMeetingStart),
+        "speak_meeting_stop" => Ok(ParsedAction::SpeakMeetingStop),
         "get_approval" => {
             let raw = require_non_empty_string(params, "approval_id")?;
             let approval_id = ApprovalId::parse(&raw)?;
@@ -801,8 +916,21 @@ fn extract_caller_and_params(
         _ => None,
     });
     let transport = match default_caller.transport {
-        CallerTransport::Mcp => CallerTransport::Mcp,
+        CallerTransport::RemoteGuest => CallerTransport::RemoteGuest,
+        CallerTransport::Mcp => match requested_transport.as_deref() {
+            Some(s)
+                if s.eq_ignore_ascii_case("guest") || s.eq_ignore_ascii_case("remote_guest") =>
+            {
+                CallerTransport::RemoteGuest
+            }
+            _ => CallerTransport::Mcp,
+        },
         other => match requested_transport.as_deref() {
+            Some(s)
+                if s.eq_ignore_ascii_case("guest") || s.eq_ignore_ascii_case("remote_guest") =>
+            {
+                CallerTransport::RemoteGuest
+            }
             Some(s) if s.eq_ignore_ascii_case("mcp") => CallerTransport::Mcp,
             _ => other,
         },

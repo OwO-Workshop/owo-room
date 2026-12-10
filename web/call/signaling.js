@@ -208,6 +208,7 @@ export class SignalingClient {
       case 'signal_ice':
         if (typeof h.onSignalIce === 'function') h.onSignalIce(msg);
         break;
+      case 'recording_status':
       case 'recording_state':
         if (typeof h.onRecordingState === 'function') h.onRecordingState(msg);
         break;

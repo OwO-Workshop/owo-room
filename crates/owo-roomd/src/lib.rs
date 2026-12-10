@@ -9,4 +9,5 @@ pub mod daemon;
 pub mod parity;
 pub mod policy;
 pub mod service;
+pub mod speak_watcher;
 pub mod web_spa;

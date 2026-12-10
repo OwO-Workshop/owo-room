@@ -210,15 +210,22 @@
       pill.textContent = 'REC unavailable';
       pill.className = 'owo-pill owo-pill--idle is-hidden';
       pill.setAttribute('aria-hidden', 'true');
+      pill.setAttribute('aria-pressed', 'false');
+      pill.disabled = true;
       return;
     }
     pill.removeAttribute('aria-hidden');
+    pill.disabled = state.busy || state.daemonState !== 'online';
     if (rec.recording) {
       pill.textContent = 'REC ACTIVE';
       pill.className = 'owo-pill owo-pill--alert room-rec-active';
+      pill.setAttribute('aria-pressed', 'true');
+      pill.title = 'Click to stop OwO Speak Meeting Mode recording';
     } else {
       pill.textContent = 'Speak Ready';
       pill.className = 'owo-pill owo-pill--idle';
+      pill.setAttribute('aria-pressed', 'false');
+      pill.title = 'Click to start OwO Speak Meeting Mode recording';
     }
   }
 
@@ -903,7 +910,36 @@
     }
   }
 
+  async function handleToggleSpeakRecording() {
+    const rec = state.recording || { speak_available: false, recording: false };
+    if (!rec.speak_available || state.daemonState !== 'online') {
+      return;
+    }
+    const action = rec.recording ? 'speak_meeting_stop' : 'speak_meeting_start';
+    state.busy = true;
+    state.pollSeq += 1;
+    renderAll();
+    try {
+      await svcCall(action, {});
+      window.OwOUI.toast(
+        action === 'speak_meeting_start'
+          ? 'OwO Speak recording started'
+          : 'OwO Speak recording stopped',
+        'ok'
+      );
+      await refreshState({ force: true });
+    } catch (err) {
+      window.OwOUI.toast(err.message || 'Failed to toggle OwO Speak recording', 'error');
+    } finally {
+      state.busy = false;
+      renderAll();
+    }
+  }
+
   function wireEvents() {
+    byId('speak-rec-pill').addEventListener('click', () => {
+      void handleToggleSpeakRecording();
+    });
     byId('theme-select').addEventListener('change', (ev) => {
       void handleThemeChange(ev.target.value);
     });
