@@ -281,23 +281,50 @@ async fn run_pty_bridge_session(
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // Connect to hardened mux/control.sock and send initial ctl/pty_stream_attach.
-    let mux_stream =
-        match connect_verified_mux_socket(&state.mux_socket_path, &state.mux_peer_policy) {
-            Ok(s) => s,
-            Err(err) => {
+    // Race pre-loop mux connect + attach + initial resize against KillSwitch so teardown
+    // always stays within the <= 50 ms SLA even during handshake.
+    if stream_guard.is_cancelled() {
+        let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "kill_switch").await;
+        return;
+    }
+
+    let mux_path = state.mux_socket_path.clone();
+    let mux_policy = state.mux_peer_policy.clone();
+    let connect_fut = tokio::task::spawn_blocking(move || {
+        connect_verified_mux_socket_std(&mux_path, &mux_policy)
+    });
+    let std_stream = tokio::select! {
+        biased;
+        () = stream_guard.cancelled() => {
+            let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "kill_switch").await;
+            return;
+        }
+        res = connect_fut => match res {
+            Ok(Ok(s)) => s,
+            _ => {
                 let _ = send_server_frame(
                     &mut ws_tx,
                     &ServerPtyFrame::Error {
                         code: "mux_unavailable".to_owned(),
-                        message: err.to_string(),
+                        message: "terminal backend unavailable".to_owned(),
                     },
                 )
                 .await;
                 let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "mux_unavailable").await;
                 return;
             }
-        };
+        }
+    };
+
+    let Ok(mux_stream) = TokioUnixStream::from_std(std_stream) else {
+        let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "mux_unavailable").await;
+        return;
+    };
+
+    if stream_guard.is_cancelled() {
+        let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "kill_switch").await;
+        return;
+    }
 
     let (mux_read_half, mut mux_write_half) = mux_stream.into_split();
     let mut mux_reader = BufReader::new(mux_read_half);
@@ -310,26 +337,36 @@ async fn run_pty_bridge_session(
         current_grant.approval_id,
         current_grant.peer_label.as_deref(),
     );
-    if write_ndjson_line(&mut mux_write_half, &attach_line)
-        .await
-        .is_err()
-    {
+    let write_ok = tokio::select! {
+        biased;
+        () = stream_guard.cancelled() => {
+            let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "kill_switch").await;
+            return;
+        }
+        res = write_ndjson_line(&mut mux_write_half, &attach_line) => res.is_ok(),
+    };
+    if !write_ok {
         let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "mux_attach_write_failed").await;
         return;
     }
 
     // Consume initial authoritative (cols, rows) resize frame from owo-mux.
     let mut mux_line_buf = Vec::new();
-    let initial_line = match tokio::time::timeout(
-        MUX_ATTACH_HANDSHAKE_TIMEOUT,
-        read_bounded_async_line(&mut mux_reader, &mut mux_line_buf, MAX_MUX_LINE_BYTES),
-    )
-    .await
-    {
-        Ok(Ok(Some(line))) => line,
-        _ => {
-            let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "mux_attach_failed").await;
+    let initial_line = tokio::select! {
+        biased;
+        () = stream_guard.cancelled() => {
+            let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "kill_switch").await;
             return;
+        }
+        res = tokio::time::timeout(
+            MUX_ATTACH_HANDSHAKE_TIMEOUT,
+            read_bounded_async_line(&mut mux_reader, &mut mux_line_buf, MAX_MUX_LINE_BYTES),
+        ) => match res {
+            Ok(Ok(Some(line))) => line,
+            _ => {
+                let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "mux_attach_failed").await;
+                return;
+            }
         }
     };
 
@@ -452,13 +489,55 @@ async fn run_pty_bridge_session(
                         break;
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
-                        // Re-check authoritative grant state on lag.
+                        // Re-check authoritative grant state on lag and sync mux + peer if changed.
                         match state.grants.lookup_active(
                             &current_grant.peer_id,
                             current_grant.mux_session_id,
                             Instant::now(),
                         ) {
-                            Some(fresh) => current_grant = fresh,
+                            Some(fresh) => {
+                                let changed = fresh.mode != current_grant.mode
+                                    || fresh.approval_id != current_grant.approval_id
+                                    || fresh.expires_at_unix_ms != current_grant.expires_at_unix_ms;
+                                current_grant = fresh;
+                                if changed {
+                                    let upgrade_id =
+                                        NEXT_ATTACH_RPC_ID.fetch_add(1, Ordering::Relaxed);
+                                    let upgrade_line = encode_mux_pty_stream_attach(
+                                        upgrade_id,
+                                        current_grant.mux_session_id,
+                                        current_grant.mode,
+                                        current_grant.approval_id,
+                                        current_grant.peer_label.as_deref(),
+                                    );
+                                    if write_ndjson_line(&mut mux_write_half, &upgrade_line)
+                                        .await
+                                        .is_err()
+                                    {
+                                        let _ = send_ws_close(
+                                            &mut ws_tx,
+                                            WS_CLOSE_GOING_AWAY,
+                                            "mux_upgrade_failed",
+                                        )
+                                        .await;
+                                        disconnect_reason = "mux_upgrade_failed".to_owned();
+                                        break;
+                                    }
+                                    if send_server_frame(
+                                        &mut ws_tx,
+                                        &ServerPtyFrame::GrantUpdated {
+                                            mode: current_grant.mode,
+                                            expires_at_unix_ms: current_grant.expires_at_unix_ms,
+                                        },
+                                    )
+                                    .await
+                                    .is_err()
+                                    {
+                                        disconnect_reason = "client_write_failed".to_owned();
+                                        break;
+                                    }
+                                }
+                            }
                             None => {
                                 let _ = send_ws_close(&mut ws_tx, WS_CLOSE_POLICY_VIOLATION, "grant_revoked").await;
                                 disconnect_reason = "grant_revoked".to_owned();
@@ -491,54 +570,22 @@ async fn run_pty_bridge_session(
             // 5. Upstream WebSocket frames from remote peer.
             ws_msg = ws_rx.next() => {
                 match ws_msg {
-                    Some(Ok(Message::Text(text))) => {
-                        let action = handle_client_text_frame(
-                            text.as_str(),
-                            &current_grant,
-                            &mut watch_violations,
-                            state.audit.as_deref(),
-                        );
-                        match action {
-                            ClientFrameAction::ForwardStdinBase64 { encoded, byte_count } => {
-                                let stdin_line = json!({
-                                    "type": "stdin",
-                                    "data": encoded,
-                                })
-                                .to_string();
-                                if write_ndjson_line(&mut mux_write_half, &stdin_line).await.is_err() {
-                                    let _ = send_ws_close(&mut ws_tx, WS_CLOSE_GOING_AWAY, "mux_write_failed").await;
-                                    disconnect_reason = "mux_write_failed".to_owned();
-                                    break;
-                                }
-                                record_audit(
-                                    state.audit.as_deref(),
-                                    &PtyAuditEvent::DriveStdinBytes {
-                                        peer_id: current_grant.peer_id.clone(),
-                                        mux_session_id: current_grant.mux_session_id.get(),
-                                        byte_count,
-                                    },
-                                );
-                            }
-                            ClientFrameAction::SendError(err_frame) => {
-                                if send_server_frame(&mut ws_tx, &err_frame).await.is_err() {
-                                    disconnect_reason = "client_write_failed".to_owned();
-                                    break;
-                                }
-                            }
-                            ClientFrameAction::ClosePolicyViolation(reason) => {
-                                let _ = send_ws_close(&mut ws_tx, WS_CLOSE_POLICY_VIOLATION, reason).await;
-                                disconnect_reason = reason.to_owned();
-                                break;
-                            }
-                        }
-                    }
-                    Some(Ok(Message::Binary(bytes))) => {
-                        let action = handle_client_binary_stdin(
-                            bytes.as_ref(),
-                            &current_grant,
-                            &mut watch_violations,
-                            state.audit.as_deref(),
-                        );
+                    Some(Ok(msg @ (Message::Text(_) | Message::Binary(_)))) => {
+                        let action = match msg {
+                            Message::Text(text) => handle_client_text_frame(
+                                text.as_str(),
+                                &current_grant,
+                                &mut watch_violations,
+                                state.audit.as_deref(),
+                            ),
+                            Message::Binary(bytes) => handle_client_binary_stdin(
+                                bytes.as_ref(),
+                                &current_grant,
+                                &mut watch_violations,
+                                state.audit.as_deref(),
+                            ),
+                            _ => unreachable!(),
+                        };
                         match action {
                             ClientFrameAction::ForwardStdinBase64 { encoded, byte_count } => {
                                 let stdin_line = json!({
@@ -709,10 +756,10 @@ fn enforce_stdin_policy(
     }
 }
 
-fn connect_verified_mux_socket(
+fn connect_verified_mux_socket_std(
     path: &Path,
     peer_policy: &PeerAuthPolicy,
-) -> Result<TokioUnixStream, PtyBridgeError> {
+) -> Result<StdUnixStream, PtyBridgeError> {
     let meta = fs::symlink_metadata(path)
         .map_err(|err| PtyBridgeError::MuxSecurity(format!("stat failed: {err}")))?;
     if meta.file_type().is_symlink() {
@@ -738,7 +785,7 @@ fn connect_verified_mux_socket(
     verify_peer_with_policy(std_stream.as_raw_fd(), peer_policy)
         .map_err(|err| PtyBridgeError::MuxSecurity(format!("peer auth rejected: {err}")))?;
     std_stream.set_nonblocking(true)?;
-    TokioUnixStream::from_std(std_stream).map_err(PtyBridgeError::Io)
+    Ok(std_stream)
 }
 
 fn parse_mux_downstream_frame(line: &str) -> Result<ServerPtyFrame, PtyBridgeError> {

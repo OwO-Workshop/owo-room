@@ -73,7 +73,7 @@ impl ActivePtyStreamGuard {
 
 impl Drop for ActivePtyStreamGuard {
     fn drop(&mut self) {
-        self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        self.active_streams.fetch_sub(1, Ordering::SeqCst);
         self.stream_closed.notify_waiters();
     }
 }
@@ -104,13 +104,13 @@ impl KillSwitch {
     /// Returns `true` when the kill-switch is currently engaged.
     #[must_use]
     pub fn is_triggered(&self) -> bool {
-        self.triggered.load(Ordering::Acquire)
+        self.triggered.load(Ordering::SeqCst)
     }
 
     /// Returns the number of currently active `/ws/pty/*` streams tracked by this kill-switch.
     #[must_use]
     pub fn active_stream_count(&self) -> usize {
-        self.active_streams.load(Ordering::Acquire)
+        self.active_streams.load(Ordering::SeqCst)
     }
 
     /// Subscribes a new `/ws/pty/*` stream. Fails closed if the kill-switch is engaged.
@@ -118,13 +118,14 @@ impl KillSwitch {
         if self.is_triggered() {
             return Err(KillSwitchError::Triggered);
         }
-        let current_gen = self.generation.load(Ordering::Acquire);
+        let current_gen = self.generation.load(Ordering::SeqCst);
         let cancel_rx = self.cancel_tx.subscribe();
-        self.active_streams.fetch_add(1, Ordering::AcqRel);
+        self.active_streams.fetch_add(1, Ordering::SeqCst);
 
-        // Re-check after incrementing to close any TOCTOU window with concurrent `trigger()`.
-        if self.is_triggered() || self.generation.load(Ordering::Acquire) != current_gen {
-            self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        // Re-check after incrementing with SeqCst to close any aarch64 store-load window
+        // with concurrent `trigger()`.
+        if self.is_triggered() || self.generation.load(Ordering::SeqCst) != current_gen {
+            self.active_streams.fetch_sub(1, Ordering::SeqCst);
             self.stream_closed.notify_waiters();
             return Err(KillSwitchError::Triggered);
         }
@@ -135,6 +136,42 @@ impl KillSwitch {
             active_streams: Arc::clone(&self.active_streams),
             stream_closed: Arc::clone(&self.stream_closed),
         })
+    }
+
+    fn latch_and_revoke(&self, grants: &PtyGrantStore) -> (bool, usize, usize) {
+        let newly_triggered = !self.triggered.swap(true, Ordering::SeqCst);
+        let severed_stream_count = self.active_streams.load(Ordering::SeqCst);
+        let next_gen = self
+            .generation
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        self.cancel_tx.send_replace(next_gen);
+
+        let revoked_grant_count = grants.revoke_all("kill_switch").len();
+        (newly_triggered, revoked_grant_count, severed_stream_count)
+    }
+
+    fn finish_report(
+        started: Instant,
+        newly_triggered: bool,
+        revoked_grant_count: usize,
+        severed_stream_count: usize,
+        audit: Option<&PtyAuditLogger>,
+    ) -> KillSwitchReport {
+        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if let Some(logger) = audit {
+            let _ = logger.record(&PtyAuditEvent::KillSwitchTriggered {
+                revoked_grant_count,
+                severed_stream_count,
+                elapsed_ms,
+            });
+        }
+        KillSwitchReport {
+            newly_triggered,
+            revoked_grant_count,
+            severed_stream_count,
+            elapsed_ms,
+        }
     }
 
     /// Atomically triggers the kill-switch: latches `triggered = true`, increments the
@@ -149,32 +186,15 @@ impl KillSwitch {
         audit: Option<&PtyAuditLogger>,
     ) -> KillSwitchReport {
         let started = Instant::now();
-        let newly_triggered = !self.triggered.swap(true, Ordering::AcqRel);
-        let severed_stream_count = self.active_streams.load(Ordering::Acquire);
-        let next_gen = self
-            .generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.cancel_tx.send_replace(next_gen);
-
-        let revoked = grants.revoke_all("kill_switch");
-        let revoked_grant_count = revoked.len();
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        if let Some(logger) = audit {
-            let _ = logger.record(&PtyAuditEvent::KillSwitchTriggered {
-                revoked_grant_count,
-                severed_stream_count,
-                elapsed_ms,
-            });
-        }
-
-        KillSwitchReport {
+        let (newly_triggered, revoked_grant_count, severed_stream_count) =
+            self.latch_and_revoke(grants);
+        Self::finish_report(
+            started,
             newly_triggered,
             revoked_grant_count,
             severed_stream_count,
-            elapsed_ms,
-        }
+            audit,
+        )
     }
 
     /// Triggers the kill-switch and awaits active stream teardown (bounded by `timeout`,
@@ -186,21 +206,16 @@ impl KillSwitch {
         timeout: Duration,
     ) -> KillSwitchReport {
         let started = Instant::now();
-        let newly_triggered = !self.triggered.swap(true, Ordering::AcqRel);
-        let severed_stream_count = self.active_streams.load(Ordering::Acquire);
-        let next_gen = self
-            .generation
-            .fetch_add(1, Ordering::AcqRel)
-            .wrapping_add(1);
-        self.cancel_tx.send_replace(next_gen);
-
-        let revoked = grants.revoke_all("kill_switch");
-        let revoked_grant_count = revoked.len();
+        let (newly_triggered, revoked_grant_count, severed_stream_count) =
+            self.latch_and_revoke(grants);
 
         let _ = tokio::time::timeout(timeout, async {
-            while self.active_streams.load(Ordering::Acquire) > 0 {
+            while self.active_streams.load(Ordering::SeqCst) > 0 {
                 let notified = self.stream_closed.notified();
-                if self.active_streams.load(Ordering::Acquire) == 0 {
+                tokio::pin!(notified);
+                // Register waiter BEFORE re-checking `active_streams` to prevent missed wakeups.
+                notified.as_mut().enable();
+                if self.active_streams.load(Ordering::SeqCst) == 0 {
                     break;
                 }
                 notified.await;
@@ -208,28 +223,19 @@ impl KillSwitch {
         })
         .await;
 
-        let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        if let Some(logger) = audit {
-            let _ = logger.record(&PtyAuditEvent::KillSwitchTriggered {
-                revoked_grant_count,
-                severed_stream_count,
-                elapsed_ms,
-            });
-        }
-
-        KillSwitchReport {
+        Self::finish_report(
+            started,
             newly_triggered,
             revoked_grant_count,
             severed_stream_count,
-            elapsed_ms,
-        }
+            audit,
+        )
     }
 
     /// Re-arms the kill-switch for a freshly started room session. Any streams from a prior
     /// generation remain permanently cancelled because `generation` only advances forward.
     pub fn reset(&self) {
-        self.triggered.store(false, Ordering::Release);
+        self.triggered.store(false, Ordering::SeqCst);
     }
 }
 

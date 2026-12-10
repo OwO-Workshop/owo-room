@@ -188,15 +188,24 @@ fn open_append_0600_nofollow(path: &Path) -> Result<File, PtyAuditError> {
             path: path.to_path_buf(),
         })?;
 
-    let flags =
-        libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_WRONLY
+        | libc::O_CREAT
+        | libc::O_APPEND
+        | libc::O_NOFOLLOW
+        | libc::O_NONBLOCK
+        | libc::O_CLOEXEC;
     // SAFETY: `c_path` is a valid NUL-terminated C string and `mode` is passed as `c_uint`
-    // for `O_CREAT` on Darwin/POSIX.
+    // for `O_CREAT` on Darwin/POSIX. `O_NONBLOCK` prevents blocking on a pre-planted FIFO.
     let raw_fd = unsafe { libc::open(c_path.as_ptr(), flags, 0o600 as libc::c_uint) };
     if raw_fd < 0 {
         let err = io::Error::last_os_error();
         if err.raw_os_error() == Some(libc::ELOOP) {
             return Err(PtyAuditError::SymlinkRejected {
+                path: path.to_path_buf(),
+            });
+        }
+        if err.raw_os_error() == Some(libc::ENXIO) {
+            return Err(PtyAuditError::NotRegularFile {
                 path: path.to_path_buf(),
             });
         }
@@ -209,6 +218,8 @@ fn open_append_0600_nofollow(path: &Path) -> Result<File, PtyAuditError> {
     // SAFETY: `raw_fd` was just returned by `libc::open` and is owned exclusively here.
     let file = unsafe { File::from_raw_fd(raw_fd) };
 
+    // SAFETY: `libc::stat` is a plain C struct of integer/timespec scalars; all-zero bytes
+    // is a valid bit pattern before `fstat` overwrites it.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `file.as_raw_fd()` is an open descriptor and `st` is a valid mutable `libc::stat`.
     let rc = unsafe { libc::fstat(file.as_raw_fd(), &mut st) };
@@ -223,6 +234,20 @@ fn open_append_0600_nofollow(path: &Path) -> Result<File, PtyAuditError> {
         return Err(PtyAuditError::NotRegularFile {
             path: path.to_path_buf(),
         });
+    }
+
+    // Clear O_NONBLOCK now that we have verified `file` is a regular file.
+    // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
+    let cur_flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if cur_flags >= 0 {
+        // SAFETY: clearing `O_NONBLOCK` on an owned valid regular-file descriptor.
+        let _ = unsafe {
+            libc::fcntl(
+                file.as_raw_fd(),
+                libc::F_SETFL,
+                cur_flags & !libc::O_NONBLOCK,
+            )
+        };
     }
 
     // SAFETY: `geteuid` has no preconditions and always succeeds.
@@ -382,6 +407,22 @@ mod tests {
             err,
             Err(PtyAuditError::InsecurePermissions { mode: 0o644, .. })
         ));
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_preplanted_fifo_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = unique_test_dir("fifo")?;
+        let fifo_path = dir.join(PTY_AUDIT_FILENAME);
+        let c_path = CString::new(fifo_path.as_os_str().as_bytes())?;
+        // SAFETY: `c_path` is a valid NUL-terminated C string for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed: {}", io::Error::last_os_error());
+
+        let err = PtyAuditLogger::open_at(&fifo_path);
+        assert!(matches!(err, Err(PtyAuditError::NotRegularFile { .. })));
 
         let _ = fs::remove_dir_all(&dir);
         Ok(())

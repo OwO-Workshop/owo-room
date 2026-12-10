@@ -138,10 +138,6 @@ pub enum PtyGrantError {
     #[error("grant TTL must be between 1s and {MAX_PTY_GRANT_TTL_SECS}s (got {ttl_secs}s)")]
     InvalidTtl { ttl_secs: u64 },
 
-    /// Supplied `approval_id` failed `apr_<32 lowercase hex>` format validation.
-    #[error("invalid approval_id format (expected apr_<32 lowercase hex>)")]
-    InvalidApprovalId,
-
     /// Supplied `approval_id` was already consumed by a previous grant or elevation.
     #[error("approval_id was already consumed (replay rejected)")]
     ApprovalReplay,
@@ -175,6 +171,25 @@ struct GrantStoreInner {
     grants: HashMap<GrantKey, StoredGrant>,
     consumed_approvals: HashSet<ApprovalId>,
     expected_bindings: HashMap<ApprovalId, PtyApprovalBinding>,
+}
+
+impl GrantStoreInner {
+    fn get_active_or_expire(
+        &mut self,
+        peer_id: &str,
+        mux_session_id: NonZeroU64,
+        now: Instant,
+    ) -> Option<&StoredGrant> {
+        let key = (peer_id.to_owned(), mux_session_id);
+        let expired = self.grants.get(&key)?.grant.is_expired(now);
+        if expired {
+            if let Some(removed) = self.grants.remove(&key) {
+                let _ = removed.events_tx.send(GrantEvent::Expired);
+            }
+            return None;
+        }
+        self.grants.get(&key)
+    }
 }
 
 /// Parameters required to issue a new [`PtyGrant`].
@@ -351,15 +366,9 @@ impl PtyGrantStore {
         now: Instant,
     ) -> Option<PtyGrant> {
         let mut guard = self.inner.lock().ok()?;
-        let key = (peer_id.to_owned(), mux_session_id);
-        let expired = guard.grants.get(&key)?.grant.is_expired(now);
-        if expired {
-            if let Some(removed) = guard.grants.remove(&key) {
-                let _ = removed.events_tx.send(GrantEvent::Expired);
-            }
-            return None;
-        }
-        guard.grants.get(&key).map(|s| s.grant.clone())
+        guard
+            .get_active_or_expire(peer_id, mux_session_id, now)
+            .map(|s| s.grant.clone())
     }
 
     /// Atomically verifies an active grant and subscribes to real-time [`GrantEvent`]s for
@@ -372,15 +381,7 @@ impl PtyGrantStore {
         now: Instant,
     ) -> Option<(PtyGrant, broadcast::Receiver<GrantEvent>)> {
         let mut guard = self.inner.lock().ok()?;
-        let key = (peer_id.to_owned(), mux_session_id);
-        let expired = guard.grants.get(&key)?.grant.is_expired(now);
-        if expired {
-            if let Some(removed) = guard.grants.remove(&key) {
-                let _ = removed.events_tx.send(GrantEvent::Expired);
-            }
-            return None;
-        }
-        let stored = guard.grants.get(&key)?;
+        let stored = guard.get_active_or_expire(peer_id, mux_session_id, now)?;
         Some((stored.grant.clone(), stored.events_tx.subscribe()))
     }
 
@@ -400,19 +401,11 @@ impl PtyGrantStore {
         Some(removed.grant)
     }
 
-    /// Revokes all grants targeting `mux_session_id` (e.g. `owo_room_revoke_terminal_share`)
-    /// and immediately notifies active streams.
-    #[must_use]
-    pub fn revoke_session(&self, mux_session_id: NonZeroU64, reason: &str) -> Vec<PtyGrant> {
+    fn revoke_matching(&self, reason: &str, pred: impl Fn(&GrantKey) -> bool) -> Vec<PtyGrant> {
         let Ok(mut guard) = self.inner.lock() else {
             return Vec::new();
         };
-        let keys: Vec<GrantKey> = guard
-            .grants
-            .keys()
-            .filter(|(_, sid)| *sid == mux_session_id)
-            .cloned()
-            .collect();
+        let keys: Vec<GrantKey> = guard.grants.keys().filter(|k| pred(k)).cloned().collect();
         let mut revoked = Vec::with_capacity(keys.len());
         for key in keys {
             if let Some(removed) = guard.grants.remove(&key) {
@@ -425,29 +418,18 @@ impl PtyGrantStore {
         revoked
     }
 
+    /// Revokes all grants targeting `mux_session_id` (e.g. `owo_room_revoke_terminal_share`)
+    /// and immediately notifies active streams.
+    #[must_use]
+    pub fn revoke_session(&self, mux_session_id: NonZeroU64, reason: &str) -> Vec<PtyGrant> {
+        self.revoke_matching(reason, |(_, sid)| *sid == mux_session_id)
+    }
+
     /// Revokes all grants held by `peer_id` (e.g. on `kick_peer`) and immediately notifies
     /// active streams.
     #[must_use]
     pub fn revoke_peer(&self, peer_id: &str, reason: &str) -> Vec<PtyGrant> {
-        let Ok(mut guard) = self.inner.lock() else {
-            return Vec::new();
-        };
-        let keys: Vec<GrantKey> = guard
-            .grants
-            .keys()
-            .filter(|(pid, _)| pid == peer_id)
-            .cloned()
-            .collect();
-        let mut revoked = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(removed) = guard.grants.remove(&key) {
-                let _ = removed.events_tx.send(GrantEvent::Revoked {
-                    reason: reason.to_owned(),
-                });
-                revoked.push(removed.grant);
-            }
-        }
-        revoked
+        self.revoke_matching(reason, |(pid, _)| pid == peer_id)
     }
 
     /// Atomically revokes every active grant (called by [`crate::kill_switch::KillSwitch`]

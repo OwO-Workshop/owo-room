@@ -169,6 +169,8 @@ struct SharedTerminalSummary {
     read_only: bool,
     remote_input_granted: bool,
     shared_at_unix_ms: u64,
+    #[serde(skip)]
+    grant_backed: bool,
 }
 
 struct ControlRpcState {
@@ -326,6 +328,29 @@ impl ControlRpcDispatcher {
         self.mux_sync.sync_state_at(seq, signals);
     }
 
+    fn reconcile_shared_terminals(&self, state: &mut ControlRpcState) {
+        let active_grants = self.pty_grants.active_grants(Instant::now());
+        state.shared_terminals.retain(|pane_id, entry| {
+            if !entry.grant_backed {
+                return true;
+            }
+            let Ok(raw_sid) = pane_id.parse::<u64>() else {
+                return false;
+            };
+            let matching: Vec<&crate::pty_grants::PtyGrant> = active_grants
+                .iter()
+                .filter(|g| g.mux_session_id.get() == raw_sid)
+                .collect();
+            if matching.is_empty() {
+                return false;
+            }
+            let has_drive = matching.iter().any(|g| g.mode == PtyMode::Drive);
+            entry.remote_input_granted = has_drive;
+            entry.read_only = !has_drive;
+            true
+        });
+    }
+
     fn derive_signals(&self, state: &ControlRpcState) -> RoomMuxSignals {
         let recording = self.speak_state.state().recording || state.recording_active;
         let guest_knocking = state.approvals.list().iter().any(|card| {
@@ -336,12 +361,12 @@ impl ControlRpcDispatcher {
             || state
                 .shared_terminals
                 .values()
-                .any(|term| term.remote_input_granted);
+                .any(|term| !term.grant_backed && term.remote_input_granted);
         let watch_share_active = grant_watch
             || state
                 .shared_terminals
                 .values()
-                .any(|term| !term.remote_input_granted);
+                .any(|term| !term.grant_backed && !term.remote_input_granted);
         RoomMuxSignals {
             room_active: state.active_room.is_some(),
             ice_dropped: false,
@@ -737,6 +762,7 @@ impl ControlRpcDispatcher {
                 })
             }
             ParsedAction::ListSharedTerminals => {
+                self.reconcile_shared_terminals(state);
                 let terminals: Vec<&SharedTerminalSummary> =
                     state.shared_terminals.values().collect();
                 let grants: Vec<PtyGrantSummary> = self
@@ -815,6 +841,12 @@ impl ControlRpcDispatcher {
                 ttl_secs,
             } => {
                 const { assert!(!ALLOW_UNAPPROVED_REMOTE_INPUT) };
+                if self.kill_switch.is_triggered() {
+                    return Err(RpcCallError::PolicyDenied(
+                        "terminal co-working kill-switch is active; restart room to re-enable"
+                            .to_owned(),
+                    ));
+                }
                 let now = Instant::now();
                 let mut issued_grant: Option<PtyGrantSummary> = None;
 
@@ -885,8 +917,10 @@ impl ControlRpcDispatcher {
                     read_only: mode == PtyMode::Watch,
                     remote_input_granted: mode == PtyMode::Drive,
                     shared_at_unix_ms: current_unix_ms(),
+                    grant_backed: issued_grant.is_some(),
                 };
                 state.shared_terminals.insert(pane_id, entry.clone());
+                self.reconcile_shared_terminals(state);
                 mux_effect = MuxPostEffect::Sync {
                     seq: next_mux_seq(state),
                     signals: self.derive_signals(state),
@@ -934,6 +968,7 @@ impl ControlRpcDispatcher {
                         });
                     }
                 }
+                self.reconcile_shared_terminals(state);
                 mux_effect = MuxPostEffect::Sync {
                     seq: next_mux_seq(state),
                     signals: self.derive_signals(state),
@@ -1233,9 +1268,9 @@ fn parse_action_params(
 
 fn map_pty_grant_err(err: PtyGrantError) -> RpcCallError {
     match err {
-        PtyGrantError::ApprovalReplay
-        | PtyGrantError::ApprovalBindingMismatch
-        | PtyGrantError::InvalidApprovalId => RpcCallError::PolicyDenied(err.to_string()),
+        PtyGrantError::ApprovalReplay | PtyGrantError::ApprovalBindingMismatch => {
+            RpcCallError::PolicyDenied(err.to_string())
+        }
         PtyGrantError::LockPoisoned => RpcCallError::Internal(err.to_string()),
         other => RpcCallError::InvalidParams(other.to_string()),
     }

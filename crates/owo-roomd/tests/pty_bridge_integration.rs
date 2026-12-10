@@ -101,6 +101,7 @@ impl LivePtyPair {
     }
 
     fn get_winsize(&self) -> Result<(u16, u16), std::io::Error> {
+        // SAFETY: `libc::winsize` is a plain C struct of `u16` scalars; all-zero bytes is valid.
         let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
         // SAFETY: `master` is a valid PTY fd and `ws` is a valid mutable `libc::winsize`.
         let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
@@ -718,10 +719,45 @@ async fn control_plane_share_list_revoke_and_mux_status_transitions() -> TestRes
     let _ = dispatcher.call_action("owo_room_revoke_terminal_share", revoke_params, &human)?;
     assert!(grants.active_grants(Instant::now()).is_empty());
 
+    // Re-share Drive then kick_peer -> Mux status must drop from error back to running
+    // and list_shared_terminals must prune the grant-backed pane.
+    let mut drive2_params = Map::new();
+    drive2_params.insert("pane_id".to_owned(), json!("42"));
+    drive2_params.insert("peer_id".to_owned(), json!("peer-2"));
+    drive2_params.insert("mode".to_owned(), json!("drive"));
+    let _ = run_approved("owo_room_share_terminal", drive2_params)?;
+
+    let mut kick_params = Map::new();
+    kick_params.insert("peer_id".to_owned(), json!("peer-2"));
+    let _ = dispatcher.call_action("owo_room_kick_peer", kick_params, &human)?;
+    let listed_after_kick =
+        dispatcher.call_action("owo_room_list_shared_terminals", Map::new(), &human)?;
+    assert_eq!(
+        listed_after_kick
+            .get("terminals")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+    assert_eq!(
+        listed_after_kick
+            .get("grants")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+        Some(0)
+    );
+
     let statuses = received_statuses.lock().await.clone();
     assert_eq!(
         statuses,
-        vec!["running", "needs_attention", "error", "running"]
+        vec![
+            "running",
+            "needs_attention",
+            "error",
+            "running",
+            "error",
+            "running"
+        ]
     );
 
     mux_task.abort();
