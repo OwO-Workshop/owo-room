@@ -1,13 +1,17 @@
-//! Fail-closed defense-in-depth `mcp-policy.toml` (`services.room`) evaluator and
-//! MCP anti-spoofing guard aligned with `owod` and `.owo-spec/schemas/v1/mcp-policy.schema.json`.
+//! Defense-in-depth `mcp-policy.toml` (`services.room`) evaluator and MCP anti-spoofing guard
+//! aligned with `owod` and `.owo-spec/schemas/v1/mcp-policy.schema.json`.
 //!
 //! Security invariants:
-//! - Missing, malformed, symlinked (`O_NOFOLLOW`), or group/world-writable (`mode & 0o022 != 0`)
-//!   `mcp-policy.toml` files fail closed (deny all non-`AllowSafety` actions).
+//! - Start-Free Default: an absent `mcp-policy.toml` resolves to `ServicePolicyTier::Allow`
+//!   (unlocked by default, zero approval prompts). Users opt into `read-only`, `prompt-user`,
+//!   or `deny` lockdown in `~/.config/owo/mcp-policy.toml`.
+//! - Existing-but-tampered or malformed `mcp-policy.toml` files (corrupt TOML, symlink via
+//!   `O_NOFOLLOW`, foreign UID, or group/world-writable `mode & 0o022 != 0`) fail closed
+//!   (deny all non-kill-switch actions).
 //! - Unknown actions (not in [`crate::parity::PARITY_TOOLS`]) always deny fail-closed.
 //! - Untrusted/MCP callers claiming `actor = "human"` are immediately rejected (`SpoofedHumanActor`).
-//! - `AllowSafety` kill-switches (`stop_room`, `kick_peer`, `revoke_terminal_share`) execute
-//!   immediately without approval cards, even under restricted policy states.
+//! - Emergency kill-switches (`stop_room`, `kick_peer`, `revoke_terminal_share`) execute
+//!   immediately without approval cards, even under restricted or fail-closed policy states.
 
 use std::collections::BTreeMap;
 use std::ffi::CString;
@@ -126,13 +130,24 @@ impl ActionPolicyDecision {
 /// Structured fail-closed policy loading and evaluation errors.
 #[derive(Debug, Error)]
 pub enum PolicyError {
-    /// `mcp-policy.toml` is missing (fails closed for non-`AllowSafety` actions).
+    /// `mcp-policy.toml` is missing (resolves to default-open `Allow` in `load_or_fail_closed`).
     #[error("mcp-policy.toml not found at {}", path.display())]
     MissingFile { path: PathBuf },
 
     /// `mcp-policy.toml` exceeds `MAX_POLICY_FILE_BYTES`.
     #[error("mcp-policy.toml exceeds maximum size ({max} bytes)")]
     FileTooLarge { max: usize },
+
+    /// `mcp-policy.toml` is owned by a UID other than the current effective UID.
+    #[error(
+        "foreign owner uid {file_uid} (expected {expected_uid}) on mcp-policy.toml at {}",
+        path.display()
+    )]
+    ForeignOwner {
+        path: PathBuf,
+        file_uid: u32,
+        expected_uid: u32,
+    },
 
     /// `mcp-policy.toml` permissions are group/world-writable (`mode & 0o022 != 0`).
     #[error("insecure mcp-policy.toml permissions {mode:04o} at {}", path.display())]
@@ -164,9 +179,11 @@ pub enum PolicyError {
 pub enum PolicyDecision {
     /// `ReadOnly` action permitted directly without approval cards.
     AllowReadOnly,
-    /// `AllowSafety` kill-switch permitted immediately without approval cards.
+    /// Mutating or privileged action permitted directly without approval cards under `allow`.
+    Allow,
+    /// Emergency `AllowSafety` kill-switch permitted immediately without approval cards.
     AllowSafety,
-    /// `PromptUser` action permitted only with a valid, unused BLAKE3-bound Pillar 5 approval card.
+    /// Action gated by a valid, unused BLAKE3-bound Pillar 5 approval card (`prompt-user`).
     PromptUser,
     /// Action denied fail-closed with a structured reason.
     Deny { reason: String },
@@ -234,9 +251,8 @@ impl RoomPolicy {
         }
     }
 
-    /// Creates an in-memory standard policy (`services.room.mode = "allow"`), where `ReadOnly`
-    /// runs directly, `PromptUser` always requires Pillar 5 approval, and `AllowSafety` executes
-    /// immediately.
+    /// Creates an in-memory default-open policy (`services.room.mode = "allow"`), where room
+    /// actions execute directly without approval prompts.
     #[must_use]
     pub fn standard_loaded() -> Self {
         Self {
@@ -246,6 +262,29 @@ impl RoomPolicy {
                 top_actions: BTreeMap::new(),
             },
         }
+    }
+
+    /// Resolves `~/.config/owo/mcp-policy.toml` (honoring `OWO_CONFIG_DIR` / `OWO_ROOM_HOME`)
+    /// and loads it with [`Self::load_or_fail_closed`], defaulting to [`Self::standard_loaded`]
+    /// when absent or when `HOME` is unset, and failing closed on invalid path overrides.
+    #[must_use]
+    pub fn load_effective_default() -> Self {
+        match owo_room_core::paths::RoomPaths::from_env() {
+            Ok(paths) => Self::load_or_fail_closed(&paths.config_dir().join("mcp-policy.toml")),
+            Err(PathError::MissingEnv { .. }) => Self::standard_loaded(),
+            Err(err) => Self::fail_closed(err.to_string()),
+        }
+    }
+
+    /// Returns `true` when `action_name` requires a Pillar 5 Micro-Approval Card under this
+    /// effective policy (`false` under default-open `Allow`; `true` when opted into `PromptUser`).
+    #[must_use]
+    pub fn requires_approval_for_action(&self, action_name: &str) -> bool {
+        let probe = CallerContext::mcp("manifest", ClaimedActor::Agent);
+        matches!(
+            self.evaluate(action_name, &probe),
+            Ok(PolicyDecision::PromptUser)
+        )
     }
 
     /// Parses `mcp-policy.toml` content fail-closed.
@@ -316,13 +355,18 @@ impl RoomPolicy {
             })
         })?;
 
-        // SAFETY: `dir_fd` is a valid open directory fd and `c_name` is a NUL-terminated C string.
-        // `O_NONBLOCK` prevents blocking indefinitely if `path` is a FIFO/named pipe.
-        let raw_fd = unsafe {
-            libc::openat(
-                std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
-                c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        // SAFETY: `libc::geteuid()` has no preconditions and returns the current effective UID;
+        // `dir_fd` is a valid open directory fd, `c_name` is a NUL-terminated C string, and
+        // `O_NONBLOCK` prevents blocking indefinitely if `path` is a FIFO/named pipe. Calling
+        // `geteuid()` before `openat()` preserves `errno` for `io::Error::last_os_error()`.
+        let (expected_uid, raw_fd) = unsafe {
+            (
+                libc::geteuid(),
+                libc::openat(
+                    std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
+                    c_name.as_ptr(),
+                    libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                ),
             )
         };
         if raw_fd < 0 {
@@ -354,14 +398,13 @@ impl RoomPolicy {
             )));
         }
 
-        use std::os::unix::fs::PermissionsExt;
-        let mode = meta.permissions().mode() & 0o777;
-        if mode & 0o022 != 0 {
-            return Err(PolicyError::InsecurePermissions {
-                path: path.to_path_buf(),
-                mode,
-            });
-        }
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        validate_file_security(
+            path,
+            meta.uid(),
+            expected_uid,
+            meta.permissions().mode() & 0o777,
+        )?;
 
         let mut buf = String::new();
         file.take((MAX_POLICY_FILE_BYTES + 1) as u64)
@@ -379,13 +422,18 @@ impl RoomPolicy {
         Self::parse_toml(&buf)
     }
 
-    /// Loads `mcp-policy.toml` from `path`, converting any missing/parse/permission error into a
-    /// fail-closed [`RoomPolicy`] so callers can still execute `AllowSafety` kill-switches while
-    /// denying all other actions.
+    /// Loads `mcp-policy.toml` from `path`.
+    ///
+    /// - When `path` is absent (`MissingFile`), returns [`Self::standard_loaded`] (`Allow`,
+    ///   unlocked by default).
+    /// - When `path` exists but is tampered or malformed (symlink, foreign UID, group/world-
+    ///   writable, corrupt TOML, oversized), fails closed while still permitting emergency
+    ///   kill-switches (`stop_room`, `kick_peer`, `revoke_terminal_share`).
     #[must_use]
     pub fn load_or_fail_closed(path: &Path) -> Self {
         match Self::load_from_path(path) {
             Ok(policy) => policy,
+            Err(PolicyError::MissingFile { .. }) => Self::standard_loaded(),
             Err(err) => Self::fail_closed(err.to_string()),
         }
     }
@@ -393,14 +441,15 @@ impl RoomPolicy {
     /// Evaluates whether `caller` may execute `action_name` under this policy.
     ///
     /// Enforces:
-    /// 1. Anti-spoofing: MCP callers claiming `actor = "human"` always fail with
+    /// 1. Remote guests are always denied on the host control plane.
+    /// 2. Anti-spoofing: MCP callers claiming `actor = "human"` always fail with
     ///    [`PolicyError::SpoofedHumanActor`].
-    /// 2. Unknown actions (not in `PARITY_TOOLS`) always return `PolicyDecision::Deny`.
-    /// 3. `AllowSafety` kill-switches always return `PolicyDecision::AllowSafety`, even under
-    ///    restricted or fail-closed policy states.
-    /// 4. Missing/corrupt policy denies all non-`AllowSafety` actions fail-closed.
-    /// 5. `PromptUser` actions always require Pillar 5 approval (`PolicyDecision::PromptUser`)
-    ///    when permitted by policy; `ReadOnly` actions execute directly when permitted.
+    /// 3. Unknown actions (not in `PARITY_TOOLS`) always return `PolicyDecision::Deny`.
+    /// 4. Emergency kill-switches (`stop_room`, `kick_peer`, `revoke_terminal_share`) always
+    ///    return `PolicyDecision::AllowSafety`, even under restricted or fail-closed policy states.
+    /// 5. Existing-but-tampered/malformed policy denies all non-kill-switch actions fail-closed.
+    /// 6. Under `ServicePolicyTier::Allow`, actions execute directly without approval prompts;
+    ///    opt-in `PromptUser` / `ReadOnly` / `Deny` and per-action overrides enforce restrictions.
     pub fn evaluate(
         &self,
         action_name: &str,
@@ -422,22 +471,6 @@ impl RoomPolicy {
                 reason: format!("unknown room action '{action_name}' (fail-closed)"),
             });
         };
-
-        // Host-only OwO Speak 1-click meeting controls are restricted strictly to the local host
-        // control plane (`DirectControlSock` / `OwodControlPlane`); reject MCP/remote callers.
-        if matches!(tool.action, "speak_meeting_start" | "speak_meeting_stop")
-            && !matches!(
-                caller.transport,
-                CallerTransport::DirectControlSock | CallerTransport::OwodControlPlane
-            )
-        {
-            return Ok(PolicyDecision::Deny {
-                reason: format!(
-                    "host-only action '{}': only local host control plane may control OwO Speak recording",
-                    tool.action
-                ),
-            });
-        }
 
         // Emergency kill-switches execute immediately without approval prompts even under
         // restricted or fail-closed policy states.
@@ -468,27 +501,36 @@ impl RoomPolicy {
             (None, None) => None,
         };
 
-        if merged_override == Some(ActionPolicyDecision::Deny) {
-            return Ok(PolicyDecision::Deny {
-                reason: format!(
-                    "action '{}' is explicitly denied by mcp-policy.toml",
-                    tool.mcp_tool
-                ),
-            });
+        match merged_override {
+            Some(ActionPolicyDecision::Deny) => {
+                return Ok(PolicyDecision::Deny {
+                    reason: format!(
+                        "action '{}' is explicitly denied by mcp-policy.toml",
+                        tool.mcp_tool
+                    ),
+                });
+            }
+            Some(ActionPolicyDecision::PromptUser) => {
+                return Ok(PolicyDecision::PromptUser);
+            }
+            Some(ActionPolicyDecision::Allow) => {
+                return Ok(if tool.tier == ParityTier::ReadOnly {
+                    PolicyDecision::AllowReadOnly
+                } else {
+                    PolicyDecision::Allow
+                });
+            }
+            None => {}
         }
 
         match tool.tier {
-            ParityTier::ReadOnly => match (room_mode, merged_override) {
-                (ServicePolicyTier::Deny, _) => Ok(PolicyDecision::Deny {
+            ParityTier::ReadOnly => match room_mode {
+                ServicePolicyTier::Deny => Ok(PolicyDecision::Deny {
                     reason: "services.room.mode is 'deny' in mcp-policy.toml".to_owned(),
                 }),
-                (_, Some(ActionPolicyDecision::PromptUser)) => Ok(PolicyDecision::PromptUser),
-                (
-                    ServicePolicyTier::Allow
-                    | ServicePolicyTier::ReadOnly
-                    | ServicePolicyTier::PromptUser,
-                    _,
-                ) => Ok(PolicyDecision::AllowReadOnly),
+                ServicePolicyTier::Allow
+                | ServicePolicyTier::ReadOnly
+                | ServicePolicyTier::PromptUser => Ok(PolicyDecision::AllowReadOnly),
             },
             ParityTier::PromptUser => match room_mode {
                 ServicePolicyTier::Deny => Ok(PolicyDecision::Deny {
@@ -500,14 +542,34 @@ impl RoomPolicy {
                         tool.mcp_tool
                     ),
                 }),
-                ServicePolicyTier::Allow | ServicePolicyTier::PromptUser => {
-                    // PromptUser actions ALWAYS require a Pillar 5 Micro-Approval Card.
-                    Ok(PolicyDecision::PromptUser)
-                }
+                ServicePolicyTier::Allow => Ok(PolicyDecision::Allow),
+                ServicePolicyTier::PromptUser => Ok(PolicyDecision::PromptUser),
             },
             ParityTier::AllowSafety => Ok(PolicyDecision::AllowSafety),
         }
     }
+}
+
+fn validate_file_security(
+    path: &Path,
+    file_uid: u32,
+    expected_uid: u32,
+    mode: u32,
+) -> Result<(), PolicyError> {
+    if file_uid != expected_uid {
+        return Err(PolicyError::ForeignOwner {
+            path: path.to_path_buf(),
+            file_uid,
+            expected_uid,
+        });
+    }
+    if mode & 0o022 != 0 {
+        return Err(PolicyError::InsecurePermissions {
+            path: path.to_path_buf(),
+            mode,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -528,7 +590,7 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_corrupt_policy_fail_closed_while_preserving_allow_safety()
+    fn missing_policy_defaults_to_allow_while_tampered_or_corrupt_fails_closed()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = temp_policy_dir("missing")?;
         let missing = dir.join("mcp-policy.toml");
@@ -537,24 +599,30 @@ mod tests {
             Err(PolicyError::MissingFile { .. })
         ));
 
+        // Absent mcp-policy.toml resolves to standard_loaded() (Allow), executing room actions
+        // directly without prompts.
         let policy = RoomPolicy::load_or_fail_closed(&missing);
         let caller = CallerContext::mcp("agent:1", ClaimedActor::Agent);
-
-        // ReadOnly & PromptUser fail closed when policy file is missing.
-        assert!(matches!(
+        assert_eq!(
             policy.evaluate("status", &caller)?,
-            PolicyDecision::Deny { .. }
-        ));
-        assert!(matches!(
-            policy.evaluate("start_room", &caller)?,
-            PolicyDecision::Deny { .. }
-        ));
-        // AllowSafety kill-switches still execute immediately!
+            PolicyDecision::AllowReadOnly
+        );
+        for action in [
+            "start_room",
+            "admit_peer",
+            "share_terminal",
+            "config_write",
+            "speak_meeting_start",
+            "speak_meeting_stop",
+        ] {
+            assert_eq!(policy.evaluate(action, &caller)?, PolicyDecision::Allow);
+            assert!(!policy.requires_approval_for_action(action));
+        }
         for ks in ["stop_room", "kick_peer", "revoke_terminal_share"] {
             assert_eq!(policy.evaluate(ks, &caller)?, PolicyDecision::AllowSafety);
         }
 
-        // Corrupt TOML fails closed.
+        // Corrupt TOML fails closed while preserving emergency kill-switches.
         let corrupt = dir.join("corrupt.toml");
         fs::write(&corrupt, "not valid = [toml")?;
         fs::set_permissions(&corrupt, fs::Permissions::from_mode(0o600))?;
@@ -562,6 +630,25 @@ mod tests {
             RoomPolicy::load_from_path(&corrupt),
             Err(PolicyError::Parse(_))
         ));
+        let corrupt_policy = RoomPolicy::load_or_fail_closed(&corrupt);
+        assert!(matches!(
+            corrupt_policy.evaluate("status", &caller)?,
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            corrupt_policy.evaluate("start_room", &caller)?,
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            corrupt_policy.evaluate("speak_meeting_start", &caller)?,
+            PolicyDecision::Deny { .. }
+        ));
+        for ks in ["stop_room", "kick_peer", "revoke_terminal_share"] {
+            assert_eq!(
+                corrupt_policy.evaluate(ks, &caller)?,
+                PolicyDecision::AllowSafety
+            );
+        }
 
         // Group/world-writable file (mode & 0o022 != 0) fails closed.
         let insecure = dir.join("insecure.toml");
@@ -571,6 +658,21 @@ mod tests {
             RoomPolicy::load_from_path(&insecure),
             Err(PolicyError::InsecurePermissions { .. })
         ));
+        let insecure_policy = RoomPolicy::load_or_fail_closed(&insecure);
+        assert!(matches!(
+            insecure_policy.evaluate("start_room", &caller)?,
+            PolicyDecision::Deny { .. }
+        ));
+
+        // Foreign-UID file fails closed.
+        assert!(matches!(
+            validate_file_security(&insecure, 9999, 501, 0o600),
+            Err(PolicyError::ForeignOwner {
+                file_uid: 9999,
+                expected_uid: 501,
+                ..
+            })
+        ));
 
         // Symlinked policy file fails closed via O_NOFOLLOW.
         let link = dir.join("link-policy.toml");
@@ -578,6 +680,11 @@ mod tests {
         assert!(matches!(
             RoomPolicy::load_from_path(&link),
             Err(PolicyError::Path(PathError::SymlinkRejected { .. }))
+        ));
+        let link_policy = RoomPolicy::load_or_fail_closed(&link);
+        assert!(matches!(
+            link_policy.evaluate("status", &caller)?,
+            PolicyDecision::Deny { .. }
         ));
 
         let _ = fs::remove_dir_all(&dir);
@@ -598,6 +705,16 @@ mod tests {
             Err(PolicyError::SpoofedHumanActor)
         ));
 
+        let guest = CallerContext {
+            transport: CallerTransport::RemoteGuest,
+            claimed_actor: ClaimedActor::Unspecified,
+            caller_id: "guest:1".to_owned(),
+        };
+        assert!(matches!(
+            policy.evaluate("speak_meeting_start", &guest)?,
+            PolicyDecision::Deny { .. }
+        ));
+
         let legit = CallerContext::mcp("agent:good", ClaimedActor::Agent);
         assert!(matches!(
             policy.evaluate("nonexistent_action", &legit)?,
@@ -607,59 +724,79 @@ mod tests {
     }
 
     #[test]
-    fn allows_read_only_and_allow_safety_and_requires_approval_for_prompt_user()
+    fn enforces_unlocked_allow_and_opt_in_prompt_user_read_only_and_deny()
     -> Result<(), Box<dyn std::error::Error>> {
-        let policy = RoomPolicy::parse_toml(
+        let caller = CallerContext::mcp("agent:1", ClaimedActor::Agent);
+
+        // 1. Default Allow: ReadOnly + mutating + speak_meeting_* execute directly without prompts.
+        let allow_policy = RoomPolicy::parse_toml(
             r#"
 schema_version = 1
 [services.room]
 mode = "allow"
 "#,
         )?;
-        let caller = CallerContext::mcp("agent:1", ClaimedActor::Agent);
+        assert_eq!(
+            allow_policy.evaluate("status", &caller)?,
+            PolicyDecision::AllowReadOnly
+        );
+        for action in [
+            "start_room",
+            "admit_peer",
+            "share_terminal",
+            "config_write",
+            "speak_meeting_start",
+            "speak_meeting_stop",
+        ] {
+            assert_eq!(
+                allow_policy.evaluate(action, &caller)?,
+                PolicyDecision::Allow
+            );
+            assert!(!allow_policy.requires_approval_for_action(action));
+        }
+        for ks in ["stop_room", "kick_peer", "revoke_terminal_share"] {
+            assert_eq!(
+                allow_policy.evaluate(ks, &caller)?,
+                PolicyDecision::AllowSafety
+            );
+        }
 
+        // 2. Opt-in PromptUser: ReadOnly + AllowSafety execute directly; mutating + speak_meeting_* gated.
+        let prompt_policy = RoomPolicy::parse_toml(
+            r#"
+schema_version = 1
+[services.room]
+mode = "prompt-user"
+"#,
+        )?;
         assert_eq!(
-            policy.evaluate("status", &caller)?,
+            prompt_policy.evaluate("status", &caller)?,
             PolicyDecision::AllowReadOnly
         );
-        assert_eq!(
-            policy.evaluate("get_recording_state", &caller)?,
-            PolicyDecision::AllowReadOnly
-        );
-        assert_eq!(
-            policy.evaluate("list_shared_terminals", &caller)?,
-            PolicyDecision::AllowReadOnly
-        );
-        assert_eq!(
-            policy.evaluate("start_room", &caller)?,
-            PolicyDecision::PromptUser
-        );
-        assert_eq!(
-            policy.evaluate("admit_peer", &caller)?,
-            PolicyDecision::PromptUser
-        );
-        assert_eq!(
-            policy.evaluate("share_terminal", &caller)?,
-            PolicyDecision::PromptUser
-        );
-        assert_eq!(
-            policy.evaluate("config_write", &caller)?,
-            PolicyDecision::PromptUser
-        );
-        assert_eq!(
-            policy.evaluate("stop_room", &caller)?,
-            PolicyDecision::AllowSafety
-        );
-        assert_eq!(
-            policy.evaluate("kick_peer", &caller)?,
-            PolicyDecision::AllowSafety
-        );
-        assert_eq!(
-            policy.evaluate("revoke_terminal_share", &caller)?,
-            PolicyDecision::AllowSafety
-        );
+        assert!(!prompt_policy.requires_approval_for_action("status"));
+        for action in [
+            "start_room",
+            "admit_peer",
+            "share_terminal",
+            "config_write",
+            "speak_meeting_start",
+            "speak_meeting_stop",
+        ] {
+            assert_eq!(
+                prompt_policy.evaluate(action, &caller)?,
+                PolicyDecision::PromptUser
+            );
+            assert!(prompt_policy.requires_approval_for_action(action));
+        }
+        for ks in ["stop_room", "kick_peer", "revoke_terminal_share"] {
+            assert_eq!(
+                prompt_policy.evaluate(ks, &caller)?,
+                PolicyDecision::AllowSafety
+            );
+            assert!(!prompt_policy.requires_approval_for_action(ks));
+        }
 
-        // Under read-only mode: ReadOnly + AllowSafety succeed, PromptUser denied.
+        // 3. Opt-in ReadOnly: ReadOnly + kill-switches succeed; mutating + speak_meeting_* denied.
         let ro_policy = RoomPolicy::parse_toml(
             r#"
 schema_version = 1
@@ -671,13 +808,68 @@ mode = "read-only"
             ro_policy.evaluate("status", &caller)?,
             PolicyDecision::AllowReadOnly
         );
-        assert!(matches!(
-            ro_policy.evaluate("start_room", &caller)?,
-            PolicyDecision::Deny { .. }
-        ));
+        for action in [
+            "start_room",
+            "admit_peer",
+            "share_terminal",
+            "config_write",
+            "speak_meeting_start",
+            "speak_meeting_stop",
+        ] {
+            assert!(matches!(
+                ro_policy.evaluate(action, &caller)?,
+                PolicyDecision::Deny { .. }
+            ));
+        }
         assert_eq!(
             ro_policy.evaluate("stop_room", &caller)?,
             PolicyDecision::AllowSafety
+        );
+
+        // 4. Opt-in Deny: ReadOnly + mutating + speak_meeting_* denied; kill-switches still allowed.
+        let deny_policy = RoomPolicy::parse_toml(
+            r#"
+schema_version = 1
+[services.room]
+mode = "deny"
+"#,
+        )?;
+        assert!(matches!(
+            deny_policy.evaluate("status", &caller)?,
+            PolicyDecision::Deny { .. }
+        ));
+        assert!(matches!(
+            deny_policy.evaluate("speak_meeting_start", &caller)?,
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            deny_policy.evaluate("stop_room", &caller)?,
+            PolicyDecision::AllowSafety
+        );
+
+        // 5. Per-action override under Allow: stricter decision wins.
+        let override_policy = RoomPolicy::parse_toml(
+            r#"
+schema_version = 1
+[services.room]
+mode = "allow"
+[services.room.actions]
+start_room = "prompt-user"
+config_write = "deny"
+"#,
+        )?;
+        assert_eq!(
+            override_policy.evaluate("start_room", &caller)?,
+            PolicyDecision::PromptUser
+        );
+        assert!(override_policy.requires_approval_for_action("start_room"));
+        assert!(matches!(
+            override_policy.evaluate("config_write", &caller)?,
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            override_policy.evaluate("admit_peer", &caller)?,
+            PolicyDecision::Allow
         );
         Ok(())
     }
