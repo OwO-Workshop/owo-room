@@ -167,12 +167,15 @@ impl RoomPaths {
             .or_else(darwin_user_temp_dir)
             .unwrap_or_else(std::env::temp_dir);
 
-        let candidate = fallback_base.join("owo-room").join("control.sock");
+        let uid = current_euid();
+        let candidate = fallback_base
+            .join(format!("owo-room-{uid}"))
+            .join("control.sock");
         if socket_path_fits(&candidate) {
             return Ok(candidate);
         }
 
-        let short_candidate = fallback_base.join("or.sock");
+        let short_candidate = fallback_base.join(format!("or-{uid}.sock"));
         if socket_path_fits(&short_candidate) {
             return Ok(short_candidate);
         }
@@ -214,36 +217,43 @@ pub fn socket_path_fits(path: &Path) -> bool {
     path.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES
 }
 
-/// Expands a `safePath` (`~/...` or `/...`) against `home`, rejecting `..`, `//`, and control chars.
-pub fn expand_safe_path(home: &Path, raw: &str) -> Result<PathBuf, PathError> {
-    if raw.len() < 2 || raw.ends_with('/') {
-        return Err(PathError::InvalidPath {
-            path: raw.to_string(),
-            reason: "must be at least 2 chars and not end with '/'",
-        });
+/// Validates a `room.schema.json` `safePath` string (`~/...` or `/...`, 2..=512 bytes,
+/// no control chars, no trailing whitespace/slash, no `//`, no `..` traversal).
+pub(crate) fn validate_safe_path_str(raw: &str) -> Result<(), &'static str> {
+    if raw.len() < 2 || raw.len() > 512 {
+        return Err("length must be in 2..=512");
     }
-    if raw.contains("//") {
-        return Err(PathError::InvalidPath {
-            path: raw.to_string(),
-            reason: "must not contain '//'",
-        });
+    if !(raw.starts_with("~/") || raw.starts_with('/')) {
+        return Err("must start with '~/' or '/'");
     }
     if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(PathError::InvalidPath {
-            path: raw.to_string(),
-            reason: "must not contain control characters",
-        });
+        return Err("must not contain control characters");
     }
+    if let Some(&last) = raw.as_bytes().last()
+        && (last <= 0x20 || last == 0x7f || last == b'/')
+    {
+        return Err("must not end with whitespace, control char, or '/'");
+    }
+    if raw.contains("//") {
+        return Err("must not contain '//'");
+    }
+    if raw.split('/').any(|seg| seg == "..") {
+        return Err("must not contain '..' traversal");
+    }
+    Ok(())
+}
+
+/// Expands a `safePath` (`~/...` or `/...`) against `home`, rejecting `..`, `//`, and control chars.
+pub fn expand_safe_path(home: &Path, raw: &str) -> Result<PathBuf, PathError> {
+    validate_safe_path_str(raw).map_err(|reason| PathError::InvalidPath {
+        path: raw.to_string(),
+        reason,
+    })?;
 
     let expanded = if let Some(rest) = raw.strip_prefix("~/") {
         home.join(rest)
-    } else if raw.starts_with('/') {
-        PathBuf::from(raw)
     } else {
-        return Err(PathError::InvalidPath {
-            path: raw.to_string(),
-            reason: "must be absolute or start with '~/'",
-        });
+        PathBuf::from(raw)
     };
 
     validate_abs_path(expanded.into_os_string())
@@ -471,6 +481,11 @@ pub(crate) fn path_to_cstring(path: &Path) -> Result<CString, PathError> {
     })
 }
 
+fn current_euid() -> u32 {
+    // SAFETY: `geteuid()` is always safe and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,9 +562,10 @@ mod tests {
         );
 
         let resolved = paths.control_socket_path()?;
+        let expected_dir = format!("owo-room-{}", current_euid());
         assert_eq!(
             resolved,
-            short_fallback.join("owo-room").join("control.sock")
+            short_fallback.join(expected_dir).join("control.sock")
         );
         assert!(socket_path_fits(&resolved));
         Ok(())

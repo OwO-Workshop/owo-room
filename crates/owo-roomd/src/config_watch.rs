@@ -18,6 +18,7 @@ use thiserror::Error;
 
 const STOP_USER_IDENT: usize = 1;
 const DEBOUNCE_NS: libc::c_long = 2_000_000; // 2 ms trailing debounce for atomic rename bursts
+const MAX_DEBOUNCE_ITERS: usize = 25; // Cap trailing debounce at ~50 ms to prevent starvation
 
 /// Events emitted by [`ConfigWatcher`] whenever a reload attempt completes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,7 +81,7 @@ impl ConfigWatcher {
         })?;
 
         // Verify parent directory has no symlink components before opening O_EVTONLY.
-        let _verified_parent = open_dir_nofollow(parent)?;
+        let _ = open_dir_nofollow(parent)?;
         let dir_fd = open_evtonly_dir(parent)?;
         let initial_file_fd = open_evtonly_file(&config_path);
 
@@ -94,6 +95,14 @@ impl ConfigWatcher {
         }
         // SAFETY: `raw_kq` is newly created and owned here.
         let kq = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_kq) });
+        // Prevent child processes from inheriting the kqueue descriptor.
+        // SAFETY: `kq` is a valid open file descriptor.
+        if unsafe { libc::fcntl(kq.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+            return Err(WatchError::Os {
+                op: "fcntl(FD_CLOEXEC)",
+                source: io::Error::last_os_error(),
+            });
+        }
 
         // Register EVFILT_VNODE on parent dir + EVFILT_USER for instant clean shutdown.
         let mut reg = vec![
@@ -246,7 +255,10 @@ fn watch_loop<F>(
                 std::ptr::null(),
             )
         };
-        if n <= 0 {
+        if n == 0 {
+            continue;
+        }
+        if n < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
                 continue;
@@ -266,8 +278,8 @@ fn watch_loop<F>(
             break;
         }
 
-        // Coalesce rapid atomic rename/write bursts with a 2 ms trailing debounce.
-        loop {
+        // Coalesce rapid atomic rename/write bursts with a bounded 2 ms trailing debounce.
+        for _ in 0..MAX_DEBOUNCE_ITERS {
             // SAFETY: `events` and `debounce_ts` are valid stack values.
             let more = unsafe {
                 libc::kevent(
@@ -310,7 +322,9 @@ fn watch_loop<F>(
                         | libc::NOTE_ATTRIB
                         | libc::NOTE_REVOKE,
                 )];
-                let _ = register_kevents(kq.as_raw_fd(), &rearm);
+                if register_kevents(kq.as_raw_fd(), &rearm).is_err() {
+                    file_fd = None;
+                }
             }
         }
 

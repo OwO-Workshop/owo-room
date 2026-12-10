@@ -2,7 +2,8 @@
 //! `~/.config/owo/room.toml` (validated against `.owo-spec/schemas/v1/room.schema.json`).
 
 use std::collections::HashSet;
-use std::fs::{self, File};
+use std::ffi::CString;
+use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
@@ -13,7 +14,7 @@ use thiserror::Error;
 
 use crate::paths::{
     DEFAULT_CONTROL_SOCKET_DISPLAY, PathError, open_dir_nofollow, path_to_cstring,
-    verify_no_symlink_ancestors,
+    validate_safe_path_str, verify_no_symlink_ancestors,
 };
 use crate::{
     ALLOW_UNAPPROVED_REMOTE_INPUT, REQUIRE_KNOCKING_ROOM, REQUIRE_VISIBLE_REC_INDICATOR,
@@ -312,11 +313,12 @@ impl RoomConfig {
         })?;
 
         let c_path = path_to_cstring(path)?;
+        // O_NONBLOCK prevents hanging if `path` was replaced by a FIFO before `meta.is_file()`.
         // SAFETY: `c_path` is a valid NUL-terminated C string; flags do not include `O_CREAT`.
         let raw_fd = unsafe {
             libc::open(
                 c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if raw_fd < 0 {
@@ -508,14 +510,6 @@ pub fn write_atomic_0600(path: &Path, config: &RoomConfig) -> Result<(), ConfigE
         });
     }
 
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ConfigError::SymlinkRejected {
-            path: path.to_path_buf(),
-        });
-    }
-
     let parent = path.parent().ok_or_else(|| {
         ConfigError::Path(PathError::InvalidPath {
             path: path.display().to_string(),
@@ -528,21 +522,37 @@ pub fn write_atomic_0600(path: &Path, config: &RoomConfig) -> Result<(), ConfigE
             reason: "config path has invalid filename",
         })
     })?;
+    let c_target_name = CString::new(file_name).map_err(|_| {
+        ConfigError::Path(PathError::InvalidPath {
+            path: path.display().to_string(),
+            reason: "config filename contains NUL byte",
+        })
+    })?;
 
-    // Open parent directory with O_DIRECTORY | O_NOFOLLOW to prove no symlink traversal.
+    // Anchor all subsequent syscalls to `parent_fd` (opened with O_DIRECTORY | O_NOFOLLOW)
+    // so an ancestor symlink swap cannot redirect the write or rename.
     let parent_fd: OwnedFd = open_dir_nofollow(parent).map_err(|err| match err {
         PathError::SymlinkRejected { path } => ConfigError::SymlinkRejected { path },
         other => ConfigError::Path(other),
     })?;
 
-    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-    let c_tmp = path_to_cstring(&tmp_path)?;
+    reject_symlink_at(parent_fd.as_raw_fd(), &c_target_name, path)?;
 
-    // SAFETY: `c_tmp` is a valid NUL-terminated C string and mode `0o600` is passed for `O_CREAT`.
+    let seq = ATOMIC_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = parent.join(&tmp_name);
+    let c_tmp_name = CString::new(tmp_name).map_err(|_| {
+        ConfigError::Path(PathError::InvalidPath {
+            path: tmp_path.display().to_string(),
+            reason: "temp filename contains NUL byte",
+        })
+    })?;
+
+    // SAFETY: `parent_fd` is a valid dir fd, `c_tmp_name` is NUL-terminated, mode `0o600` is passed.
     let raw_fd = unsafe {
-        libc::open(
-            c_tmp.as_ptr(),
+        libc::openat(
+            parent_fd.as_raw_fd(),
+            c_tmp_name.as_ptr(),
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o600 as libc::c_uint,
         )
@@ -555,7 +565,8 @@ pub fn write_atomic_0600(path: &Path, config: &RoomConfig) -> Result<(), ConfigE
     }
 
     let mut guard = TempFileGuard {
-        path: tmp_path.clone(),
+        dir_fd: parent_fd.as_raw_fd(),
+        name: c_tmp_name.clone(),
         armed: true,
     };
 
@@ -583,19 +594,23 @@ pub fn write_atomic_0600(path: &Path, config: &RoomConfig) -> Result<(), ConfigE
     })?;
     drop(tmp_file);
 
-    // Re-check target is not a symlink right before rename.
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(ConfigError::SymlinkRejected {
+    reject_symlink_at(parent_fd.as_raw_fd(), &c_target_name, path)?;
+
+    // SAFETY: `parent_fd` is a valid dir fd and both names are NUL-terminated relative filenames.
+    let rename_rc = unsafe {
+        libc::renameat(
+            parent_fd.as_raw_fd(),
+            c_tmp_name.as_ptr(),
+            parent_fd.as_raw_fd(),
+            c_target_name.as_ptr(),
+        )
+    };
+    if rename_rc != 0 {
+        return Err(ConfigError::Io {
             path: path.to_path_buf(),
+            source: io::Error::last_os_error(),
         });
     }
-
-    fs::rename(&tmp_path, path).map_err(|source| ConfigError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
     guard.armed = false;
 
     // Best-effort directory fsync for crash durability; ignore EINVAL/ENOTSUP on special FSes.
@@ -605,15 +620,42 @@ pub fn write_atomic_0600(path: &Path, config: &RoomConfig) -> Result<(), ConfigE
     Ok(())
 }
 
+fn reject_symlink_at(
+    dir_fd: libc::c_int,
+    name: &CString,
+    display_path: &Path,
+) -> Result<(), ConfigError> {
+    let mut stat_buf: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir_fd` is open, `name` is NUL-terminated, and `stat_buf` is valid writable memory.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd,
+            name.as_ptr(),
+            &raw mut stat_buf,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 && (stat_buf.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(ConfigError::SymlinkRejected {
+            path: display_path.to_path_buf(),
+        });
+    }
+    Ok(())
+}
+
 struct TempFileGuard {
-    path: PathBuf,
+    dir_fd: libc::c_int,
+    name: CString,
     armed: bool,
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = fs::remove_file(&self.path);
+            // SAFETY: `self.dir_fd` outlives `guard` in `write_atomic_0600` and `name` is NUL-terminated.
+            unsafe {
+                let _ = libc::unlinkat(self.dir_fd, self.name.as_ptr(), 0);
+            }
         }
     }
 }
@@ -666,30 +708,7 @@ fn validation_err(field: &'static str, reason: impl Into<String>) -> ConfigError
 }
 
 fn validate_safe_path(field: &'static str, value: &str) -> Result<(), ConfigError> {
-    if value.len() < 2 || value.len() > 512 {
-        return Err(validation_err(field, "length must be in 2..=512"));
-    }
-    if !(value.starts_with("~/") || value.starts_with('/')) {
-        return Err(validation_err(field, "must start with '~/' or '/'"));
-    }
-    if value.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return Err(validation_err(field, "must not contain control characters"));
-    }
-    if let Some(&last) = value.as_bytes().last()
-        && (last <= 0x20 || last == 0x7f || last == b'/')
-    {
-        return Err(validation_err(
-            field,
-            "must not end with whitespace, control char, or '/'",
-        ));
-    }
-    if value.contains("//") {
-        return Err(validation_err(field, "must not contain '//'"));
-    }
-    if value.split('/').any(|seg| seg == "..") {
-        return Err(validation_err(field, "must not contain '..' traversal"));
-    }
-    Ok(())
+    validate_safe_path_str(value).map_err(|reason| validation_err(field, reason))
 }
 
 fn validate_https_url(field: &'static str, value: &str) -> Result<(), ConfigError> {
@@ -857,6 +876,7 @@ fn validate_keychain_service(value: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     static CONFIG_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1014,6 +1034,20 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["room.toml".to_string()]);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_fifo_without_blocking() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = TestDir::new("fifo")?;
+        let fifo_path = dir.path().join("room.toml");
+        let c_fifo = path_to_cstring(&fifo_path)?;
+        // SAFETY: `c_fifo` is a valid NUL-terminated path for creating a test FIFO.
+        let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+        assert_eq!(rc, 0);
+
+        let res = RoomConfig::load_from_path(&fifo_path);
+        assert!(matches!(res, Err(ConfigError::NotARegularFile { .. })));
         Ok(())
     }
 }
