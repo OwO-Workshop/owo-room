@@ -418,6 +418,65 @@ test('formatTtlCountdown formats positive, zero, and negative remaining duration
   assert.equal(formatTtlCountdown(600_000), '10:00');
 });
 
+test('TerminalBackend preserves split CRLF across chunks and ANSI parser state across resize', async () => {
+  const wasmBytes = fs.readFileSync(WASM_PATH);
+  const doc = createFakeDocument();
+  const container = doc.createElement('div');
+  const backend = new TerminalBackend({
+    documentObj: doc,
+    loadWasm: async () => new Uint8Array(wasmBytes),
+  });
+  await backend.init(container);
+
+  // Split \r\n across two output chunks must not erase line 1.
+  backend.write('line-one\r');
+  backend.write('\nline-two');
+  assert.equal(backend.getScreenText(), 'line-one\nline-two');
+
+  // Host resize arriving mid-ANSI escape sequence must not corrupt trailing bytes.
+  backend.write('\x1b[32');
+  backend.resize(132, 40);
+  backend.write('mgreen');
+  assert.equal(backend.getScreenText(), 'line-one\nline-twogreen');
+
+  backend.dispose();
+});
+
+test('TerminalCoWorkPane destroy() mid-async open() does not leak socket, timer, or fire onClosed', async () => {
+  FakeWebSocket.instances = [];
+  const wasmBytes = fs.readFileSync(WASM_PATH);
+  const doc = createFakeDocument();
+  const mountEl = doc.createElement('section');
+
+  let resolveWasm;
+  const wasmPromise = new Promise((resolve) => {
+    resolveWasm = resolve;
+  });
+  let onClosedCalls = 0;
+
+  const pane = new TerminalCoWorkPane({
+    mountEl,
+    documentObj: doc,
+    sessionId: 88,
+    initialMode: 'watch',
+    initialExpiresAtUnixMs: Date.now() + 60_000,
+    locationObj: { protocol: 'https:', host: 'room.example.ts.net' },
+    WebSocketImpl: FakeWebSocket,
+    loadWasm: () => wasmPromise,
+    onClosed: () => {
+      onClosedCalls += 1;
+    },
+  });
+
+  const openPromise = pane.open();
+  pane.destroy();
+  resolveWasm(new Uint8Array(wasmBytes));
+  await openPromise;
+
+  assert.equal(FakeWebSocket.instances.length, 0);
+  assert.equal(onClosedCalls, 0);
+});
+
 test('static security audit: web/call/terminal/ has zero XSS sinks, inline tags, or external CDNs, and owo ui room retains zero-WASM CSP', () => {
   const entries = fs.readdirSync(TERMINAL_DIR);
   assert.ok(entries.includes('ghostty-web.wasm'));

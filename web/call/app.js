@@ -56,13 +56,13 @@ const state = {
 };
 
 async function openTerminalGrant(grant) {
-  if (!grant || !grant.session_id && !grant.sessionId) {
+  if (!grant || !grant.session_id) {
     return null;
   }
   closeTerminalGrant();
-  const sessionId = grant.session_id || grant.sessionId;
+  const sessionId = grant.session_id;
   const mode = grant.mode || 'watch';
-  const expiresAtUnixMs = Number(grant.expires_at_unix_ms || grant.expiresAtUnixMs || 0);
+  const expiresAtUnixMs = Number(grant.expires_at_unix_ms || 0);
 
   dom.terminalMount.classList.remove('is-hidden');
   dom.callWorkspace.dataset.terminalOpen = 'true';
@@ -96,7 +96,6 @@ function closeTerminalGrant() {
 window.owoRoomTerminal = {
   open: openTerminalGrant,
   close: closeTerminalGrant,
-  getPane: () => state.terminalPane,
 };
 
 function showView(name) {

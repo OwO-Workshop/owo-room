@@ -56,9 +56,7 @@ export function usePtySocket({
   WebSocketImpl = typeof WebSocket !== 'undefined' ? WebSocket : null,
   onOutput = null,
   onResize = null,
-  onGrantUpdated = null,
   onStateChange = null,
-  onError = null,
 } = {}) {
   const state = {
     sessionId: String(sessionId),
@@ -87,6 +85,12 @@ export function usePtySocket({
     if (!locationObj || !WebSocketImpl) {
       throw new Error('locationObj and WebSocketImpl are required to connect PTY socket');
     }
+    if (ws) {
+      const prev = ws;
+      ws = null;
+      prev.close(1000, 'reconnecting');
+    }
+
     closedByUser = false;
     state.status = 'connecting';
     state.closeCode = null;
@@ -96,14 +100,17 @@ export function usePtySocket({
 
     const wsProto = locationObj.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${wsProto}//${locationObj.host}/ws/pty/${encodeURIComponent(state.sessionId)}`;
-    ws = new WebSocketImpl(url);
+    const currentWs = new WebSocketImpl(url);
+    ws = currentWs;
 
-    ws.addEventListener('open', () => {
+    currentWs.addEventListener('open', () => {
+      if (ws !== currentWs) return;
       state.status = 'connected';
       emitState();
     });
 
-    ws.addEventListener('message', (event) => {
+    currentWs.addEventListener('message', (event) => {
+      if (ws !== currentWs) return;
       let frame;
       try {
         frame = JSON.parse(event.data);
@@ -147,12 +154,6 @@ export function usePtySocket({
         if (Number.isFinite(nextExpires) && nextExpires > 0) {
           state.expiresAtUnixMs = nextExpires;
         }
-        if (typeof onGrantUpdated === 'function') {
-          onGrantUpdated({
-            mode: state.mode,
-            expiresAtUnixMs: state.expiresAtUnixMs,
-          });
-        }
         emitState();
         return;
       }
@@ -162,14 +163,12 @@ export function usePtySocket({
           code: String(frame.code || 'pty_error'),
           message: String(frame.message || 'Terminal error'),
         };
-        if (typeof onError === 'function') {
-          onError(state.lastError);
-        }
         emitState();
       }
     });
 
-    ws.addEventListener('close', (event) => {
+    currentWs.addEventListener('close', (event) => {
+      if (ws !== currentWs) return;
       ws = null;
       const code = typeof event.code === 'number' ? event.code : 1006;
       const reason = typeof event.reason === 'string' ? event.reason : '';
@@ -179,11 +178,9 @@ export function usePtySocket({
       emitState();
     });
 
-    ws.addEventListener('error', () => {
+    currentWs.addEventListener('error', () => {
+      if (ws !== currentWs) return;
       state.lastError = { code: 'ws_error', message: 'Terminal socket error' };
-      if (typeof onError === 'function') {
-        onError(state.lastError);
-      }
       emitState();
     });
   };
@@ -204,8 +201,9 @@ export function usePtySocket({
   const close = () => {
     closedByUser = true;
     if (ws) {
-      ws.close(1000, 'client_closed');
+      const prev = ws;
       ws = null;
+      prev.close(1000, 'client_closed');
     }
     state.status = 'closed';
     emitState();

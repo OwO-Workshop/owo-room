@@ -30,12 +30,18 @@ function stripAnsiJs(text, parserState) {
     if (st === 0) {
       if (code === 0x1b) {
         st = 1;
-      } else if (code >= 0x20 || code === 0x0a || code === 0x0d || code === 0x09 || code === 0x08) {
+      } else if (
+        (code >= 0x20 && code !== 0x7f) ||
+        code === 0x0a ||
+        code === 0x0d ||
+        code === 0x09 ||
+        code === 0x08
+      ) {
         out += text[i];
       }
     } else if (st === 1) {
-      if (code === 0x5b) st = 2; // '[' CSI
-      else if (code === 0x5d) st = 3; // ']' OSC
+      if (code === 0x5b) st = 2;
+      else if (code === 0x5d) st = 3;
       else st = 0;
     } else if (st === 2) {
       if (code >= 0x40 && code <= 0x7e) st = 0;
@@ -51,10 +57,7 @@ function stripAnsiJs(text, parserState) {
 }
 
 function keyEventToTerminalSequence(event) {
-  if (!event || typeof event.key !== 'string') {
-    return null;
-  }
-  if (event.metaKey) {
+  if (!event || typeof event.key !== 'string' || event.metaKey) {
     return null;
   }
   if (event.ctrlKey && event.key.length === 1) {
@@ -92,34 +95,27 @@ class TerminalSurface {
     this.cols = DEFAULT_COLS;
     this.rows = DEFAULT_ROWS;
     this.lines = [''];
+    this.pendingCr = false;
     this.rootEl = null;
     this.preEl = null;
     this.readOnly = true;
     this.dataListeners = new Set();
     this._onKeyDown = (event) => {
-      if (this.readOnly) {
-        return;
-      }
+      if (this.readOnly) return;
       const seq = keyEventToTerminalSequence(event);
       if (seq !== null) {
-        if (typeof event.preventDefault === 'function') {
-          event.preventDefault();
-        }
+        if (typeof event.preventDefault === 'function') event.preventDefault();
         this.emitUserInput(seq);
       }
     };
     this._onPaste = (event) => {
       if (this.readOnly) {
-        if (typeof event.preventDefault === 'function') {
-          event.preventDefault();
-        }
+        if (typeof event.preventDefault === 'function') event.preventDefault();
         return;
       }
       const text = event && event.clipboardData ? event.clipboardData.getData('text') : '';
       if (text) {
-        if (typeof event.preventDefault === 'function') {
-          event.preventDefault();
-        }
+        if (typeof event.preventDefault === 'function') event.preventDefault();
         this.emitUserInput(text);
       }
     };
@@ -188,13 +184,16 @@ class TerminalSurface {
     if (!text) return;
     for (let i = 0; i < text.length; i += 1) {
       const ch = text[i];
-      if (ch === '\r') {
-        if (text[i + 1] === '\n') {
+      if (this.pendingCr) {
+        this.pendingCr = false;
+        if (ch === '\n') {
           this.lines.push('');
-          i += 1;
-        } else {
-          this.lines[this.lines.length - 1] = '';
+          continue;
         }
+        this.lines[this.lines.length - 1] = '';
+      }
+      if (ch === '\r') {
+        this.pendingCr = true;
       } else if (ch === '\n') {
         this.lines.push('');
       } else if (ch === '\x08') {
@@ -207,11 +206,6 @@ class TerminalSurface {
     if (this.lines.length > MAX_SCROLLBACK_LINES) {
       this.lines = this.lines.slice(this.lines.length - MAX_SCROLLBACK_LINES);
     }
-    this._render();
-  }
-
-  clear() {
-    this.lines = [''];
     this._render();
   }
 
@@ -241,18 +235,38 @@ class TerminalSurface {
   }
 }
 
-export class GhosttyWasmRenderer {
-  constructor({ documentObj, wasmUrl = DEFAULT_WASM_URL, loadWasm = null, fetchImpl = null } = {}) {
-    this.name = 'ghostty-web';
+export class TerminalBackend {
+  constructor({
+    documentObj = typeof document !== 'undefined' ? document : null,
+    wasmUrl = DEFAULT_WASM_URL,
+    loadWasm = null,
+    fetchImpl = null,
+  } = {}) {
     this.wasmUrl = wasmUrl;
     this.loadWasm = loadWasm;
     this.fetchImpl = fetchImpl;
     this.surface = new TerminalSurface(documentObj);
-    this.exports = null;
+    this.wasmExports = null;
+    this.jsParserState = { state: 0 };
     this.decoder = new TextDecoder('utf-8', { fatal: false });
+    this.rendererName = null;
   }
 
   async init(containerEl) {
+    try {
+      this.wasmExports = await this._loadWasmExports();
+      this.wasmExports.reset(DEFAULT_COLS, DEFAULT_ROWS);
+      this.rendererName = 'ghostty-web';
+    } catch (_err) {
+      this.wasmExports = null;
+      this.jsParserState = { state: 0 };
+      this.rendererName = 'xterm';
+    }
+    this.surface.mount(containerEl, this.rendererName);
+    return this.rendererName;
+  }
+
+  async _loadWasmExports() {
     if (typeof WebAssembly === 'undefined' || typeof WebAssembly.instantiate !== 'function') {
       throw new Error('WebAssembly is not supported in this browser');
     }
@@ -276,91 +290,40 @@ export class GhosttyWasmRenderer {
     if (
       !exportsObj ||
       !exportsObj.memory ||
+      exportsObj.memory.buffer.byteLength < WASM_OUT_OFFSET + WASM_CHUNK_BYTES ||
       typeof exportsObj.reset !== 'function' ||
       typeof exportsObj.sanitize !== 'function'
     ) {
       throw new Error('invalid ghostty-web WASM module exports');
     }
-    this.exports = exportsObj;
-    this.exports.reset(DEFAULT_COLS, DEFAULT_ROWS);
-    this.surface.mount(containerEl, this.name);
+    return exportsObj;
   }
 
   write(data) {
-    const raw = toBytes(data);
-    if (!this.exports || raw.length === 0) return;
-    const mem = new Uint8Array(this.exports.memory.buffer);
-    let offset = 0;
-    while (offset < raw.length) {
-      const end = Math.min(offset + WASM_CHUNK_BYTES, raw.length);
-      const slice = raw.subarray(offset, end);
-      mem.set(slice, WASM_IN_OFFSET);
-      const written = this.exports.sanitize(WASM_IN_OFFSET, slice.length, WASM_OUT_OFFSET);
-      if (written > 0) {
-        const cleanBytes = mem.slice(WASM_OUT_OFFSET, WASM_OUT_OFFSET + written);
-        this.surface.appendSanitizedText(this.decoder.decode(cleanBytes, { stream: true }));
+    if (this.wasmExports) {
+      const raw = toBytes(data);
+      if (raw.length === 0) return;
+      const mem = new Uint8Array(this.wasmExports.memory.buffer);
+      let offset = 0;
+      while (offset < raw.length) {
+        const end = Math.min(offset + WASM_CHUNK_BYTES, raw.length);
+        const slice = raw.subarray(offset, end);
+        mem.set(slice, WASM_IN_OFFSET);
+        const written = this.wasmExports.sanitize(WASM_IN_OFFSET, slice.length, WASM_OUT_OFFSET);
+        if (written > 0) {
+          const cleanBytes = mem.slice(WASM_OUT_OFFSET, WASM_OUT_OFFSET + written);
+          this.surface.appendSanitizedText(this.decoder.decode(cleanBytes, { stream: true }));
+        }
+        offset = end;
       }
-      offset = end;
+      return;
     }
-  }
 
-  resize(cols, rows) {
-    this.surface.resize(cols, rows);
-    if (this.exports) {
-      const dims = this.surface.getDimensions();
-      this.exports.reset(dims.cols, dims.rows);
-    }
-  }
-
-  setReadOnly(readOnly) {
-    this.surface.setReadOnly(readOnly);
-  }
-
-  onData(handler) {
-    return this.surface.onData(handler);
-  }
-
-  emitUserInput(text) {
-    return this.surface.emitUserInput(text);
-  }
-
-  clear() {
-    this.surface.clear();
-  }
-
-  getDimensions() {
-    return this.surface.getDimensions();
-  }
-
-  getScreenText() {
-    return this.surface.getScreenText();
-  }
-
-  dispose() {
-    this.surface.dispose();
-    this.exports = null;
-  }
-}
-
-export class XtermFallbackRenderer {
-  constructor({ documentObj } = {}) {
-    this.name = 'xterm';
-    this.surface = new TerminalSurface(documentObj);
-    this.parserState = { state: 0 };
-    this.decoder = new TextDecoder('utf-8', { fatal: false });
-  }
-
-  async init(containerEl) {
-    this.surface.mount(containerEl, this.name);
-  }
-
-  write(data) {
     const text =
       typeof data === 'string'
         ? data
         : this.decoder.decode(toBytes(data), { stream: true });
-    const clean = stripAnsiJs(text, this.parserState);
-    this.surface.appendSanitizedText(clean);
+    this.surface.appendSanitizedText(stripAnsiJs(text, this.jsParserState));
   }
 
   resize(cols, rows) {
@@ -379,11 +342,6 @@ export class XtermFallbackRenderer {
     return this.surface.emitUserInput(text);
   }
 
-  clear() {
-    this.parserState.state = 0;
-    this.surface.clear();
-  }
-
   getDimensions() {
     return this.surface.getDimensions();
   }
@@ -394,93 +352,7 @@ export class XtermFallbackRenderer {
 
   dispose() {
     this.surface.dispose();
-  }
-}
-
-export class TerminalBackend {
-  constructor({
-    documentObj = typeof document !== 'undefined' ? document : null,
-    wasmUrl = DEFAULT_WASM_URL,
-    loadWasm = null,
-    fetchImpl = null,
-  } = {}) {
-    this.documentObj = documentObj;
-    this.wasmUrl = wasmUrl;
-    this.loadWasm = loadWasm;
-    this.fetchImpl = fetchImpl;
-    this.impl = null;
-    this.rendererName = null;
-  }
-
-  async init(containerEl) {
-    const wasmRenderer = new GhosttyWasmRenderer({
-      documentObj: this.documentObj,
-      wasmUrl: this.wasmUrl,
-      loadWasm: this.loadWasm,
-      fetchImpl: this.fetchImpl,
-    });
-    try {
-      await wasmRenderer.init(containerEl);
-      this.impl = wasmRenderer;
-      this.rendererName = wasmRenderer.name;
-      return this.rendererName;
-    } catch (_err) {
-      wasmRenderer.dispose();
-      const fallback = new XtermFallbackRenderer({
-        documentObj: this.documentObj,
-      });
-      await fallback.init(containerEl);
-      this.impl = fallback;
-      this.rendererName = fallback.name;
-      return this.rendererName;
-    }
-  }
-
-  write(data) {
-    if (this.impl) {
-      this.impl.write(data);
-    }
-  }
-
-  resize(cols, rows) {
-    if (this.impl) {
-      this.impl.resize(cols, rows);
-    }
-  }
-
-  setReadOnly(readOnly) {
-    if (this.impl) {
-      this.impl.setReadOnly(readOnly);
-    }
-  }
-
-  onData(handler) {
-    return this.impl ? this.impl.onData(handler) : () => {};
-  }
-
-  emitUserInput(text) {
-    return this.impl ? this.impl.emitUserInput(text) : false;
-  }
-
-  clear() {
-    if (this.impl) {
-      this.impl.clear();
-    }
-  }
-
-  getDimensions() {
-    return this.impl ? this.impl.getDimensions() : { cols: DEFAULT_COLS, rows: DEFAULT_ROWS };
-  }
-
-  getScreenText() {
-    return this.impl ? this.impl.getScreenText() : '';
-  }
-
-  dispose() {
-    if (this.impl) {
-      this.impl.dispose();
-      this.impl = null;
-    }
+    this.wasmExports = null;
     this.rendererName = null;
   }
 }

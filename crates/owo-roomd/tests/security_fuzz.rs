@@ -20,7 +20,6 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1065,69 +1064,20 @@ fn fuzz_pillar5_approval_replay_tampering_and_fragment_leak_checks() -> TestResu
 
 // ============================================================================
 // Class 3: Phase 3 Raw WSS `watch`-Mode Stdin Injection & `upgrade_to_drive`
-//          Spoofing (`0` bytes reach PTY master fd, WS close `1008` after 3)
+//          Spoofing (`0` bytes reach mux/PTY, WS close `1008` after 3)
 // ============================================================================
-
-struct FuzzPtyPair {
-    master: OwnedFd,
-    _slave: OwnedFd,
-}
-
-impl FuzzPtyPair {
-    fn open(cols: u16, rows: u16) -> Result<Self, std::io::Error> {
-        let mut master_fd: libc::c_int = -1;
-        let mut slave_fd: libc::c_int = -1;
-        let mut ws = libc::winsize {
-            ws_row: rows,
-            ws_col: cols,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        };
-        // SAFETY: `openpty` initializes `master_fd` and `slave_fd` on return code 0 using `ws`.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master_fd,
-                &mut slave_fd,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                &mut ws,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: `master_fd` and `slave_fd` are newly allocated valid FDs from `openpty`.
-        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
-        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
-        Ok(Self {
-            master,
-            _slave: slave,
-        })
-    }
-
-    fn get_winsize(&self) -> Result<(u16, u16), std::io::Error> {
-        // SAFETY: `libc::winsize` is a plain scalar struct; all-zero bytes is valid.
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-        // SAFETY: `master` is a valid PTY FD and `ws` is a valid mutable `libc::winsize`.
-        let rc = unsafe { libc::ioctl(self.master.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok((ws.ws_col, ws.ws_row))
-    }
-}
 
 async fn spawn_fuzz_mux_server(
     sock_path: &Path,
-    pty: Arc<FuzzPtyPair>,
     received_stdin_bytes: Arc<AtomicUsize>,
+    received_resize_frames: Arc<AtomicUsize>,
 ) -> Result<tokio::task::JoinHandle<()>, Box<dyn std::error::Error + Send + Sync>> {
     let listener = UnixListener::bind(sock_path)?;
     fs::set_permissions(sock_path, fs::Permissions::from_mode(0o600))?;
     let task = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let pty_ref = Arc::clone(&pty);
             let stdin_counter = Arc::clone(&received_stdin_bytes);
+            let resize_counter = Arc::clone(&received_resize_frames);
             tokio::spawn(async move {
                 let (read_half, mut write_half) = stream.into_split();
                 let mut reader = BufReader::new(read_half);
@@ -1135,9 +1085,7 @@ async fn spawn_fuzz_mux_server(
                 if reader.read_line(&mut first_line).await.unwrap_or(0) == 0 {
                     return;
                 }
-                let (cols, rows) = pty_ref.get_winsize().unwrap_or((120, 36));
-                let init_resize =
-                    format!("{{\"type\":\"resize\",\"cols\":{cols},\"rows\":{rows}}}\n");
+                let init_resize = "{\"type\":\"resize\",\"cols\":120,\"rows\":36}\n";
                 if write_half.write_all(init_resize.as_bytes()).await.is_err() {
                     return;
                 }
@@ -1152,11 +1100,18 @@ async fn spawn_fuzz_mux_server(
                             let Ok(val) = serde_json::from_str::<Value>(line_buf.trim()) else {
                                 continue;
                             };
-                            if val.get("type").and_then(Value::as_str) == Some("stdin")
-                                && let Some(b64) = val.get("data").and_then(Value::as_str)
-                                && let Ok(bytes) = BASE64_STANDARD.decode(b64.as_bytes())
-                            {
-                                stdin_counter.fetch_add(bytes.len(), Ordering::SeqCst);
+                            match val.get("type").and_then(Value::as_str) {
+                                Some("stdin") => {
+                                    if let Some(b64) = val.get("data").and_then(Value::as_str)
+                                        && let Ok(bytes) = BASE64_STANDARD.decode(b64.as_bytes())
+                                    {
+                                        stdin_counter.fetch_add(bytes.len(), Ordering::SeqCst);
+                                    }
+                                }
+                                Some("resize") => {
+                                    resize_counter.fetch_add(1, Ordering::SeqCst);
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -1187,12 +1142,12 @@ async fn fuzz_class3_watch_mode_stdin_injection_and_upgrade_spoof() -> TestResul
 
     let tmp = FuzzTempDir::new("c3")?;
     let mux_sock = tmp.path().join("mux.sock");
-    let pty = Arc::new(FuzzPtyPair::open(120, 36)?);
     let received_stdin_bytes = Arc::new(AtomicUsize::new(0));
+    let received_resize_frames = Arc::new(AtomicUsize::new(0));
     let mux_task = spawn_fuzz_mux_server(
         &mux_sock,
-        Arc::clone(&pty),
         Arc::clone(&received_stdin_bytes),
+        Arc::clone(&received_resize_frames),
     )
     .await?;
 
@@ -1315,13 +1270,13 @@ async fn fuzz_class3_watch_mode_stdin_injection_and_upgrade_spoof() -> TestResul
         )
     );
     assert_eq!(
-        pty.get_winsize()?,
-        (120, 36),
+        received_resize_frames.load(Ordering::SeqCst),
+        0,
         "{}",
         repro(
             seed,
             test_name,
-            "peer resize spoof mutated host PTY geometry"
+            "peer resize spoof reached mux/control.sock"
         )
     );
 

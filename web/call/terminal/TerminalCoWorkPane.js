@@ -128,12 +128,17 @@ export class TerminalCoWorkPane {
     this.els = { pane, modePill, rendererBadge, dimsEl, ttlEl, statusBanner, body };
     this._syncModePill(this.initialMode);
 
-    this.backend = new TerminalBackend({
+    const backend = new TerminalBackend({
       documentObj: doc,
       loadWasm: this.loadWasm,
       fetchImpl: this.fetchImpl,
     });
-    const rendererName = await this.backend.init(body);
+    const rendererName = await backend.init(body);
+    if (this.destroyed) {
+      backend.dispose();
+      return;
+    }
+    this.backend = backend;
     this.backend.setReadOnly(this.initialMode !== 'drive');
     rendererBadge.textContent = rendererName;
     rendererBadge.dataset.ptyRenderer = rendererName;
@@ -145,24 +150,19 @@ export class TerminalCoWorkPane {
       locationObj: this.locationObj,
       WebSocketImpl: this.WebSocketImpl,
       onOutput: (bytes) => {
-        if (this.backend) {
+        if (!this.destroyed && this.backend) {
           this.backend.write(bytes);
         }
       },
       onResize: ({ cols, rows }) => {
+        if (this.destroyed) return;
         if (this.backend) {
           this.backend.resize(cols, rows);
         }
         this._syncDimensions(cols, rows);
       },
-      onGrantUpdated: ({ mode, expiresAtUnixMs }) => {
-        this._syncModePill(mode);
-        if (this.backend) {
-          this.backend.setReadOnly(mode !== 'drive');
-        }
-        this._syncTtl(expiresAtUnixMs);
-      },
       onStateChange: (snap) => {
+        if (this.destroyed) return;
         this._syncModePill(snap.mode);
         this._syncDimensions(snap.cols, snap.rows);
         this._syncTtl(snap.expiresAtUnixMs);
@@ -181,21 +181,13 @@ export class TerminalCoWorkPane {
     });
 
     this.backend.onData((text) => {
-      if (this.socket) {
+      if (!this.destroyed && this.socket) {
         this.socket.sendInput(text);
       }
     });
 
     this._startTtlTimer();
     this.socket.connect();
-  }
-
-  getBackend() {
-    return this.backend;
-  }
-
-  getSocket() {
-    return this.socket;
   }
 
   destroy() {

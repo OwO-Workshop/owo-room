@@ -401,7 +401,7 @@ async function run() {
     );
     assert.equal(resp.status(), 200);
     const csp = resp.headers()['content-security-policy'];
-    assert.equal(csp, SPA_CSP_HEADER);
+    assert.equal(csp, SPA_ROOM_ENTRY_CSP_HEADER);
     assert.ok(!csp.includes('wss:') && !csp.includes('ws:') && csp.includes("connect-src 'self'"));
     assert.equal(resp.headers()['x-content-type-options'], 'nosniff');
     assert.equal(resp.headers()['referrer-policy'], 'no-referrer');
@@ -554,6 +554,10 @@ async function run() {
     );
     await host.page.click('.pty-surface');
     await host.page.keyboard.type('ls');
+    const deadline = Date.now() + 2000;
+    while (!harness.ptyStdinFrames.join('').includes('ls') && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 25));
+    }
     assert.ok(harness.ptyStdinFrames.join('').includes('ls'));
 
     // Host Kill-Switch closes PTY pane immediately while WebRTC call & REC banner stay active.
