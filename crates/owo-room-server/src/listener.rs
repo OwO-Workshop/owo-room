@@ -528,7 +528,7 @@ async fn rate_limit_and_headers_middleware(
 }
 
 fn is_sensitive_route(path: &str) -> bool {
-    path == "/healthz" || path == "/ws" || path.starts_with("/r/")
+    path == "/healthz" || path == "/ws" || path.starts_with("/ws/pty/") || path.starts_with("/r/")
 }
 
 fn too_many_requests_response(wait: Duration) -> Response {
