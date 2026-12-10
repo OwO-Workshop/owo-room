@@ -27,10 +27,9 @@ use owo_room_core::config::IngressMode;
 use owo_room_core::lifecycle::{ActiveRoomSession, LifecycleError, RoomLifecycle, RoomState};
 use owo_room_core::token::RoomId;
 use rust_embed::Embed;
-use serde_json::json;
 use thiserror::Error;
 use tokio::net::TcpListener;
-use tokio::sync::{OwnedSemaphorePermit, broadcast, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::heartbeat::{HeartbeatConfig, run_heartbeat_loop};
@@ -127,13 +126,17 @@ pub const fn client_ip_policy_for_mode(mode: IngressMode) -> ClientIpPolicy {
 }
 
 /// Validates a WebSocket `Origin` header against the active room's `expected_origin`
-/// (CSWSH defense: rejects missing, non-ASCII, or mismatched `Origin` headers).
+/// (CSWSH defense: requires exactly one `Origin` header matching `expected_origin`).
 #[must_use]
 pub fn validate_ws_origin(headers: &HeaderMap, expected_origin: &str) -> bool {
-    let Some(origin_val) = headers.get(ORIGIN) else {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    let Some(first) = origins.next() else {
         return false;
     };
-    let Ok(origin_str) = origin_val.to_str() else {
+    if origins.next().is_some() {
+        return false;
+    }
+    let Ok(origin_str) = first.to_str() else {
         return false;
     };
     !origin_str.is_empty() && origin_str == expected_origin
@@ -150,8 +153,6 @@ pub struct StartRoomParams {
     pub expected_origin: String,
     /// Required when `ingress_mode == IngressMode::Lan`: validated RFC1918/ULA interface IP.
     pub lan_interface_ip: Option<IpAddr>,
-    /// Optional client-IP policy override (defaults to `client_ip_policy_for_mode(ingress_mode)`).
-    pub client_ip_policy_override: Option<ClientIpPolicy>,
     /// Rate limiter configuration (defaults to `10/60s`, burst `5`, `4096` LRU).
     pub rate_limit: RateLimitConfig,
     /// Global concurrent socket cap (defaults to `32`).
@@ -173,7 +174,6 @@ impl StartRoomParams {
             ingress_mode,
             expected_origin: expected_origin.into(),
             lan_interface_ip: None,
-            client_ip_policy_override: None,
             rate_limit: RateLimitConfig::default(),
             max_concurrent_sockets: crate::rate_limit::MAX_CONCURRENT_SOCKETS,
             heartbeat: HeartbeatConfig::default(),
@@ -204,17 +204,30 @@ struct AppState {
     rate_limiter: RateLimiter,
     socket_cap: SocketCap,
     heartbeat: HeartbeatConfig,
-    ws_shutdown_tx: broadcast::Sender<()>,
+    ws_shutdown_tx: watch::Sender<bool>,
     ws_tasks: Arc<Mutex<JoinSet<()>>>,
 }
 
 struct RunningServer {
     local_addr: SocketAddr,
     http_shutdown_tx: Option<oneshot::Sender<()>>,
-    ws_shutdown_tx: broadcast::Sender<()>,
+    ws_shutdown_tx: watch::Sender<bool>,
     server_task: JoinHandle<()>,
     ws_tasks: Arc<Mutex<JoinSet<()>>>,
     socket_cap: SocketCap,
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.ws_shutdown_tx.send_replace(true);
+        if let Some(tx) = self.http_shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.server_task.abort();
+        if let Ok(mut guard) = self.ws_tasks.lock() {
+            guard.abort_all();
+        }
+    }
 }
 
 /// Zero-idle-port ephemeral guest HTTP/WSS server driven by [`RoomLifecycle`].
@@ -298,12 +311,10 @@ impl RoomServer {
         };
 
         let (http_shutdown_tx, http_shutdown_rx) = oneshot::channel::<()>();
-        let (ws_shutdown_tx, _) = broadcast::channel::<()>(16);
+        let (ws_shutdown_tx, _) = watch::channel(false);
         let ws_tasks = Arc::new(Mutex::new(JoinSet::new()));
         let socket_cap = SocketCap::with_max(params.max_concurrent_sockets);
-        let client_ip_policy = params
-            .client_ip_policy_override
-            .unwrap_or_else(|| client_ip_policy_for_mode(params.ingress_mode));
+        let client_ip_policy = client_ip_policy_for_mode(params.ingress_mode);
 
         let state = AppState {
             active_room_id,
@@ -346,19 +357,20 @@ impl RoomServer {
         self.lifecycle.begin_stop()?;
 
         if let Some(mut running) = self.running.take() {
-            // 1. Broadcast Close 1001 to all active WebSocket sessions.
-            let _ = running.ws_shutdown_tx.send(());
-
-            // 2. Stop accepting new HTTP/WS connections and drop the TcpListener.
+            // 1. Signal HTTP accept loop shutdown and latch WS watch shutdown so late
+            //    upgrades immediately observe shutdown and send Close 1001.
+            running.ws_shutdown_tx.send_replace(true);
             if let Some(tx) = running.http_shutdown_tx.take() {
                 let _ = tx.send(());
             }
 
-            // 3. Drain active WebSocket tasks and the server task within TEARDOWN_DRAIN_TIMEOUT.
+            // 2. Drain active WebSocket tasks and the server task within TEARDOWN_DRAIN_TIMEOUT.
             let mut drained_ws = take_ws_tasks(&running.ws_tasks);
             let drain_result = tokio::time::timeout(TEARDOWN_DRAIN_TIMEOUT, async {
                 while drained_ws.join_next().await.is_some() {}
                 let _ = (&mut running.server_task).await;
+                let mut late_ws = take_ws_tasks(&running.ws_tasks);
+                while late_ws.join_next().await.is_some() {}
             })
             .await;
 
@@ -366,7 +378,10 @@ impl RoomServer {
                 drained_ws.abort_all();
                 running.server_task.abort();
                 while drained_ws.join_next().await.is_some() {}
-                let _ = running.server_task.await;
+                let _ = (&mut running.server_task).await;
+                let mut late_ws = take_ws_tasks(&running.ws_tasks);
+                late_ws.abort_all();
+                while late_ws.join_next().await.is_some() {}
             }
         }
 
@@ -435,11 +450,8 @@ fn is_sensitive_route(path: &str) -> bool {
 
 fn too_many_requests_response(wait: Duration) -> Response {
     let secs = retry_after_secs(wait);
-    let mut resp = (
-        StatusCode::TOO_MANY_REQUESTS,
-        json!({ "error": "rate_limited", "retry_after_secs": secs }).to_string(),
-    )
-        .into_response();
+    let body = format!(r#"{{"error":"rate_limited","retry_after_secs":{secs}}}"#);
+    let mut resp = (StatusCode::TOO_MANY_REQUESTS, body).into_response();
     if let Ok(val) = HeaderValue::from_str(&secs.to_string()) {
         resp.headers_mut().insert(RETRY_AFTER, val);
     }
@@ -470,7 +482,7 @@ fn apply_security_headers(headers: &mut HeaderMap, no_store: bool) {
 }
 
 async fn healthz_handler() -> Response {
-    let mut resp = (StatusCode::OK, json!({ "status": "ok" }).to_string()).into_response();
+    let mut resp = (StatusCode::OK, r#"{"status":"ok"}"#).into_response();
     resp.headers_mut().insert(
         CONTENT_TYPE,
         HeaderValue::from_static("application/json; charset=utf-8"),
@@ -533,6 +545,9 @@ async fn ws_upgrade_handler(
     ws: WebSocketUpgrade,
     req_permit: axum::Extension<PermitSlot>,
 ) -> Response {
+    if *state.ws_shutdown_tx.borrow() {
+        return (StatusCode::SERVICE_UNAVAILABLE, "room closing").into_response();
+    }
     if !validate_ws_origin(&headers, &state.expected_origin) {
         return (StatusCode::FORBIDDEN, "invalid or missing Origin").into_response();
     }
@@ -636,6 +651,12 @@ mod tests {
         }
         assert!(validate_ws_origin(&headers, expected));
 
+        // Duplicate Origin headers must be rejected
+        if let Ok(val) = HeaderValue::from_str("https://evil.example") {
+            headers.append(ORIGIN, val);
+        }
+        assert!(!validate_ws_origin(&headers, expected));
+
         for foreign in [
             "",
             "http://room.tail1234.ts.net",
@@ -653,5 +674,55 @@ mod tests {
                 "expected Origin rejection for {foreign:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn direct_peer_only_policy_ignores_xff_over_live_http()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpStream;
+
+        let listener =
+            TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
+        let addr = listener.local_addr()?;
+        let (ws_shutdown_tx, _) = watch::channel(false);
+        let state = AppState {
+            active_room_id: RoomId::generate()?,
+            expected_origin: "https://room.local".to_owned(),
+            client_ip_policy: ClientIpPolicy::DirectPeerOnly,
+            rate_limiter: RateLimiter::new(),
+            socket_cap: SocketCap::new(),
+            heartbeat: HeartbeatConfig::default(),
+            ws_shutdown_tx,
+            ws_tasks: Arc::new(Mutex::new(JoinSet::new())),
+        };
+        let app = build_router(state);
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await;
+        });
+
+        for i in 0..6u8 {
+            let mut stream = TcpStream::connect(addr).await?;
+            let req = format!(
+                "GET /healthz HTTP/1.1\r\nHost: {addr}\r\nX-Forwarded-For: 198.51.100.{}\r\nConnection: close\r\n\r\n",
+                i + 1
+            );
+            stream.write_all(req.as_bytes()).await?;
+            let mut buf = Vec::new();
+            stream.read_to_end(&mut buf).await?;
+            let resp = String::from_utf8_lossy(&buf);
+            if i < 5 {
+                assert!(resp.starts_with("HTTP/1.1 200"), "req {i}: {resp}");
+            } else {
+                assert!(resp.starts_with("HTTP/1.1 429"), "req {i}: {resp}");
+                assert!(resp.to_ascii_lowercase().contains("retry-after:"));
+            }
+        }
+        task.abort();
+        Ok(())
     }
 }

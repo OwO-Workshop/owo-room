@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use tokio::sync::broadcast;
+use tokio::sync::watch;
 use tokio::time::{Instant, MissedTickBehavior};
 
 /// Default server-initiated WebSocket `Ping` interval (`25s`).
@@ -74,9 +74,21 @@ pub fn message_payload_len(msg: &Message) -> usize {
 pub async fn run_heartbeat_loop(
     mut socket: WebSocket,
     cfg: HeartbeatConfig,
-    mut shutdown_rx: broadcast::Receiver<()>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> WsCloseReason {
-    let mut ping_ticker = tokio::time::interval(cfg.ping_interval);
+    if *shutdown_rx.borrow() {
+        let _ = socket
+            .send(Message::Close(Some(CloseFrame {
+                code: WS_CLOSE_GOING_AWAY,
+                reason: "room closing".into(),
+            })))
+            .await;
+        return WsCloseReason::Shutdown;
+    }
+
+    let ping_interval = cfg.ping_interval.max(Duration::from_millis(1));
+    let pong_timeout = cfg.pong_timeout.max(Duration::from_millis(1));
+    let mut ping_ticker = tokio::time::interval(ping_interval);
     ping_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Skip the immediate zero-delay tick so the first Ping fires after `ping_interval`.
     ping_ticker.tick().await;
@@ -89,7 +101,7 @@ pub async fn run_heartbeat_loop(
         tokio::select! {
             biased;
 
-            _ = shutdown_rx.recv() => {
+            () = async { let _ = shutdown_rx.wait_for(|&stopped| stopped).await; } => {
                 let _ = socket
                     .send(Message::Close(Some(CloseFrame {
                         code: WS_CLOSE_GOING_AWAY,
@@ -109,21 +121,12 @@ pub async fn run_heartbeat_loop(
                 return WsCloseReason::PongTimeout;
             }
 
-            _ = ping_ticker.tick() => {
-                if awaiting_pong {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
-                            code: WS_CLOSE_GOING_AWAY,
-                            reason: "heartbeat timeout".into(),
-                        })))
-                        .await;
-                    return WsCloseReason::PongTimeout;
-                }
+            _ = ping_ticker.tick(), if !awaiting_pong => {
                 if socket.send(Message::Ping(b"owo-ping".to_vec().into())).await.is_err() {
                     return WsCloseReason::TransportError;
                 }
                 awaiting_pong = true;
-                pong_sleep.as_mut().reset(Instant::now() + cfg.pong_timeout);
+                pong_sleep.as_mut().reset(Instant::now() + pong_timeout);
             }
 
             incoming = socket.recv() => {
@@ -154,8 +157,7 @@ pub async fn run_heartbeat_loop(
                         }
                     }
                     Some(Err(err)) => {
-                        let err_text = err.to_string();
-                        if err_text.contains("too long") || err_text.contains("Message too long") {
+                        if err.to_string().contains("too long") {
                             let _ = socket
                                 .send(Message::Close(Some(CloseFrame {
                                     code: WS_CLOSE_MESSAGE_TOO_BIG,

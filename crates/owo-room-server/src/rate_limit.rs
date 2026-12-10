@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use http::HeaderMap;
+use axum::http::HeaderMap;
 use lru::LruCache;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -37,42 +37,33 @@ pub enum ClientIpPolicy {
 
 /// Extracts the effective client IP for rate limiting under the active [`ClientIpPolicy`].
 ///
-/// Behind a trusted loopback reverse proxy (Tailscale Funnel/Serve), reads the rightmost
-/// valid IP in `X-Forwarded-For` so a remote client cannot spoof earlier header entries.
-/// In `--lan` mode (`DirectPeerOnly`), `X-Forwarded-For` is completely ignored.
+/// Behind a trusted loopback reverse proxy (Tailscale Funnel/Serve), reads strictly the
+/// rightmost comma-delimited entry of the last `X-Forwarded-For` header line (falling back
+/// fail-closed to `peer_ip` if invalid) so remote clients cannot spoof earlier headers or
+/// entries. In `--lan` mode (`DirectPeerOnly`), `X-Forwarded-For` is completely ignored.
 #[must_use]
 pub fn extract_client_ip(peer_ip: IpAddr, headers: &HeaderMap, policy: ClientIpPolicy) -> IpAddr {
     if policy == ClientIpPolicy::DirectPeerOnly || !peer_ip.is_loopback() {
         return peer_ip;
     }
 
-    let Some(header_val) = headers.get("x-forwarded-for") else {
+    let Some(header_val) = headers.get_all("x-forwarded-for").iter().next_back() else {
         return peer_ip;
     };
     let Ok(raw) = header_val.to_str() else {
         return peer_ip;
     };
-
-    // Take the rightmost valid IP added by the trusted loopback reverse proxy.
-    for part in raw.rsplit(',') {
-        let candidate = part.trim();
-        if let Ok(ip) = candidate.parse::<IpAddr>() {
-            return ip;
-        }
-    }
-    peer_ip
+    let Some(rightmost) = raw.rsplit(',').next() else {
+        return peer_ip;
+    };
+    rightmost.trim().parse::<IpAddr>().unwrap_or(peer_ip)
 }
 
 /// Converts a retry wait duration into a whole-second `Retry-After` header value (`>= 1`).
 #[must_use]
 pub const fn retry_after_secs(wait: Duration) -> u64 {
     let secs = wait.as_secs();
-    let rounded = if wait.subsec_nanos() > 0 {
-        secs.saturating_add(1)
-    } else {
-        secs
-    };
-    if rounded == 0 { 1 } else { rounded }
+    if secs == 0 { 1 } else { secs }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -155,12 +146,12 @@ impl RateLimiter {
 
         let bucket = match cache.get_mut(&ip) {
             Some(existing) => {
-                let elapsed_ns = now
-                    .saturating_duration_since(existing.last_refill)
-                    .as_nanos();
-                let added = elapsed_ns.saturating_mul(self.rate_per_ns);
-                existing.units = existing.units.saturating_add(added).min(self.capacity);
-                existing.last_refill = now;
+                if now > existing.last_refill {
+                    let elapsed_ns = now.duration_since(existing.last_refill).as_nanos();
+                    let added = elapsed_ns.saturating_mul(self.rate_per_ns);
+                    existing.units = existing.units.saturating_add(added).min(self.capacity);
+                    existing.last_refill = now;
+                }
                 existing
             }
             None => {
@@ -257,7 +248,7 @@ impl Default for SocketCap {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use http::HeaderValue;
+    use axum::http::HeaderValue;
     use std::net::{Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -324,7 +315,7 @@ mod tests {
 
     #[test]
     fn client_ip_extraction_honors_xff_only_behind_loopback_proxy()
-    -> Result<(), http::header::InvalidHeaderValue> {
+    -> Result<(), axum::http::header::InvalidHeaderValue> {
         let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
         let lan_peer = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 42));
         let mut headers = HeaderMap::new();
@@ -337,6 +328,23 @@ mod tests {
         assert_eq!(
             extract_client_ip(loopback, &headers, ClientIpPolicy::TrustedLoopbackProxy),
             IpAddr::V4(Ipv4Addr::new(203, 0, 113, 99))
+        );
+
+        // Multiple XFF header lines: last header line wins (anti-spoof)
+        headers.append("x-forwarded-for", HeaderValue::from_str("203.0.113.200")?);
+        assert_eq!(
+            extract_client_ip(loopback, &headers, ClientIpPolicy::TrustedLoopbackProxy),
+            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 200))
+        );
+
+        // Trailing garbage fails closed to peer IP (does not fall back to earlier spoofed IP)
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str("198.51.100.1, garbage")?,
+        );
+        assert_eq!(
+            extract_client_ip(loopback, &headers, ClientIpPolicy::TrustedLoopbackProxy),
+            loopback
         );
 
         // Non-loopback peer ignores XFF even under TrustedLoopbackProxy

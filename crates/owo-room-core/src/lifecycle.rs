@@ -235,20 +235,13 @@ impl RoomLifecycle {
         validate_https_origin(&expected_origin)?;
 
         let secrets = RoomSecrets::generate()?;
-        self.session = Some(ActiveRoomSession {
+        self.state = RoomState::Starting;
+        Ok(self.session.insert(ActiveRoomSession {
             secrets,
             max_peers,
             ingress_mode,
             expected_origin,
-        });
-        self.state = RoomState::Starting;
-
-        self.session
-            .as_ref()
-            .ok_or(LifecycleError::InvalidTransition {
-                from: RoomState::Idle,
-                to: RoomState::Starting,
-            })
+        }))
     }
 
     /// Transitions `Starting -> Active` once the ephemeral listener is bound.
@@ -265,7 +258,12 @@ impl RoomLifecycle {
 
     /// Rolls back `Starting -> Idle` (e.g. on bind failure), dropping and zeroizing all secrets.
     pub fn abort_start(&mut self) -> Result<(), LifecycleError> {
-        validate_transition(self.state, RoomState::Idle)?;
+        if self.state != RoomState::Starting {
+            return Err(LifecycleError::InvalidTransition {
+                from: self.state,
+                to: RoomState::Idle,
+            });
+        }
         self.session = None;
         self.state = RoomState::Idle;
         Ok(())
@@ -280,7 +278,12 @@ impl RoomLifecycle {
 
     /// Transitions `Stopping -> Idle`, dropping and zeroizing all room secrets.
     pub fn finish_stop(&mut self) -> Result<(), LifecycleError> {
-        validate_transition(self.state, RoomState::Idle)?;
+        if self.state != RoomState::Stopping {
+            return Err(LifecycleError::InvalidTransition {
+                from: self.state,
+                to: RoomState::Idle,
+            });
+        }
         self.session = None;
         self.state = RoomState::Idle;
         Ok(())
@@ -353,11 +356,12 @@ mod tests {
         assert!(lc.begin_stop().is_err());
         assert!(lc.finish_stop().is_err());
 
-        // Rollback path: Idle -> Starting -> Idle
+        // Rollback path: Idle -> Starting -> Idle (finish_stop must be rejected from Starting)
         let _ = lc.begin_start(2, IngressMode::Serve, "https://room.tail1234.ts.net")?;
         assert_eq!(lc.state(), RoomState::Starting);
         assert!(lc.session().is_some());
         assert!(lc.begin_stop().is_err());
+        assert!(lc.finish_stop().is_err());
         lc.abort_start()?;
         assert_eq!(lc.state(), RoomState::Idle);
         assert!(lc.session().is_none());
@@ -385,6 +389,7 @@ mod tests {
         lc.begin_stop()?;
         assert_eq!(lc.state(), RoomState::Stopping);
         assert!(lc.finish_start().is_err());
+        assert!(lc.abort_start().is_err());
         lc.finish_stop()?;
         assert_eq!(lc.state(), RoomState::Idle);
         assert!(lc.session().is_none());

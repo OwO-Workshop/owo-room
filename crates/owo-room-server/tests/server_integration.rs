@@ -13,7 +13,7 @@ use owo_room_server::heartbeat::{
     HeartbeatConfig, MAX_WS_MESSAGE_BYTES, WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG,
 };
 use owo_room_server::listener::{GUEST_CSP_HEADER, RoomServer, StartRoomParams};
-use owo_room_server::rate_limit::{ClientIpPolicy, MAX_CONCURRENT_SOCKETS, RateLimitConfig};
+use owo_room_server::rate_limit::{MAX_CONCURRENT_SOCKETS, RateLimitConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::Message as ClientMsg;
@@ -255,29 +255,6 @@ async fn rate_limit_live_429_retry_after_xff_loopback_vs_lan_and_33rd_socket() -
 
     drop(sockets);
     server.stop().await?;
-
-    // Part B: DirectPeerOnly (--lan policy) ignores X-Forwarded-For
-    let mut lan_server = RoomServer::new();
-    let mut lan_params = StartRoomParams::loopback(4, IngressMode::Serve, expected_origin);
-    lan_params.client_ip_policy_override = Some(ClientIpPolicy::DirectPeerOnly);
-    let lan_addr = lan_server.start(lan_params).await?;
-
-    for i in 0..5 {
-        let spoofed = format!("198.51.100.{}", i + 50);
-        let resp = send_http_get(lan_addr, "/healthz", &[("X-Forwarded-For", &spoofed)]).await?;
-        assert_eq!(resp.status, 200);
-    }
-    // 6th request with a brand-new X-Forwarded-For still hits the peer IP's exhausted bucket -> 429
-    let lan_denied = send_http_get(
-        lan_addr,
-        "/healthz",
-        &[("X-Forwarded-For", "198.51.100.99")],
-    )
-    .await?;
-    assert_eq!(lan_denied.status, 429);
-    assert!(lan_denied.headers.contains_key("retry-after"));
-
-    lan_server.stop().await?;
     Ok(())
 }
 
