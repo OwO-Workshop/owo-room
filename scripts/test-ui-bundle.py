@@ -130,6 +130,21 @@ class BundleIntegrityTests(unittest.TestCase):
         index_html = (UI_DIR / "index.html").read_text(encoding="utf-8")
         self.assertIn('data-owo-theme="owo_brass"', index_html)
         self.assertIn('<meta name="color-scheme" content="dark">', index_html)
+        self.assertIn('role="tablist"', index_html)
+        self.assertIn('data-tab="active-room"', index_html)
+        self.assertIn('data-tab="people-settings"', index_html)
+        self.assertIn('data-tab="recordings"', index_html)
+        self.assertIn('id="room-stage-grid"', index_html)
+        self.assertIn('id="recordings-list"', index_html)
+        self.assertIn('id="speak-rec-pill"', index_html)
+
+        styles_css = (UI_DIR / "styles.css").read_text(encoding="utf-8")
+        hex_matches = re.findall(r"#[0-9a-fA-F]{3,8}\b", styles_css)
+        self.assertEqual(
+            hex_matches,
+            [],
+            f"ui/room/styles.css must inherit theme tokens with zero hardcoded hexes, found: {hex_matches}",
+        )
 
         # Reproducibility: rebuilding into a copy produces byte-identical manifest.
         scratch = make_scratch_dir()

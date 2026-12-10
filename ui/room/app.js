@@ -4,8 +4,10 @@
 
   const POLL_INTERVAL_MS = 2500;
   const DEFAULT_MAX_PEERS = 5;
+  const VALID_TABS = ['active-room', 'people-settings', 'recordings'];
 
   const state = {
+    activeTab: 'active-room',
     daemonState: 'starting', // 'online' | 'starting' | 'offline'
     daemonMessage: '',
     room: null,
@@ -13,7 +15,8 @@
     peers: [],
     knocks: [],
     terminals: [],
-    recording: { speak_available: false, recording: false },
+    recordings: [],
+    recording: { speak_available: false, recording: false, elapsed_label: '' },
     busy: false,
     pollInFlight: false,
     pollSeq: 0,
@@ -99,6 +102,18 @@
     }
   }
 
+  function initialsFor(label) {
+    const cleaned = String(label || 'OwO').replace(/[^A-Za-z0-9\s._-]/g, '').trim();
+    if (!cleaned) {
+      return 'OW';
+    }
+    const parts = cleaned.split(/[\s._-]+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return (parts[0][0] + parts[1][0]).toUpperCase();
+    }
+    return cleaned.slice(0, 2).toUpperCase();
+  }
+
   function isSafeCallUrl(raw) {
     if (typeof raw !== 'string') {
       return false;
@@ -151,6 +166,29 @@
     return '';
   }
 
+  function normalizeIngressMode(ingress) {
+    if (ingress && typeof ingress === 'object' && typeof ingress.mode === 'string') {
+      return ingress.mode;
+    }
+    if (typeof ingress === 'string' && ingress.length > 0) {
+      return ingress;
+    }
+    return '';
+  }
+
+  function isPeerSpeaking(peer) {
+    return Boolean(peer && peer.speaking && !peer.muted);
+  }
+
+  function resetDisconnectedState() {
+    state.room = null;
+    state.peers = [];
+    state.knocks = [];
+    state.terminals = [];
+    state.recordings = [];
+    state.recording = { speak_available: false, recording: false, elapsed_label: '' };
+  }
+
   function isSelectedIngressUnavailable() {
     if (!state.ingressStatus || state.ingressStatus.available !== false) {
       return false;
@@ -159,20 +197,70 @@
     return !state.ingressStatus.mode || state.ingressStatus.mode === selectedMode;
   }
 
+  function setActiveTab(tabId) {
+    if (!VALID_TABS.includes(tabId)) {
+      return;
+    }
+    state.activeTab = tabId;
+    renderTabs();
+  }
+
+  function renderTabs() {
+    for (const tabId of VALID_TABS) {
+      const btn = byId(`tab-${tabId}`);
+      const panel = byId(`panel-${tabId}`);
+      const active = state.activeTab === tabId;
+      if (btn) {
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.setAttribute('tabindex', active ? '0' : '-1');
+      }
+      if (panel) {
+        setHidden(panel, !active);
+      }
+    }
+
+    const e2eePill = byId('subnav-e2ee-pill');
+    const recCountPill = byId('subnav-recordings-pill');
+    const ingressMode =
+      normalizeIngressMode(state.room && state.room.ingress) ||
+      byId('ingress-select').value ||
+      'funnel';
+    const modeLabels = {
+      funnel: 'E2EE Funnel',
+      serve: 'E2EE Tailnet',
+      private: 'E2EE Tailnet',
+      lan: 'E2EE LAN',
+      custom: 'E2EE Custom',
+      custom_url: 'E2EE Custom',
+    };
+    if (e2eePill) {
+      setPill(e2eePill, modeLabels[ingressMode] || 'E2EE', state.room ? 'happy' : 'idle');
+      setHidden(e2eePill, state.activeTab !== 'people-settings');
+    }
+    if (recCountPill) {
+      setPill(recCountPill, `${state.recordings.length} Saved`, state.recordings.length > 0 ? 'working' : 'idle');
+      setHidden(recCountPill, state.activeTab !== 'recordings');
+    }
+  }
+
   function renderBanners() {
+    const bannersWrap = byId('room-banners');
     const daemonBanner = byId('banner-daemon');
     const ingressBanner = byId('banner-ingress');
     const capacityBanner = byId('banner-capacity');
+    let visibleCount = 0;
 
     if (state.daemonState === 'offline') {
       daemonBanner.textContent =
         state.daemonMessage ||
         'OwO Room daemon (owo-roomd) is offline. Start the daemon or run "owo room status" to reconnect.';
       setHidden(daemonBanner, false);
+      visibleCount += 1;
     } else if (state.daemonState === 'starting') {
       daemonBanner.textContent =
         state.daemonMessage || 'OwO Room daemon (owo-roomd) is starting up...';
       setHidden(daemonBanner, false);
+      visibleCount += 1;
     } else {
       daemonBanner.textContent = '';
       setHidden(daemonBanner, true);
@@ -184,6 +272,7 @@
         'Selected ingress is unavailable (Tailscale not logged in or Funnel disabled).';
       ingressBanner.textContent = `Ingress unavailable: ${detail}`;
       setHidden(ingressBanner, false);
+      visibleCount += 1;
     } else {
       ingressBanner.textContent = '';
       setHidden(ingressBanner, true);
@@ -194,10 +283,13 @@
     if (atCapacity) {
       capacityBanner.textContent = `Room at capacity (${state.peers.length}/${maxPeers}). Kick an existing peer or stop the room before admitting more guests.`;
       setHidden(capacityBanner, false);
+      visibleCount += 1;
     } else {
       capacityBanner.textContent = '';
       setHidden(capacityBanner, true);
     }
+
+    setHidden(bannersWrap, visibleCount === 0);
   }
 
   function renderRecordingPill() {
@@ -217,7 +309,8 @@
     pill.removeAttribute('aria-hidden');
     pill.disabled = state.busy || state.daemonState !== 'online';
     if (rec.recording) {
-      pill.textContent = 'REC ACTIVE';
+      const suffix = rec.elapsed_label ? ` · ${rec.elapsed_label}` : '';
+      pill.textContent = `REC ACTIVE${suffix}`;
       pill.className = 'owo-pill owo-pill--alert room-rec-active';
       pill.setAttribute('aria-pressed', 'true');
       pill.title = 'Click to stop OwO Speak Meeting Mode recording';
@@ -241,6 +334,11 @@
     const btnShare = byId('btn-share-terminal');
     const ingressSelect = byId('ingress-select');
     const customWrap = byId('custom-url-wrap');
+
+    const btnStageStart = byId('btn-stage-start');
+    const btnStageStop = byId('btn-stage-stop');
+    const btnStageCopy = byId('btn-stage-copy-link');
+    const btnStageOpenCall = byId('btn-stage-open-call');
 
     const maxPeers = (state.room && state.room.max_peers) || DEFAULT_MAX_PEERS;
     const active = Boolean(state.room);
@@ -284,30 +382,196 @@
     }
 
     const canStart = state.daemonState === 'online' && !active && !state.busy && !ingressUnavailable;
+    const canStop = state.daemonState === 'online' && active && !state.busy;
     btnStart.disabled = !canStart;
-    btnStop.disabled = state.daemonState !== 'online' || !active || state.busy;
+    btnStop.disabled = !canStop;
+    if (btnStageStart) {
+      btnStageStart.disabled = !canStart;
+      setHidden(btnStageStart, active);
+    }
+    if (btnStageStop) {
+      btnStageStop.disabled = !canStop;
+      setHidden(btnStageStop, !active);
+    }
 
     const joinLink = computeJoinLink(state.room);
     joinInput.value = joinLink;
     btnCopy.disabled = !joinLink;
+    if (btnStageCopy) {
+      btnStageCopy.disabled = !joinLink;
+    }
 
     const hostCallUrl = computeHostCallUrl(state.room);
     btnOpenCall.disabled = !hostCallUrl;
+    if (btnStageOpenCall) {
+      btnStageOpenCall.disabled = !hostCallUrl;
+    }
 
     btnShare.disabled = state.daemonState !== 'online' || !active || state.busy;
     setHidden(customWrap, ingressSelect.value !== 'custom');
+
+    const policyTermMode = byId('policy-terminal-mode');
+    if (policyTermMode) {
+      const hasDrive = state.terminals.some((t) => Boolean(t.remote_input_granted));
+      policyTermMode.textContent = hasDrive ? 'Drive (Approved)' : 'Watch (Read-Only)';
+    }
+    const policyAudioRoute = byId('policy-audio-route');
+    if (policyAudioRoute) {
+      policyAudioRoute.textContent = state.recording.speak_available
+        ? 'Sync to OwO Speak'
+        : 'Local Monitor Only';
+    }
+  }
+
+  function buildStageTile(tile) {
+    const card = document.createElement('article');
+    card.className = 'room-tile';
+    if (tile.speaking) {
+      card.classList.add('room-tile--speaking');
+    } else if (tile.role === 'observer') {
+      card.classList.add('room-tile--observer');
+    }
+    card.setAttribute('data-stage-peer', tile.id);
+    if (tile.speaking) {
+      card.setAttribute('data-speaking', 'true');
+    }
+
+    const top = document.createElement('div');
+    top.className = 'room-tile-top';
+
+    const roleEl = document.createElement('span');
+    roleEl.className = 'room-tile-role';
+    if (tile.speaking) {
+      roleEl.classList.add('room-tile-role--speaking');
+      roleEl.textContent = '● SPEAKING';
+    } else if (tile.role === 'observer') {
+      roleEl.classList.add('room-tile-role--observer');
+      roleEl.textContent = 'OBSERVER';
+    } else if (tile.role === 'screen') {
+      roleEl.classList.add('room-tile-role--screen');
+      roleEl.textContent = 'SCREEN';
+    } else if (tile.role === 'host') {
+      roleEl.classList.add('room-tile-role--host');
+      roleEl.textContent = 'HOST';
+    } else {
+      roleEl.textContent = 'CO-WORKING';
+    }
+    top.appendChild(roleEl);
+
+    const metaEl = document.createElement('span');
+    metaEl.className = 'room-tile-meta';
+    metaEl.textContent = tile.meta;
+    top.appendChild(metaEl);
+    card.appendChild(top);
+
+    const center = document.createElement('div');
+    center.className = 'room-tile-center';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'room-avatar';
+    if (tile.speaking) {
+      avatar.classList.add('room-avatar--speaking');
+    } else if (tile.role === 'observer') {
+      avatar.classList.add('room-avatar--observer');
+    }
+    avatar.textContent = initialsFor(tile.name);
+    center.appendChild(avatar);
+    card.appendChild(center);
+
+    const bottom = document.createElement('div');
+    bottom.className = 'room-tile-bottom';
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'room-tile-name';
+    nameEl.textContent = tile.name;
+    bottom.appendChild(nameEl);
+
+    const mediaEl = document.createElement('span');
+    mediaEl.className = 'room-tile-media';
+    if (tile.muted) {
+      mediaEl.classList.add('room-tile-media--muted');
+    }
+    if (tile.speaking && !tile.muted) {
+      const dot = document.createElement('span');
+      dot.className = 'room-speaking-dot';
+      dot.setAttribute('aria-hidden', 'true');
+      mediaEl.appendChild(dot);
+    }
+    const mediaLabel = document.createElement('span');
+    mediaLabel.textContent = tile.mediaLabel;
+    mediaEl.appendChild(mediaLabel);
+    bottom.appendChild(mediaEl);
+    card.appendChild(bottom);
+
+    return card;
+  }
+
+  function renderStage() {
+    const grid = byId('room-stage-grid');
+    if (!grid) {
+      return;
+    }
+    clearElement(grid);
+
+    const tiles = [];
+    const hostSpeaking =
+      Boolean(state.room) && !state.peers.some((p) => isPeerSpeaking(p));
+    const roomIngress = normalizeIngressMode(state.room && state.room.ingress) || 'funnel';
+
+    tiles.push({
+      id: 'local-host',
+      name: 'Host (Local)',
+      role: 'host',
+      speaking: hostSpeaking,
+      muted: false,
+      meta: state.room ? `${roomIngress} · 1080p` : 'idle · 0 ports',
+      mediaLabel: state.room ? 'mic open' : 'standby',
+    });
+
+    for (const peer of state.peers) {
+      const role = peer.role || 'co-working';
+      const muted = Boolean(peer.muted);
+      const speaking = isPeerSpeaking(peer);
+      tiles.push({
+        id: peer.peer_id,
+        name: peer.display_name || peer.peer_id,
+        role,
+        speaking,
+        muted,
+        meta: peer.stream_label || (role === 'observer' ? 'transcript' : role === 'screen' ? 'screen' : 'cam on'),
+        mediaLabel: muted
+          ? 'muted'
+          : speaking
+            ? 'speaking'
+            : role === 'observer'
+              ? 'listening'
+              : role === 'screen'
+                ? 'synced'
+                : 'mic open',
+      });
+    }
+
+    for (const tile of tiles) {
+      grid.appendChild(buildStageTile(tile));
+    }
   }
 
   function renderKnocks() {
+    const stripEl = byId('card-knocks');
+    const stripHead = stripEl ? stripEl.querySelector('.room-knock-strip-head') : null;
     const countPill = byId('knock-count-pill');
-    const emptyEl = byId('knocks-empty');
     const listEl = byId('knocks-list');
 
     const pending = state.knocks.filter((k) => !k.state || k.state === 'pending');
-    setPill(countPill, `${pending.length} pending`, pending.length > 0 ? 'working' : 'idle');
+    if (pending.length === 0) {
+      setPill(countPill, '0 pending', 'idle');
+    }
+    if (stripEl) {
+      stripEl.classList.toggle('room-knock-strip--pending', pending.length > 0);
+    }
 
     clearElement(listEl);
-    setHidden(emptyEl, pending.length > 0);
+    setHidden(stripHead, pending.length > 0);
 
     const maxPeers = (state.room && state.room.max_peers) || DEFAULT_MAX_PEERS;
     const atCapacity = Boolean(state.room) && state.peers.length >= maxPeers;
@@ -317,61 +581,58 @@
       card.className = 'room-knock-card';
       card.setAttribute('data-knock-id', knock.knock_id || knock.approval_id || knock.peer_id || '');
 
-      const head = document.createElement('div');
-      head.className = 'room-knock-head';
+      const info = document.createElement('div');
+      info.className = 'room-knock-info';
+
+      const badge = document.createElement('span');
+      badge.className = 'owo-pill owo-pill--working';
+      badge.textContent = 'KNOCKING';
+      info.appendChild(badge);
 
       const title = document.createElement('span');
       title.className = 'room-item-title';
       title.textContent = knock.display_name || knock.peer_id || 'Incoming Guest';
-      head.appendChild(title);
+      info.appendChild(title);
 
-      const badge = document.createElement('span');
-      badge.className = 'owo-pill owo-pill--working';
-      badge.textContent = 'Pillar 5 Knock';
-      head.appendChild(badge);
-      card.appendChild(head);
-
-      const meta = document.createElement('div');
+      const meta = document.createElement('span');
       meta.className = 'room-item-sub';
       const parts = [];
       if (knock.peer_id) {
-        parts.push(`peer: ${knock.peer_id}`);
-      }
-      if (knock.knock_id) {
-        parts.push(`knock: ${knock.knock_id}`);
+        parts.push(knock.peer_id);
       }
       if (knock.fingerprint) {
         parts.push(`fp: ${knock.fingerprint}`);
       }
       if (knock.user_agent) {
-        parts.push(`client: ${knock.user_agent}`);
+        parts.push(knock.user_agent);
       }
-      meta.textContent = parts.join(' | ') || 'Unverified knocking guest';
-      card.appendChild(meta);
+      meta.textContent = parts.join(' · ') || 'requests audio + view';
+      info.appendChild(meta);
+      card.appendChild(info);
 
       const actions = document.createElement('div');
       actions.className = 'room-knock-actions';
 
+      const admitBtn = document.createElement('button');
+      admitBtn.type = 'button';
+      admitBtn.className = 'owo-btn owo-btn-primary';
+      admitBtn.textContent = 'Admit';
+      admitBtn.disabled = atCapacity || state.busy;
+      admitBtn.addEventListener('click', () => {
+        void handleApproveKnock(knock);
+      });
+
       const denyBtn = document.createElement('button');
       denyBtn.type = 'button';
-      denyBtn.className = 'owo-btn';
+      denyBtn.className = 'owo-btn owo-btn-danger';
       denyBtn.textContent = 'Deny';
       denyBtn.disabled = state.busy;
       denyBtn.addEventListener('click', () => {
         void handleDenyKnock(knock);
       });
 
-      const admitBtn = document.createElement('button');
-      admitBtn.type = 'button';
-      admitBtn.className = 'owo-btn owo-btn-primary';
-      admitBtn.textContent = 'Review & Admit';
-      admitBtn.disabled = atCapacity || state.busy;
-      admitBtn.addEventListener('click', () => {
-        void handleApproveKnock(knock);
-      });
-
-      actions.appendChild(denyBtn);
       actions.appendChild(admitBtn);
+      actions.appendChild(denyBtn);
       card.appendChild(actions);
       listEl.appendChild(card);
     }
@@ -384,7 +645,7 @@
 
     const maxPeers = (state.room && state.room.max_peers) || DEFAULT_MAX_PEERS;
     const atCapacity = Boolean(state.room) && state.peers.length >= maxPeers;
-    setPill(countPill, `${state.peers.length}/${maxPeers}`, atCapacity ? 'alert' : 'idle');
+    setPill(countPill, `${state.peers.length}/${maxPeers}`, atCapacity ? 'alert' : state.peers.length > 0 ? 'happy' : 'idle');
 
     clearElement(listEl);
     setHidden(emptyEl, state.peers.length > 0);
@@ -411,6 +672,19 @@
 
       const actions = document.createElement('div');
       actions.className = 'room-item-actions';
+
+      const rolePill = document.createElement('span');
+      if (isPeerSpeaking(peer)) {
+        rolePill.className = 'owo-pill owo-pill--happy';
+        rolePill.textContent = 'SPEAKING';
+      } else if (peer.role === 'observer') {
+        rolePill.className = 'owo-pill owo-pill--idle';
+        rolePill.textContent = 'OBSERVER';
+      } else {
+        rolePill.className = 'owo-pill owo-pill--working';
+        rolePill.textContent = (peer.role || 'PEER').toUpperCase();
+      }
+      actions.appendChild(rolePill);
 
       const kickBtn = document.createElement('button');
       kickBtn.type = 'button';
@@ -484,13 +758,82 @@
     }
   }
 
+  function renderRecordings() {
+    const syncPill = byId('recordings-sync-pill');
+    const emptyEl = byId('recordings-empty');
+    const listEl = byId('recordings-list');
+    if (!listEl) {
+      return;
+    }
+
+    if (syncPill) {
+      setPill(
+        syncPill,
+        state.recording.speak_available ? 'OWO SPEAK SYNCED' : 'OWO SPEAK OFFLINE',
+        state.recording.speak_available ? 'happy' : 'idle'
+      );
+    }
+
+    clearElement(listEl);
+    setHidden(emptyEl, state.recordings.length > 0);
+
+    state.recordings.forEach((rec, index) => {
+      const li = document.createElement('li');
+      li.className = index === 0 ? 'room-item room-item--featured' : 'room-item';
+      li.setAttribute('data-recording-id', rec.id || `rec-${index}`);
+
+      const meta = document.createElement('div');
+      meta.className = 'room-item-meta';
+
+      const title = document.createElement('span');
+      title.className = 'room-item-title';
+      title.textContent = rec.title || `${rec.date || 'Session'} · ${rec.room_id || 'room'}`;
+      meta.appendChild(title);
+
+      const subParts = [];
+      if (rec.duration) {
+        subParts.push(rec.duration);
+      }
+      if (rec.participants) {
+        subParts.push(rec.participants);
+      }
+      if (rec.transcript_status) {
+        subParts.push(rec.transcript_status);
+      }
+      const sub = document.createElement('span');
+      sub.className = 'room-item-sub';
+      sub.textContent = subParts.join(' · ') || 'local recording';
+      meta.appendChild(sub);
+
+      const actions = document.createElement('div');
+      actions.className = 'room-item-actions';
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = index === 0 ? 'owo-btn owo-btn-primary' : 'owo-btn';
+      openBtn.textContent = 'Open Transcript';
+      const recLabel = rec.title || rec.id || `rec-${index}`;
+      openBtn.addEventListener('click', () => {
+        window.OwOUI.toast(`Transcript ready in OwO Speak (${recLabel})`, 'ok');
+      });
+      actions.appendChild(openBtn);
+
+      li.appendChild(meta);
+      li.appendChild(actions);
+      listEl.appendChild(li);
+    });
+  }
+
   function renderAll() {
+    renderTabs();
     renderBanners();
     renderRecordingPill();
     renderTopbarAndSession();
+    renderStage();
     renderKnocks();
     renderPeers();
     renderTerminals();
+    renderRecordings();
   }
 
   async function refreshState(options) {
@@ -514,10 +857,7 @@
           (status.daemon_state === 'offline'
             ? 'OwO Room daemon (owo-roomd) is offline.'
             : 'OwO Room daemon is starting...');
-        state.room = null;
-        state.peers = [];
-        state.knocks = [];
-        state.terminals = [];
+        resetDisconnectedState();
         renderAll();
         return;
       }
@@ -550,7 +890,11 @@
             recOut.value.speak_available === true || recOut.value.recording === true
           ),
           recording: Boolean(recOut.value.recording),
+          elapsed_label: typeof recOut.value.elapsed_label === 'string' ? recOut.value.elapsed_label : '',
         };
+        if (Array.isArray(recOut.value.recordings)) {
+          state.recordings = recOut.value.recordings;
+        }
       }
       if (termsOut.status === 'fulfilled' && Array.isArray(termsOut.value && termsOut.value.terminals)) {
         state.terminals = termsOut.value.terminals;
@@ -575,15 +919,52 @@
         err && typeof err.message === 'string'
           ? `Daemon offline: ${err.message}`
           : 'OwO Room daemon (owo-roomd) is offline.';
-      state.room = null;
-      state.peers = [];
-      state.knocks = [];
-      state.terminals = [];
+      resetDisconnectedState();
       renderAll();
     } finally {
       if (seq === state.pollSeq) {
         state.pollInFlight = false;
       }
+    }
+  }
+
+  // shortcut: device selection is display-only until owo-roomd/call-tab syncs preferred device IDs.
+  async function populateMediaDevices() {
+    const micSelect = byId('mic-select');
+    const camSelect = byId('cam-select');
+    if (
+      !micSelect ||
+      !camSelect ||
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      typeof navigator.mediaDevices.enumerateDevices !== 'function'
+    ) {
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter((d) => d.kind === 'audioinput' && d.label);
+      const cams = devices.filter((d) => d.kind === 'videoinput' && d.label);
+      if (mics.length > 0) {
+        clearElement(micSelect);
+        for (const mic of mics) {
+          const opt = document.createElement('option');
+          opt.value = mic.deviceId;
+          opt.textContent = mic.label;
+          micSelect.appendChild(opt);
+        }
+      }
+      if (cams.length > 0) {
+        clearElement(camSelect);
+        for (const cam of cams) {
+          const opt = document.createElement('option');
+          opt.value = cam.deviceId;
+          opt.textContent = cam.label;
+          camSelect.appendChild(opt);
+        }
+      }
+    } catch (_err) {
+      // Retain default device options when media permissions are not yet granted.
     }
   }
 
@@ -648,10 +1029,17 @@
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         await navigator.clipboard.writeText(link);
       } else {
-        const input = byId('join-link-input');
-        input.focus();
-        input.select();
-        document.execCommand('copy');
+        const tmp = document.createElement('textarea');
+        tmp.value = link;
+        tmp.className = 'room-sr-only';
+        tmp.setAttribute('readonly', '');
+        document.body.appendChild(tmp);
+        tmp.select();
+        const copied = document.execCommand('copy');
+        tmp.remove();
+        if (!copied) {
+          throw new Error('copy command rejected');
+        }
       }
       window.OwOUI.toast('Universal Join Link copied', 'ok');
     } catch (_err) {
@@ -937,6 +1325,39 @@
   }
 
   function wireEvents() {
+    for (const tabId of VALID_TABS) {
+      const btn = byId(`tab-${tabId}`);
+      if (!btn) {
+        continue;
+      }
+      btn.addEventListener('click', () => {
+        setActiveTab(tabId);
+      });
+      btn.addEventListener('keydown', (ev) => {
+        const idx = VALID_TABS.indexOf(tabId);
+        if (ev.key === 'ArrowRight') {
+          ev.preventDefault();
+          const next = VALID_TABS[(idx + 1) % VALID_TABS.length];
+          setActiveTab(next);
+          byId(`tab-${next}`).focus();
+        } else if (ev.key === 'ArrowLeft') {
+          ev.preventDefault();
+          const prev = VALID_TABS[(idx - 1 + VALID_TABS.length) % VALID_TABS.length];
+          setActiveTab(prev);
+          byId(`tab-${prev}`).focus();
+        } else if (ev.key === 'Home') {
+          ev.preventDefault();
+          setActiveTab(VALID_TABS[0]);
+          byId(`tab-${VALID_TABS[0]}`).focus();
+        } else if (ev.key === 'End') {
+          ev.preventDefault();
+          const last = VALID_TABS[VALID_TABS.length - 1];
+          setActiveTab(last);
+          byId(`tab-${last}`).focus();
+        }
+      });
+    }
+
     byId('speak-rec-pill').addEventListener('click', () => {
       void handleToggleSpeakRecording();
     });
@@ -949,7 +1370,31 @@
     byId('btn-kill-switch').addEventListener('click', () => {
       void handleKillSwitch();
     });
+    byId('btn-stage-kill-switch').addEventListener('click', () => {
+      void handleKillSwitch();
+    });
+    byId('btn-stage-start').addEventListener('click', () => {
+      void handleStartRoom();
+    });
+    byId('btn-stage-stop').addEventListener('click', () => {
+      void handleStopRoom();
+    });
+    byId('btn-stage-copy-link').addEventListener('click', () => {
+      void handleCopyLink();
+    });
+    byId('btn-stage-open-call').addEventListener('click', () => {
+      handleOpenCallTab();
+    });
+    // shortcut: #btn-toggle-mute and #btn-toggle-cam stay disabled until owo-roomd exposes mute_local RPC.
+    byId('btn-stage-share-pane').addEventListener('click', () => {
+      setActiveTab('people-settings');
+      const input = byId('pane-id-input');
+      if (input) {
+        input.focus();
+      }
+    });
     byId('ingress-select').addEventListener('change', () => {
+      renderTabs();
       renderBanners();
       renderTopbarAndSession();
     });
@@ -972,6 +1417,9 @@
 
   async function boot() {
     bootstrapLoopbackToken();
+    if (window.OwOUI && typeof window.OwOUI.syncEmbeddedMode === 'function') {
+      window.OwOUI.syncEmbeddedMode();
+    }
     productBadge = window.OwOUI.mountProductBadge({
       slug: 'owo-room',
       name: 'OwO Room',
@@ -981,6 +1429,7 @@
     wireEvents();
     renderAll();
     await loadInitialTheme();
+    void populateMediaDevices();
     await refreshState({ force: true });
     state.pollTimer = setInterval(() => {
       void refreshState();
