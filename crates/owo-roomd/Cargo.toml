@@ -17,5 +17,8 @@ path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true
+owo-ctl = { version = "2.0.0", path = "../../.owo-spec/crates/owo-ctl" }
 owo-room-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true

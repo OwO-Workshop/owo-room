@@ -59,6 +59,17 @@
   --owo-space-6: 24px;
   --owo-space-8: 32px;
   --owo-measure: 42rem;
+  --owo-topbar-height: 52px;
+  --owo-sidebar-width: 260px;
+  --owo-inspector-width: 300px;
+  --owo-canvas-pad: 20px;
+  --owo-card-pad: 16px;
+  --owo-grid-gap: 16px;
+  --owo-control-height: 36px;
+  --owo-control-height-sm: 28px;
+  --owo-font-mono-min: 11.5px;
+  --owo-font-body: 13px;
+  --owo-font-panel-title: 20px;
 
   /* Radii */
   --owo-radius-sm: 4px;
