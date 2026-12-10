@@ -26,11 +26,11 @@ This is an open-source solo-maintained project line, not a 24/7 enterprise SOC, 
 ## In Scope
 
 - **OwO Room (`owo-room`):** Zero-idle-port invariant (`libexec/owo-roomd`), strict separation between local `owo ui room` control plane and ephemeral guest HTTPS/WSS plane, fragment-only `#<payload>` join links and open-redirect validation, `owo://room/join` fail-closed confirmation, mandatory Pillar 5 knocking-room admission and rate limits, Keychain-only BYO TURN credential isolation, mandatory visible `OwO Speak` `REC` broadcast, and Phase 3 terminal co-working (`allow_unapproved_remote_input = false`).
-- **OwO Mux (`owo-mux`):** Local Unix socket (`control.sock`) permissions and auth, fail-closed MCP capability boundaries (`customize`/`read` vs `orchestrate`), terminal/PTY escape-sequence injection, SSH remote command handling, and local HTML/WASM artifact sandboxing.
+- **OwO Mux (`owo-mux`):** Local Unix socket (`control.sock`) permissions and auth, opt-in `mcp-policy.toml` capability boundaries (including `deny_pty_descendants`), terminal/PTY escape-sequence injection, SSH remote command handling, and local HTML/WASM artifact sandboxing.
 - **OwO Hardware (`owo-hardware`):** USB CDC / WebSerial protocol parsing, firmware update / factory-wipe safeguards, `owo-hw-broker` / `owo_hardware_*` input validation, and Vial WebHID boundaries.
 - **OwO Macros (`owo-macros`):** Global-hotkey / Accessibility / Automation handling, `control.sock` peer auth, `owo_macros_*` MCP boundaries, and macro action execution.
 - **OwO Maker (`owo-maker`):** Local-only `ADR-0014` CAD/ECAD/Blender/DFM subprocess execution (argv-only, path traversal/symlink guards), `control.sock` peer auth, and `owo_maker_*` MCP boundaries.
-- **OwO Print (`owo-print`):** LAN-only RFC 1918 IP validation, Keychain credential isolation, slicer subprocess guards, and Pillar 5 physical safety Micro-Approval gates (`owo_print_*`).
+- **OwO Print (`owo-print`):** LAN-only RFC 1918 IP validation, Keychain credential isolation, slicer subprocess guards, and opt-in `mcp-policy.toml` Micro-Approval enforcement (`owo_print_*`).
 - **OwO Harness (`owo-harness`):** Shell scripts, install/migration paths, status-line parsing of untrusted fields, and prompt-injection guardrails in bundled rules/skills.
 
 ## Out of Scope
