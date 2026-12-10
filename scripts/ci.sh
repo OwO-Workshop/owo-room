@@ -25,8 +25,7 @@ if git grep -nE '(/Users/[a-zA-Z0-9._-]+/|/Volumes/[a-zA-Z0-9._-]+/|100\.(6[4-9]
 fi
 
 echo "==> Running cargo fmt --check (workspace crates; .owo-spec is read-only synced)"
-# Note: #10 adds -p owo-room-ingress here.
-cargo fmt -p owo-room-core -p owo-room-server -p owo-roomd -- --check
+cargo fmt -p owo-room-core -p owo-room-ingress -p owo-room-server -p owo-roomd -- --check
 
 echo "==> Running cargo clippy --workspace --all-targets -- -D warnings"
 cargo clippy --workspace --all-targets -- -D warnings

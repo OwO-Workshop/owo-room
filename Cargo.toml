@@ -1,8 +1,8 @@
 [workspace]
 resolver = "2"
-# Note: #10 adds crates/owo-room-ingress here and in scripts/ci.sh.
 members = [
     "crates/owo-room-core",
+    "crates/owo-room-ingress",
     "crates/owo-room-server",
     "crates/owo-roomd",
 ]
