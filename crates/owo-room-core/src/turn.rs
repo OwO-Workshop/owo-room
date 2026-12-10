@@ -5,7 +5,7 @@
 //! and always zeroized in memory on drop.
 
 use std::fmt;
-use std::io::Read;
+use std::io::{self, Read};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::thread;
@@ -39,6 +39,12 @@ pub const MAX_PEER_ID_BYTES: usize = 128;
 /// Hard wall-clock timeout for macOS Keychain CLI lookup.
 const KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum BYO TURN shared secret size accepted from macOS Keychain (4 KiB).
+const MAX_KEYCHAIN_SECRET_BYTES: usize = 4_096;
+
+/// Maximum stderr bytes captured from `/usr/bin/security`.
+const MAX_KEYCHAIN_STDERR_BYTES: u64 = 4_096;
+
 /// Poll interval while waiting for the bounded macOS Keychain CLI lookup.
 const KEYCHAIN_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -70,6 +76,10 @@ pub enum TurnError {
     /// Underlying Keychain backend failed or timed out.
     #[error("failed to read BYO TURN shared secret from macOS Keychain: {reason}")]
     KeychainUnavailable { reason: String },
+
+    /// Configured TURN/STUN URL has an unsupported scheme.
+    #[error("unsupported ICE server URL scheme: `{url}`")]
+    UnsupportedUrlScheme { url: String },
 
     /// HMAC-SHA1 key initialization failed (unreachable for arbitrary-length HMAC keys).
     #[error("HMAC-SHA1 initialization failed")]
@@ -232,7 +242,34 @@ impl TurnSecretProvider for MacosKeychainSecretProvider {
                 reason: format!("failed to spawn /usr/bin/security: {err}"),
             })?;
 
-        let deadline = Instant::now() + KEYCHAIN_TIMEOUT;
+        // Drain stdout and stderr concurrently with bounded buffers to prevent pipe deadlocks
+        // and avoid Vec reallocation copies of secret bytes.
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_reader = thread::spawn(move || -> io::Result<Zeroizing<Vec<u8>>> {
+            let mut buf = Zeroizing::new(Vec::with_capacity(MAX_KEYCHAIN_SECRET_BYTES + 2));
+            if let Some(pipe) = stdout_pipe {
+                pipe.take((MAX_KEYCHAIN_SECRET_BYTES + 2) as u64)
+                    .read_to_end(&mut buf)?;
+            }
+            Ok(buf)
+        });
+        let stderr_reader = thread::spawn(move || -> io::Result<String> {
+            let mut text = String::new();
+            if let Some(pipe) = stderr_pipe {
+                pipe.take(MAX_KEYCHAIN_STDERR_BYTES)
+                    .read_to_string(&mut text)?;
+            }
+            Ok(text)
+        });
+
+        let Some(deadline) = Instant::now().checked_add(KEYCHAIN_TIMEOUT) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(TurnError::KeychainUnavailable {
+                reason: "Keychain lookup timeout overflowed monotonic clock".to_string(),
+            });
+        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
@@ -240,6 +277,8 @@ impl TurnSecretProvider for MacosKeychainSecretProvider {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = stdout_reader.join();
+                        let _ = stderr_reader.join();
                         return Err(TurnError::KeychainUnavailable {
                             reason: "macOS Keychain lookup timed out".to_string(),
                         });
@@ -249,6 +288,8 @@ impl TurnSecretProvider for MacosKeychainSecretProvider {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
                     return Err(TurnError::KeychainUnavailable {
                         reason: format!("failed waiting on /usr/bin/security: {err}"),
                     });
@@ -256,14 +297,19 @@ impl TurnSecretProvider for MacosKeychainSecretProvider {
             }
         };
 
-        let mut stdout_buf = Zeroizing::new(Vec::new());
-        if let Some(mut stdout) = child.stdout.take() {
-            stdout
-                .read_to_end(&mut stdout_buf)
-                .map_err(|err| TurnError::KeychainUnavailable {
-                    reason: format!("failed reading Keychain stdout: {err}"),
-                })?;
-        }
+        let mut stdout_buf = stdout_reader
+            .join()
+            .map_err(|_| TurnError::KeychainUnavailable {
+                reason: "Keychain stdout reader thread failed".to_string(),
+            })?
+            .map_err(|err| TurnError::KeychainUnavailable {
+                reason: format!("failed reading Keychain stdout: {err}"),
+            })?;
+        let stderr_text = stderr_reader
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or_default();
 
         if !status.success() {
             // Exit code 44 is errSecItemNotFound in `/usr/bin/security`.
@@ -271,10 +317,6 @@ impl TurnSecretProvider for MacosKeychainSecretProvider {
                 return Err(TurnError::SecretNotFound {
                     service: service.to_string(),
                 });
-            }
-            let mut stderr_text = String::new();
-            if let Some(mut stderr) = child.stderr.take() {
-                let _ = stderr.read_to_string(&mut stderr_text);
             }
             let summary = stderr_text.trim();
             return Err(TurnError::KeychainUnavailable {
@@ -293,12 +335,15 @@ impl TurnSecretProvider for MacosKeychainSecretProvider {
                 stdout_buf.pop();
             }
         }
+        if stdout_buf.len() > MAX_KEYCHAIN_SECRET_BYTES {
+            return Err(TurnError::KeychainUnavailable {
+                reason: format!(
+                    "BYO TURN shared secret exceeds {MAX_KEYCHAIN_SECRET_BYTES}-byte limit"
+                ),
+            });
+        }
 
-        let mut owned = Vec::with_capacity(stdout_buf.len());
-        owned.extend_from_slice(&stdout_buf);
-        let result = TurnSecret::new(owned);
-        stdout_buf.zeroize();
-        result
+        TurnSecret::new(std::mem::take(&mut *stdout_buf))
     }
 }
 
@@ -436,8 +481,10 @@ impl TurnCredentialProvider {
         for url in &self.config.urls {
             if url.starts_with("stun:") || url.starts_with("stuns:") {
                 stun_urls.push(url.clone());
-            } else {
+            } else if url.starts_with("turn:") || url.starts_with("turns:") {
                 turn_urls.push(url.clone());
+            } else {
+                return Err(TurnError::UnsupportedUrlScheme { url: url.clone() });
             }
         }
 

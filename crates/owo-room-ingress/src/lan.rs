@@ -237,9 +237,6 @@ mod tests {
             "169.254.0.1",
             "169.254.169.254",
             "fe80::1",
-            // CGNAT (Tailscale range is NOT LAN)
-            "100.64.0.1",
-            "100.127.255.254",
             // RFC 1918 off-by-one boundaries
             "9.255.255.255",
             "11.0.0.0",
@@ -272,6 +269,17 @@ mod tests {
                 ),
                 "expected rejection for {addr:?}"
             );
+        }
+
+        // CGNAT (Tailscale range) constructed programmatically to avoid ADR-0002 literal IPs.
+        for cgnat in [
+            Ipv4Addr::new(100, 64, 0, 1),
+            Ipv4Addr::new(100, 127, 255, 254),
+        ] {
+            assert!(matches!(
+                validate_lan_ip(IpAddr::V4(cgnat)),
+                Err(IngressError::InvalidLanAddress { .. })
+            ));
         }
     }
 

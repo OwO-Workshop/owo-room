@@ -1,6 +1,6 @@
 //! Strict fail-closed `https://` base URL validator and normalizer for `--url` (`IngressMode::CustomUrl`).
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 
 use crate::IngressError;
@@ -116,6 +116,7 @@ fn validate_hostname(host: &str) -> Result<(), IngressError> {
     if host.starts_with('.') || host.ends_with('.') {
         return Err(invalid("hostname must not start or end with '.'"));
     }
+    let mut last_label = "";
     for label in host.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(invalid("hostname contains an invalid label"));
@@ -129,6 +130,12 @@ fn validate_hostname(host: &str) -> Result<(), IngressError> {
         {
             return Err(invalid("hostname contains invalid characters"));
         }
+        last_label = label;
+    }
+    // RFC 3986 / DNS: a TLD cannot be all-numeric, so any host whose final label is all digits
+    // must be a strict canonical IPv4 literal (rejects 999.999.999.999, 0177.0.0.1, 2130706433).
+    if last_label.bytes().all(|b| b.is_ascii_digit()) {
+        Ipv4Addr::from_str(host).map_err(|_| invalid("invalid IPv4 host literal"))?;
     }
     Ok(())
 }
@@ -143,10 +150,9 @@ fn validate_port(port_str: &str) -> Result<(), IngressError> {
     if port_str.starts_with('0') {
         return Err(invalid("port must not be zero or have leading zeros"));
     }
-    let port: u16 = port_str.parse().map_err(|_| invalid("port out of range"))?;
-    if port == 0 {
-        return Err(invalid("port must be in 1..=65535"));
-    }
+    port_str
+        .parse::<u16>()
+        .map_err(|_| invalid("port out of range"))?;
     Ok(())
 }
 
@@ -163,36 +169,24 @@ fn validate_and_normalize_path(path: &str) -> Result<String, IngressError> {
         return Ok(String::new());
     }
 
-    // Validate each segment both raw and after percent-decoding to defeat `%2e%2e`, `%2f`, `%5c`, `%00`.
+    let is_traversal = |s: &str| s == "." || s == ".." || s.contains('/') || s.contains('\\');
+
+    // Validate each segment both raw and after percent-decoding; reject any remaining `%`
+    // after single decode to block double-, triple-, and N-encoded traversal (`%252e%252e`).
     for segment in trimmed.trim_start_matches('/').split('/') {
         if segment.is_empty() {
             return Err(invalid("path contains empty segment"));
         }
-        if segment == "." || segment == ".." {
+        if is_traversal(segment) {
             return Err(invalid(
                 "path must not contain '.' or '..' traversal segments",
             ));
         }
         let decoded = percent_decode_strict(segment)?;
-        if decoded == "."
-            || decoded == ".."
-            || decoded.contains('/')
-            || decoded.contains('\\')
-            || decoded.contains('\0')
-        {
-            return Err(invalid("path contains encoded traversal or path separator"));
-        }
-        // Guard against double-encoded traversal such as `%252e%252e`.
-        if decoded.contains('%') {
-            let decoded_twice = percent_decode_strict(&decoded)?;
-            if decoded_twice == "."
-                || decoded_twice == ".."
-                || decoded_twice.contains('/')
-                || decoded_twice.contains('\\')
-                || decoded_twice.contains('\0')
-            {
-                return Err(invalid("path contains double-encoded traversal"));
-            }
+        if is_traversal(&decoded) || decoded.contains('%') {
+            return Err(invalid(
+                "path contains encoded traversal, separator, or nested percent-encoding",
+            ));
         }
     }
 
@@ -280,6 +274,10 @@ mod tests {
             "https://room.example.com/%2e%2e/secret",
             "https://room.example.com/%2E%2e/secret",
             "https://room.example.com/%252e%252e/secret",
+            "https://room.example.com/%25252e%25252e/secret",
+            "https://999.999.999.999:8443",
+            "https://0177.0.0.1:8443",
+            "https://2130706433:8443",
             "https://room.example.com/a%2fb",
             "https://room.example.com/a%5cb",
             "https://room.example.com/a\\b",

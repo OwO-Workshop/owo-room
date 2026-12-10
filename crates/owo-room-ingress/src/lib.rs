@@ -193,47 +193,52 @@ impl CommandRunner for TokioCommandRunner {
             let mut stdout_pipe = child.stdout.take();
             let mut stderr_pipe = child.stderr.take();
 
-            let stdout_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stdout_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
-                }
-                buf
-            });
-            let stderr_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stderr_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
-                }
-                buf
-            });
-
-            let status = match tokio::time::timeout(timeout, child.wait()).await {
-                Ok(Ok(status)) => status,
-                Ok(Err(err)) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    return Err(CommandRunError::Io {
-                        program: program.to_string(),
-                        reason: err.to_string(),
-                    });
-                }
-                Err(_) => {
-                    let _ = child.kill().await;
-                    let _ = child.wait().await;
-                    stdout_task.abort();
-                    stderr_task.abort();
-                    return Err(CommandRunError::TimedOut {
-                        program: program.to_string(),
-                        timeout,
-                    });
-                }
+            let read_all = async {
+                let (status_res, stdout_res, stderr_res) = tokio::join!(
+                    child.wait(),
+                    async {
+                        let mut buf = Vec::new();
+                        if let Some(ref mut pipe) = stdout_pipe {
+                            pipe.read_to_end(&mut buf).await?;
+                        }
+                        Ok::<Vec<u8>, io::Error>(buf)
+                    },
+                    async {
+                        let mut buf = Vec::new();
+                        if let Some(ref mut pipe) = stderr_pipe {
+                            pipe.read_to_end(&mut buf).await?;
+                        }
+                        Ok::<Vec<u8>, io::Error>(buf)
+                    },
+                );
+                (status_res, stdout_res, stderr_res)
             };
 
-            let stdout_bytes = stdout_task.await.unwrap_or_default();
-            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let (status_res, stdout_res, stderr_res) =
+                match tokio::time::timeout(timeout, read_all).await {
+                    Ok(results) => results,
+                    Err(_) => {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Err(CommandRunError::TimedOut {
+                            program: program.to_string(),
+                            timeout,
+                        });
+                    }
+                };
+
+            let status = status_res.map_err(|err| CommandRunError::Io {
+                program: program.to_string(),
+                reason: err.to_string(),
+            })?;
+            let stdout_bytes = stdout_res.map_err(|err| CommandRunError::Io {
+                program: program.to_string(),
+                reason: format!("failed reading stdout: {err}"),
+            })?;
+            let stderr_bytes = stderr_res.map_err(|err| CommandRunError::Io {
+                program: program.to_string(),
+                reason: format!("failed reading stderr: {err}"),
+            })?;
 
             Ok(CommandOutput {
                 status_code: status.code(),
@@ -278,7 +283,14 @@ impl SyncCommandRunner for StdSyncCommandRunner {
             .spawn()
             .map_err(|err| map_spawn_io_error(program, err))?;
 
-        let deadline = Instant::now() + timeout;
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(CommandRunError::Io {
+                program: program.to_string(),
+                reason: "timeout duration overflowed monotonic clock".to_string(),
+            });
+        };
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
@@ -325,21 +337,15 @@ fn map_spawn_io_error(program: &str, err: io::Error) -> CommandRunError {
     }
 }
 
-#[derive(Debug, Clone)]
-struct TeardownSpec {
-    exposure: TailscaleExposure,
-    program: String,
-    args: Vec<String>,
-}
-
 /// Active ingress handle holding the resolved public/reachable `https://` base URL, optional
 /// ephemeral LAN TLS material, and guaranteed idempotent teardown state.
 pub struct IngressHandle {
     mode: IngressMode,
     public_url: String,
     lan_tls: Option<LanTlsConfig>,
-    teardown: Option<TeardownSpec>,
+    teardown: Option<TailscaleExposure>,
     torn_down: AtomicBool,
+    stop_lock: tokio::sync::Mutex<()>,
     runner: Arc<dyn CommandRunner>,
     sync_runner: Arc<dyn SyncCommandRunner>,
     command_timeout: Duration,
@@ -376,47 +382,46 @@ impl IngressHandle {
         self.lan_tls.as_ref()
     }
 
-    /// Returns `true` if teardown has already run (or no external teardown is required).
+    /// Returns `true` if teardown has already succeeded (or no external teardown is required).
     #[must_use]
     pub fn is_torn_down(&self) -> bool {
         self.teardown.is_none() || self.torn_down.load(Ordering::Acquire)
     }
 
-    /// Explicitly tears down any active external ingress mapping (idempotent).
+    /// Explicitly tears down any active external ingress mapping (serialized & idempotent).
     ///
-    /// Calling `stop_room` multiple times executes the scoped teardown command at most once
-    /// and prevents the synchronous `Drop` fallback from running again.
+    /// Marks teardown complete only after the scoped command succeeds, so transient errors or
+    /// cancelled futures can be retried cleanly and still trigger the synchronous `Drop` fallback.
     pub async fn stop_room(&self) -> Result<(), IngressError> {
-        let Some(spec) = &self.teardown else {
+        let Some(exposure) = self.teardown else {
             self.torn_down.store(true, Ordering::Release);
             return Ok(());
         };
 
-        if self
-            .torn_down
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let _guard = self.stop_lock.lock().await;
+        if self.torn_down.load(Ordering::Acquire) {
             return Ok(());
         }
 
+        let args = exposure.stop_args();
         let out = self
             .runner
-            .run(&spec.program, &spec.args, self.command_timeout)
+            .run(TAILSCALE_BIN, &args, self.command_timeout)
             .await
             .map_err(map_runner_error)?;
 
         if !out.is_success() {
-            return Err(classify_tailscale_error(spec.exposure, &out));
+            return Err(classify_tailscale_error(exposure, &out));
         }
 
+        self.torn_down.store(true, Ordering::Release);
         Ok(())
     }
 }
 
 impl Drop for IngressHandle {
     fn drop(&mut self) {
-        let Some(spec) = &self.teardown else {
+        let Some(exposure) = self.teardown else {
             return;
         };
         if self
@@ -426,11 +431,12 @@ impl Drop for IngressHandle {
         {
             return;
         }
-        // Bounded synchronous fallback when async `stop_room()` was not called.
+        // Bounded synchronous fallback when async `stop_room()` did not succeed.
         // Never panics and never blocks beyond `self.drop_timeout`.
+        let args = exposure.stop_args();
         let _ = self
             .sync_runner
-            .run_sync(&spec.program, &spec.args, self.drop_timeout);
+            .run_sync(TAILSCALE_BIN, &args, self.drop_timeout);
     }
 }
 
@@ -484,85 +490,41 @@ impl IngressController {
         mode: IngressMode,
         local_target: &str,
     ) -> Result<IngressHandle, IngressError> {
-        match &mode {
-            IngressMode::Funnel => {
-                let public_url = start_tailscale_ingress(
+        let (public_url, lan_tls, teardown) = match &mode {
+            IngressMode::Funnel | IngressMode::Private => {
+                let exposure = match mode {
+                    IngressMode::Funnel => TailscaleExposure::Funnel,
+                    _ => TailscaleExposure::Private,
+                };
+                let url = start_tailscale_ingress(
                     self.runner.as_ref(),
-                    TailscaleExposure::Funnel,
+                    exposure,
                     local_target,
                     self.command_timeout,
                 )
                 .await?;
-                Ok(IngressHandle {
-                    mode,
-                    public_url,
-                    lan_tls: None,
-                    teardown: Some(TeardownSpec {
-                        exposure: TailscaleExposure::Funnel,
-                        program: TAILSCALE_BIN.to_string(),
-                        args: TailscaleExposure::Funnel.stop_args(),
-                    }),
-                    torn_down: AtomicBool::new(false),
-                    runner: Arc::clone(&self.runner),
-                    sync_runner: Arc::clone(&self.sync_runner),
-                    command_timeout: self.command_timeout,
-                    drop_timeout: self.drop_timeout,
-                })
-            }
-            IngressMode::Private => {
-                let public_url = start_tailscale_ingress(
-                    self.runner.as_ref(),
-                    TailscaleExposure::Private,
-                    local_target,
-                    self.command_timeout,
-                )
-                .await?;
-                Ok(IngressHandle {
-                    mode,
-                    public_url,
-                    lan_tls: None,
-                    teardown: Some(TeardownSpec {
-                        exposure: TailscaleExposure::Private,
-                        program: TAILSCALE_BIN.to_string(),
-                        args: TailscaleExposure::Private.stop_args(),
-                    }),
-                    torn_down: AtomicBool::new(false),
-                    runner: Arc::clone(&self.runner),
-                    sync_runner: Arc::clone(&self.sync_runner),
-                    command_timeout: self.command_timeout,
-                    drop_timeout: self.drop_timeout,
-                })
+                (url, None, Some(exposure))
             }
             IngressMode::Lan { bind_ip, port } => {
-                let lan_tls = provision_lan_tls(*bind_ip, *port)?;
-                let public_url = lan_tls.public_url().to_string();
-                Ok(IngressHandle {
-                    mode,
-                    public_url,
-                    lan_tls: Some(lan_tls),
-                    teardown: None,
-                    torn_down: AtomicBool::new(true),
-                    runner: Arc::clone(&self.runner),
-                    sync_runner: Arc::clone(&self.sync_runner),
-                    command_timeout: self.command_timeout,
-                    drop_timeout: self.drop_timeout,
-                })
+                let tls = provision_lan_tls(*bind_ip, *port)?;
+                let url = tls.public_url().to_string();
+                (url, Some(tls), None)
             }
-            IngressMode::CustomUrl { public_url } => {
-                let normalized = validate_custom_url(public_url)?;
-                Ok(IngressHandle {
-                    mode,
-                    public_url: normalized,
-                    lan_tls: None,
-                    teardown: None,
-                    torn_down: AtomicBool::new(true),
-                    runner: Arc::clone(&self.runner),
-                    sync_runner: Arc::clone(&self.sync_runner),
-                    command_timeout: self.command_timeout,
-                    drop_timeout: self.drop_timeout,
-                })
-            }
-        }
+            IngressMode::CustomUrl { public_url } => (validate_custom_url(public_url)?, None, None),
+        };
+
+        Ok(IngressHandle {
+            mode,
+            public_url,
+            lan_tls,
+            torn_down: AtomicBool::new(teardown.is_none()),
+            teardown,
+            stop_lock: tokio::sync::Mutex::new(()),
+            runner: Arc::clone(&self.runner),
+            sync_runner: Arc::clone(&self.sync_runner),
+            command_timeout: self.command_timeout,
+            drop_timeout: self.drop_timeout,
+        })
     }
 }
 
@@ -989,6 +951,34 @@ mod tests {
             .count();
         assert_eq!(teardown_calls, 1);
         assert!(sync_runner.recorded_calls().is_empty());
+
+        // 3. Failed stop_room leaves torn_down == false so retry succeeds cleanly.
+        let retry_runner = Arc::new(MockRunner::new(vec![
+            ok_status_output(),
+            ok_empty(),
+            Ok(CommandOutput {
+                status_code: Some(1),
+                stdout: String::new(),
+                stderr: "transient error".to_string(),
+            }),
+            ok_empty(),
+        ]));
+        let retry_sync = Arc::new(MockSyncRunner::new());
+        let ctrl3 = IngressController::with_runners(
+            retry_runner.clone(),
+            retry_sync.clone(),
+            DEFAULT_COMMAND_TIMEOUT,
+            DROP_TEARDOWN_TIMEOUT,
+        );
+        let retry_handle = ctrl3
+            .start(IngressMode::Funnel, "http://127.0.0.1:9007")
+            .await?;
+        assert!(retry_handle.stop_room().await.is_err());
+        assert!(!retry_handle.is_torn_down());
+        retry_handle.stop_room().await?;
+        assert!(retry_handle.is_torn_down());
+        drop(retry_handle);
+        assert!(retry_sync.recorded_calls().is_empty());
         Ok(())
     }
 

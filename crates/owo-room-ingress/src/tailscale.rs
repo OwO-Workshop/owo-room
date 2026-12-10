@@ -13,7 +13,7 @@ use crate::{CommandOutput, CommandRunError, CommandRunner, IngressError};
 pub const TAILSCALE_BIN: &str = "tailscale";
 
 /// Scoped HTTPS port flag managed exclusively by OwO Room.
-pub const TAILSCALE_HTTPS_PORT_FLAG: &str = "--https=443";
+pub(crate) const TAILSCALE_HTTPS_PORT_FLAG: &str = "--https=443";
 
 /// Tailscale exposure flavor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,7 +59,7 @@ impl TailscaleExposure {
 
 /// Returns the exact argv array for querying Tailscale status in JSON.
 #[must_use]
-pub fn status_args() -> Vec<String> {
+pub(crate) fn status_args() -> Vec<String> {
     vec!["status".to_string(), "--json".to_string()]
 }
 
@@ -89,54 +89,38 @@ pub fn validate_local_target(local_target: &str) -> Result<(), IngressError> {
 
     // Accept either a bare local port (`8080`) or loopback `http(s)://127.0.0.1:<port>` /
     // `http(s)://[::1]:<port>` / `http(s)://localhost:<port>` / `127.0.0.1:<port>`.
-    if local_target.bytes().all(|b| b.is_ascii_digit()) {
-        let port: u16 = local_target
-            .parse()
-            .map_err(|_| IngressError::InvalidLocalTarget {
+    let port_str = if local_target.bytes().all(|b| b.is_ascii_digit()) {
+        local_target
+    } else {
+        let host_port = local_target
+            .strip_prefix("http://")
+            .or_else(|| local_target.strip_prefix("https://"))
+            .unwrap_or(local_target);
+        host_port
+            .strip_prefix("127.0.0.1:")
+            .or_else(|| host_port.strip_prefix("localhost:"))
+            .or_else(|| host_port.strip_prefix("[::1]:"))
+            .ok_or_else(|| IngressError::InvalidLocalTarget {
                 target: local_target.to_string(),
-                reason: "local target port out of range",
-            })?;
-        if port == 0 {
-            return Err(IngressError::InvalidLocalTarget {
-                target: local_target.to_string(),
-                reason: "local target port must be non-zero",
-            });
-        }
-        return Ok(());
-    }
+                reason: "local target must reference loopback (127.0.0.1, [::1], localhost) or a local port",
+            })?
+    };
 
-    let host_port = local_target
-        .strip_prefix("http://")
-        .or_else(|| local_target.strip_prefix("https://"))
-        .unwrap_or(local_target);
-
-    let port_str = host_port
-        .strip_prefix("127.0.0.1:")
-        .or_else(|| host_port.strip_prefix("localhost:"))
-        .or_else(|| host_port.strip_prefix("[::1]:"))
-        .ok_or_else(|| IngressError::InvalidLocalTarget {
-            target: local_target.to_string(),
-            reason: "local target must reference loopback (127.0.0.1, [::1], localhost) or a local port",
-        })?;
-
-    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return Err(IngressError::InvalidLocalTarget {
             target: local_target.to_string(),
-            reason: "local target port must be numeric",
+            reason: "local target port must be a non-zero numeric port without leading zeros",
         });
     }
-    let port: u16 = port_str
-        .parse()
+    port_str
+        .parse::<u16>()
         .map_err(|_| IngressError::InvalidLocalTarget {
             target: local_target.to_string(),
             reason: "local target port out of range",
         })?;
-    if port == 0 {
-        return Err(IngressError::InvalidLocalTarget {
-            target: local_target.to_string(),
-            reason: "local target port must be non-zero",
-        });
-    }
     Ok(())
 }
 
@@ -161,24 +145,27 @@ pub fn parse_status_https_url(stdout: &str) -> Result<String, IngressError> {
             reason: format!("failed parsing `tailscale status --json`: {err}"),
         })?;
 
-    if let Some(state) = parsed.backend_state.as_deref() {
-        match state {
-            "NeedsLogin" | "NeedsMachineAuth" => {
-                return Err(IngressError::TailscaleLoggedOut {
-                    remediation: "Run `tailscale login` (or sign in via the Tailscale menu bar app) and retry.",
-                });
-            }
-            "Stopped" | "NoState" => {
-                return Err(IngressError::TailscaleNotRunning {
-                    remediation: "Start Tailscale (open Tailscale.app or run `tailscale up`) and retry.",
-                });
-            }
-            "Running" => {}
-            other => {
-                return Err(IngressError::InvalidTailscaleStatus {
-                    reason: format!("unexpected Tailscale BackendState `{other}`"),
-                });
-            }
+    match parsed.backend_state.as_deref() {
+        Some("NeedsLogin" | "NeedsMachineAuth") => {
+            return Err(IngressError::TailscaleLoggedOut {
+                remediation: "Run `tailscale login` (or sign in via the Tailscale menu bar app) and retry.",
+            });
+        }
+        Some("Stopped" | "NoState") => {
+            return Err(IngressError::TailscaleNotRunning {
+                remediation: "Start Tailscale (open Tailscale.app or run `tailscale up`) and retry.",
+            });
+        }
+        Some("Running") => {}
+        Some(other) => {
+            return Err(IngressError::InvalidTailscaleStatus {
+                reason: format!("unexpected Tailscale BackendState `{other}`"),
+            });
+        }
+        None => {
+            return Err(IngressError::InvalidTailscaleStatus {
+                reason: "`tailscale status --json` is missing `BackendState`".to_string(),
+            });
         }
     }
 
@@ -207,7 +194,7 @@ pub fn parse_status_https_url(stdout: &str) -> Result<String, IngressError> {
 
 /// Maps subprocess execution errors and non-zero Tailscale CLI stderr/stdout into actionable
 /// typed [`IngressError`] variants.
-pub fn classify_tailscale_error(
+pub(crate) fn classify_tailscale_error(
     exposure: TailscaleExposure,
     output: &CommandOutput,
 ) -> IngressError {
@@ -263,7 +250,7 @@ pub fn classify_tailscale_error(
 }
 
 /// Maps a [`CommandRunError`] from invoking `tailscale` into a typed [`IngressError`].
-pub fn map_runner_error(err: CommandRunError) -> IngressError {
+pub(crate) fn map_runner_error(err: CommandRunError) -> IngressError {
     match err {
         CommandRunError::NotFound { .. } => IngressError::TailscaleNotInstalled {
             remediation: "Install Tailscale (`brew install --cask tailscale` or https://tailscale.com/download) and ensure `tailscale` is on PATH.",
@@ -280,7 +267,7 @@ pub fn map_runner_error(err: CommandRunError) -> IngressError {
 }
 
 /// Discovers the Tailscale MagicDNS HTTPS URL and activates `Funnel` or `Private` (`Serve`).
-pub async fn start_tailscale_ingress(
+pub(crate) async fn start_tailscale_ingress(
     runner: &dyn CommandRunner,
     exposure: TailscaleExposure,
     local_target: &str,
@@ -365,6 +352,12 @@ mod tests {
         let missing_dns = r#"{"BackendState":"Running","Self":{}}"#;
         assert!(matches!(
             parse_status_https_url(missing_dns),
+            Err(IngressError::InvalidTailscaleStatus { .. })
+        ));
+
+        let missing_state = r#"{"Self":{"DNSName":"mini.tailnet-abc.ts.net."}}"#;
+        assert!(matches!(
+            parse_status_https_url(missing_state),
             Err(IngressError::InvalidTailscaleStatus { .. })
         ));
         Ok(())
