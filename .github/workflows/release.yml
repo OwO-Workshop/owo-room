@@ -1,0 +1,515 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-version-sync:
+    name: Verify Annotated Tag & Version Sync
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      artifact: ${{ steps.check.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Verify annotated SemVer tag matches Cargo.toml
+        id: check
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s\n' "$TAG_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "ERROR: tag '${TAG_NAME}' is not valid SemVer vX.Y.Z" >&2
+            exit 1
+          fi
+          # actions/checkout peels tag refs to commit SHAs; fetch the raw tag ref to verify annotation.
+          git fetch --force origin "refs/tags/${TAG_NAME}:refs/tags/${TAG_NAME}"
+          OBJ_TYPE="$(git cat-file -t "refs/tags/${TAG_NAME}")"
+          if [ "$OBJ_TYPE" != "tag" ]; then
+            echo "ERROR: ${TAG_NAME} is a lightweight tag (${OBJ_TYPE}); annotated tags are required." >&2
+            exit 1
+          fi
+          VERSION="${TAG_NAME#v}"
+
+          python3 - "$VERSION" <<'PY'
+          import glob, sys, tomllib
+
+          expected = sys.argv[1]
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+
+          pkg_ver = cargo.get("workspace", {}).get("package", {}).get("version")
+          if pkg_ver != expected:
+              sys.exit(f"Version mismatch: tag={expected!r} != [workspace.package].version={pkg_ver!r}")
+
+          deps = cargo.get("workspace", {}).get("dependencies", {})
+          for crate_name in ("owo-room-core",):
+              dep = deps.get(crate_name, {})
+              dep_ver = dep.get("version") if isinstance(dep, dict) else dep
+              if dep_ver != expected:
+                  sys.exit(f"Version mismatch: tag={expected!r} != [workspace.dependencies].{crate_name}={dep_ver!r}")
+
+          member_manifests = sorted(glob.glob("crates/*/Cargo.toml"))
+          if not member_manifests:
+              sys.exit("No workspace member manifests found under crates/*/Cargo.toml")
+
+          for manifest in member_manifests:
+              with open(manifest, "rb") as f:
+                  crate = tomllib.load(f)
+              ver = crate.get("package", {}).get("version")
+              if ver != {"workspace": True} and ver != expected:
+                  sys.exit(f"Version mismatch in {manifest}: package.version={ver!r} != tag {expected!r}")
+              for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                  for dep_name, dep_spec in crate.get(section, {}).items():
+                      dep_path = str(dep_spec.get("path", "")) if isinstance(dep_spec, dict) else ""
+                      if dep_path.startswith("../") and not dep_path.startswith("../../.owo-spec/"):
+                          dep_ver = dep_spec.get("version")
+                          if dep_ver not in (f"={expected}", expected):
+                              sys.exit(
+                                  f"Internal path dependency version mismatch in {manifest} "
+                                  f"[{section}].{dep_name}: {dep_ver!r} != {expected!r}"
+                              )
+
+          print(f"OK: annotated tag v{expected} matches Cargo.toml and {len(member_manifests)} member crates")
+          PY
+
+          ARTIFACT="owo-room-${VERSION}-aarch64-apple-darwin.tar.gz"
+          {
+            echo "tag=${TAG_NAME}"
+            echo "version=${VERSION}"
+            echo "artifact=${ARTIFACT}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-and-release:
+    name: Build, Sign, Notarize, Attest & Publish (Apple Silicon)
+    needs: verify-version-sync
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      sha256: ${{ steps.package.outputs.sha256 }}
+      team_id: ${{ steps.sign_notarize.outputs.team_id }}
+    steps:
+      - name: Preflight Apple Developer ID signing and notarization secrets
+        env:
+          CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID || secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "$CERT_P12_B64" ] || missing+=("MACOS_SIGNING_CERT_P12_BASE64")
+          [ -n "$CERT_PASS" ] || missing+=("MACOS_SIGNING_CERT_PASSWORD")
+          [ -n "$SIGN_IDENTITY" ] || missing+=("MACOS_SIGN_IDENTITY")
+          [ -n "$TEAM_ID" ] || missing+=("APPLE_TEAM_ID")
+          [ -n "$NOTARY_KEY_P8_B64" ] || missing+=("APPLE_NOTARY_KEY_P8_BASE64")
+          [ -n "$NOTARY_KEY_ID" ] || missing+=("APPLE_NOTARY_KEY_ID")
+          [ -n "$NOTARY_ISSUER_ID" ] || missing+=("APPLE_NOTARY_ISSUER_ID")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            printf 'ERROR: governed release requires missing GitHub Actions secret(s): %s\n' "${missing[*]}" >&2
+            exit 1
+          fi
+          if ! [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "ERROR: APPLE_TEAM_ID must be a 10-character uppercase alphanumeric Apple Team ID." >&2
+            exit 1
+          fi
+
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-deny (Apple Silicon native)
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-deny
+
+      - name: Run full CI checks
+        run: /bin/bash ./scripts/ci.sh
+
+      - name: Build arm64 release binary
+        env:
+          RUSTFLAGS: "-C target-cpu=apple-m1"
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --bins
+          test ! -e target/release/owo-room
+          BIN="target/release/owo-roomd"
+          FILE_OUT="$(file "$BIN")"
+          printf '%s\n' "$FILE_OUT"
+          grep -q "arm64" <<< "$FILE_OUT"
+          lipo -archs "$BIN" | grep -qx "arm64"
+          SIZE_BYTES="$(stat -f '%z' "$BIN")"
+          echo "owo-roomd release binary size: ${SIZE_BYTES} bytes"
+
+      - name: Sign and notarize binary with Apple Developer ID
+        id: sign_notarize
+        env:
+          CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
+          CERT_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
+          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
+          TEAM_ID: ${{ secrets.APPLE_TEAM_ID || secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
+          NOTARY_KEY_P8_B64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          SIGNING_DIR="${RUNNER_TEMP}/owo-room-signing"
+          KEYCHAIN_PATH="${SIGNING_DIR}/owo-room-release.keychain-db"
+          P12_PATH="${SIGNING_DIR}/dev-id.p12"
+          NOTARY_KEY_PATH="${SIGNING_DIR}/notary-api-key.p8"
+          NOTARY_ZIP="${SIGNING_DIR}/owo-roomd-notary.zip"
+
+          orig_default_keychain="$(security default-keychain -d user 2>/dev/null | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//' || true)"
+          existing_keychains=()
+          while IFS= read -r kc; do
+            [ -n "$kc" ] && existing_keychains+=("$kc")
+          done < <(security list-keychains -d user | sed -e 's/^[[:space:]]*"//' -e 's/"[[:space:]]*$//')
+
+          cleanup() {
+            if [ "${#existing_keychains[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${existing_keychains[@]}" >/dev/null 2>&1 || true
+            fi
+            if [ -n "$orig_default_keychain" ]; then
+              security default-keychain -d user -s "$orig_default_keychain" >/dev/null 2>&1 || true
+            fi
+            if [ -e "$KEYCHAIN_PATH" ]; then
+              security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+            fi
+            rm -rf -- "$SIGNING_DIR"
+          }
+          trap cleanup EXIT INT TERM
+
+          mkdir -p -- "$SIGNING_DIR"
+          chmod 0700 "$SIGNING_DIR"
+
+          KEYCHAIN_PASS="$(openssl rand -hex 32)"
+          echo "::add-mask::${KEYCHAIN_PASS}"
+
+          printf '%s' "$CERT_P12_B64" | tr -d '[:space:]' | base64 --decode > "$P12_PATH"
+          chmod 0600 "$P12_PATH"
+
+          printf '%s' "$NOTARY_KEY_P8_B64" | tr -d '[:space:]' | base64 --decode > "$NOTARY_KEY_PATH"
+          chmod 0600 "$NOTARY_KEY_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          if [ "${#existing_keychains[@]}" -gt 0 ]; then
+            security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
+          else
+            security list-keychains -d user -s "$KEYCHAIN_PATH"
+          fi
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+
+          security import "$P12_PATH" \
+            -P "$CERT_PASS" \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security \
+            -t cert \
+            -f pkcs12 \
+            -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          rm -f -- "$P12_PATH"
+
+          BIN="target/release/owo-roomd"
+          codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" -- "$BIN"
+          codesign --verify --deep --strict --verbose=2 -- "$BIN"
+
+          sig_info="$(codesign -dvv -- "$BIN" 2>&1)"
+          if ! printf '%s\n' "$sig_info" | grep -qE 'flags=.*runtime'; then
+            echo "ERROR: Hardened Runtime flag missing on signed binary" >&2
+            exit 1
+          fi
+          if ! grep -Fq "Authority=Developer ID Application:" <<< "$sig_info" || \
+             ! grep -Fxq "TeamIdentifier=${TEAM_ID}" <<< "$sig_info"; then
+            echo "ERROR: ${BIN} signature does not match Developer ID Application / TeamIdentifier=${TEAM_ID}" >&2
+            exit 1
+          fi
+
+          # Standalone Mach-O executables cannot be stapled by xcrun stapler; submit zipped
+          # binary to Apple Notary so Gatekeeper validates the notarization ticket online via CDHash.
+          ditto -c -k --keepParent -- "$BIN" "$NOTARY_ZIP"
+          if ! notary_out="$(xcrun notarytool submit "$NOTARY_ZIP" \
+            --key "$NOTARY_KEY_PATH" \
+            --key-id "$NOTARY_KEY_ID" \
+            --issuer "$NOTARY_ISSUER_ID" \
+            --wait 2>&1)"; then
+            printf '%s\n' "$notary_out" >&2
+            echo "ERROR: Apple notarization failed." >&2
+            exit 1
+          fi
+          printf '%s\n' "$notary_out"
+          if ! grep -q "status: Accepted" <<< "$notary_out"; then
+            echo "ERROR: Apple notarization did not succeed (expected status: Accepted)." >&2
+            exit 1
+          fi
+
+          echo "team_id=${TEAM_ID}" >> "$GITHUB_OUTPUT"
+
+      - name: Clean up ephemeral signing material
+        if: always()
+        run: |
+          set -euo pipefail
+          SIGNING_DIR="${RUNNER_TEMP}/owo-room-signing"
+          KEYCHAIN_PATH="${SIGNING_DIR}/owo-room-release.keychain-db"
+          if [ -e "$KEYCHAIN_PATH" ]; then
+            security delete-keychain "$KEYCHAIN_PATH" >/dev/null 2>&1 || true
+          fi
+          rm -rf -- "$SIGNING_DIR"
+
+      - name: Package release tarball and SHA256SUMS.txt
+        id: package
+        env:
+          VERSION: ${{ needs.verify-version-sync.outputs.version }}
+          ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+        run: |
+          set -euo pipefail
+          STAGE="dist/owo-room-${VERSION}-aarch64-apple-darwin"
+          rm -rf dist
+          mkdir -p \
+            "$STAGE/libexec" \
+            "$STAGE/share/owo/components" \
+            "$STAGE/share/owo/schemas" \
+            "$STAGE/share/owo/ui" \
+            "$STAGE/launchd" \
+            "$STAGE/scripts"
+
+          cp -p target/release/owo-roomd "$STAGE/libexec/owo-roomd"
+          cp share/owo/components/room.json "$STAGE/share/owo/components/room.json"
+          cp .owo-spec/schemas/v1/room.schema.json "$STAGE/share/owo/schemas/room.schema.json"
+          cp -R ui/room "$STAGE/share/owo/ui/room"
+          cp launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl "$STAGE/launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl"
+          cp scripts/uninstall.sh "$STAGE/scripts/uninstall.sh"
+          cp LICENSE README.md "$STAGE/"
+
+          chmod 0755 \
+            "$STAGE/libexec/owo-roomd" \
+            "$STAGE/scripts/uninstall.sh"
+          chmod 0644 \
+            "$STAGE/share/owo/components/room.json" \
+            "$STAGE/share/owo/schemas/room.schema.json" \
+            "$STAGE/launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl" \
+            "$STAGE/LICENSE" \
+            "$STAGE/README.md"
+
+          tar -C dist -czf "dist/${ARTIFACT}" "owo-room-${VERSION}-aarch64-apple-darwin"
+          rm -rf "$STAGE"
+
+          (cd dist && LC_ALL=C shasum -a 256 "${ARTIFACT}" > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+          SHA256="$(awk -v art="$ARTIFACT" '$2 == art { print $1 }' dist/SHA256SUMS.txt)"
+          if ! printf '%s\n' "$SHA256" | grep -qE '^[0-9a-f]{64}$'; then
+            echo "ERROR: failed to extract valid SHA-256 for ${ARTIFACT}" >&2
+            exit 1
+          fi
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Attest release tarball (Sigstore SLSA provenance)
+        id: attest_tarball
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: dist/${{ needs.verify-version-sync.outputs.artifact }}
+
+      - name: Attest SHA256SUMS.txt (Sigstore SLSA provenance)
+        id: attest_sums
+        uses: actions/attest-build-provenance@c074443f1aee8d4aeeae555aebba3282517141b2 # v2.2.3
+        with:
+          subject-path: dist/SHA256SUMS.txt
+
+      - name: Export offline .sigstore.json bundles & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-version-sync.outputs.tag }}
+          ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+          TARBALL_BUNDLE: ${{ steps.attest_tarball.outputs.bundle-path }}
+          SUMS_BUNDLE: ${{ steps.attest_sums.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          cp "$TARBALL_BUNDLE" "dist/${ARTIFACT}.sigstore.json"
+          cp "$SUMS_BUNDLE" "dist/SHA256SUMS.txt.sigstore.json"
+
+          PRERELEASE_ARGS=()
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_ARGS=(--prerelease)
+          fi
+
+          gh release create "$TAG" \
+            "dist/${ARTIFACT}" \
+            "dist/SHA256SUMS.txt" \
+            "dist/${ARTIFACT}.sigstore.json" \
+            "dist/SHA256SUMS.txt.sigstore.json" \
+            --title "$TAG" \
+            --generate-notes \
+            ${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}
+
+  verify-release:
+    name: Fail-Closed Release Self-Verification
+    needs: [verify-version-sync, build-and-release]
+    runs-on: macos-15
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.verify-version-sync.outputs.tag }}
+      VERSION: ${{ needs.verify-version-sync.outputs.version }}
+      ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+      EXPECTED_SHA256: ${{ needs.build-and-release.outputs.sha256 }}
+      EXPECTED_TEAM_ID: ${{ needs.build-and-release.outputs.team_id }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
+    steps:
+      - name: Download published release assets
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          rm -rf "$VERIFY_DIR"
+          mkdir -p "$VERIFY_DIR"
+          gh release download "$TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir "$VERIFY_DIR" \
+            --pattern="${ARTIFACT}" \
+            --pattern="SHA256SUMS.txt" \
+            --pattern="${ARTIFACT}.sigstore.json" \
+            --pattern="SHA256SUMS.txt.sigstore.json"
+
+      - name: Verify SHA256SUMS.txt and GitHub Sigstore attestations
+        run: |
+          set -euo pipefail
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          (cd "$VERIFY_DIR" && shasum -a 256 -c SHA256SUMS.txt)
+          ACTUAL_SHA256="$(awk -v art="$ARTIFACT" '$2 == art { print $1 }' "${VERIFY_DIR}/SHA256SUMS.txt")"
+          if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+            echo "ERROR: SHA-256 mismatch (${ACTUAL_SHA256} != ${EXPECTED_SHA256})" >&2
+            exit 1
+          fi
+          gh attestation verify "${VERIFY_DIR}/${ARTIFACT}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --bundle "${VERIFY_DIR}/${ARTIFACT}.sigstore.json"
+          gh attestation verify "${VERIFY_DIR}/SHA256SUMS.txt" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --bundle "${VERIFY_DIR}/SHA256SUMS.txt.sigstore.json"
+
+      - name: Verify extracted release binary, code signature, TeamIdentifier, and bundle assets
+        run: |
+          set -euo pipefail
+          if [ -z "$APPLE_TEAM_ID" ] || ! [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
+            echo "ERROR: APPLE_TEAM_ID secret must be a 10-character uppercase alphanumeric Apple Team ID." >&2
+            exit 1
+          fi
+
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          EXTRACT_DIR="${RUNNER_TEMP}/extract-release"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+
+          tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
+          STAGED_DIR="${EXTRACT_DIR}/owo-room-${VERSION}-aarch64-apple-darwin"
+          BIN="${STAGED_DIR}/libexec/owo-roomd"
+
+          test -x "$BIN"
+          test ! -e "${STAGED_DIR}/bin/owo-room"
+          test -f "${STAGED_DIR}/share/owo/components/room.json"
+          test -f "${STAGED_DIR}/share/owo/schemas/room.schema.json"
+          test -f "${STAGED_DIR}/share/owo/ui/room/index.html"
+          test -f "${STAGED_DIR}/share/owo/ui/room/app.js"
+          test -f "${STAGED_DIR}/share/owo/ui/room/bundle-manifest.json"
+          test -f "${STAGED_DIR}/launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl"
+          test -x "${STAGED_DIR}/scripts/uninstall.sh"
+          test -f "${STAGED_DIR}/LICENSE"
+          test -f "${STAGED_DIR}/README.md"
+
+          codesign --verify --deep --strict --verbose=2 -- "$BIN"
+          CS_INFO="$(codesign -dvv -- "$BIN" 2>&1)"
+          if ! printf '%s\n' "$CS_INFO" | grep -qE 'flags=.*runtime'; then
+            echo "ERROR: extracted release binary missing Hardened Runtime flag" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$CS_INFO" | grep -Fq 'Authority=Developer ID Application:'; then
+            echo "ERROR: extracted release binary missing Developer ID Application authority" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "$CS_INFO" | grep -Fxq "TeamIdentifier=${APPLE_TEAM_ID}"; then
+            echo "ERROR: extracted release binary TeamIdentifier does not match APPLE_TEAM_ID=${APPLE_TEAM_ID}" >&2
+            exit 1
+          fi
+          if [ -n "$EXPECTED_TEAM_ID" ] && [ "$EXPECTED_TEAM_ID" != "$APPLE_TEAM_ID" ]; then
+            echo "ERROR: build job TeamIdentifier (${EXPECTED_TEAM_ID}) != APPLE_TEAM_ID (${APPLE_TEAM_ID})" >&2
+            exit 1
+          fi
+
+          /bin/bash -n "${STAGED_DIR}/scripts/uninstall.sh"
+          UNINSTALL_VERIFY_HOME="${RUNNER_TEMP}/verify-uninstall-home"
+          mkdir -p "$UNINSTALL_VERIFY_HOME"
+          OWO_ROOM_HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${STAGED_DIR}/scripts/uninstall.sh" --dry-run >/dev/null
+          OWO_ROOM_HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${STAGED_DIR}/scripts/uninstall.sh" --purge-data --dry-run >/dev/null
+
+          VER_OUT="$("$BIN" --version)"
+          echo "Released binary version output: ${VER_OUT}"
+          printf '%s\n' "$VER_OUT" | grep -qF "$VERSION"
+          "$BIN" --help >/dev/null
+
+  dispatch-homebrew-tap:
+    name: Dispatch Verified Homebrew Tap Bump
+    needs: [verify-version-sync, build-and-release, verify-release]
+    if: ${{ !contains(needs.verify-version-sync.outputs.tag, '-') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_DISPATCH_TOKEN }}
+      TAG: ${{ needs.verify-version-sync.outputs.tag }}
+      ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
+      SHA256: ${{ needs.build-and-release.outputs.sha256 }}
+    steps:
+      - name: Dispatch bump-release to OwO-Workshop/homebrew-owo
+        run: |
+          set -euo pipefail
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::notice::HOMEBREW_TAP_DISPATCH_TOKEN not configured; skipping automated homebrew-owo tap bump dispatch."
+            exit 0
+          fi
+          HTTP_STATUS="$(GH_TOKEN="$TAP_TOKEN" gh api -i repos/OwO-Workshop/homebrew-owo/contents/Formula/owo-room.rb 2>&1 | awk 'NR==1{print $2}' || true)"
+          if [ "$HTTP_STATUS" = "404" ]; then
+            echo "::notice::Formula/owo-room.rb not yet present in OwO-Workshop/homebrew-owo; skipping tap bump dispatch."
+            exit 0
+          fi
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "ERROR: failed to query OwO-Workshop/homebrew-owo Formula/owo-room.rb (HTTP ${HTTP_STATUS:-unknown})" >&2
+            exit 1
+          fi
+          GH_TOKEN="$TAP_TOKEN" gh api \
+            --method POST \
+            repos/OwO-Workshop/homebrew-owo/dispatches \
+            -f event_type=bump-release \
+            -f "client_payload[repo]=owo-room" \
+            -f "client_payload[tag]=${TAG}" \
+            -f "client_payload[artifact]=${ARTIFACT}" \
+            -f "client_payload[sha256]=${SHA256}" \
+            -f "client_payload[kind]=formula" \
+            -f "client_payload[target]=owo-room"
