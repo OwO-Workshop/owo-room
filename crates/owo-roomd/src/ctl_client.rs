@@ -3,7 +3,7 @@
 //! `update.prepare` / `update.drain` handling.
 
 use std::fmt;
-use std::io::{self, Write};
+use std::io;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -568,15 +568,7 @@ fn serve_owod_session(
                     Ok(result) => Envelope::ResOk { id, result },
                     Err(error) => Envelope::ResErr { id, error },
                 };
-                if write_frame(stream, &env, max_frame_bytes).is_err() {
-                    if should_exit && is_ok {
-                        set_phase(phase, ClientPhase::Draining);
-                        shutdown.store(true, Ordering::Release);
-                        return SessionExit::Drained;
-                    }
-                    return SessionExit::Disconnected;
-                }
-                let _ = stream.flush();
+                let write_ok = write_frame(stream, &env, max_frame_bytes).is_ok();
                 if should_exit && is_ok {
                     if method == "lifecycle.quit" {
                         emit_room_log(
@@ -590,6 +582,9 @@ fn serve_owod_session(
                     set_phase(phase, ClientPhase::Draining);
                     shutdown.store(true, Ordering::Release);
                     return SessionExit::Drained;
+                }
+                if !write_ok {
+                    return SessionExit::Disconnected;
                 }
             }
             Envelope::Notify { method, params, .. } => {

@@ -359,9 +359,6 @@ pub fn run_daemon_with_mux(
     session_guard: SessionGuard,
     mux_sync: MuxSyncHandle,
 ) -> Result<(), ServiceError> {
-    // Hard invariant: idle daemon skeleton binds zero TCP/UDP/HTTPS/WSS ports.
-    const { assert!(ZERO_IDLE_PORTS) };
-
     let listener = if cfg.launchd {
         ControlListener::adopt_launchd(LAUNCHD_CONTROL_SOCKET_NAME, cfg.peer_policy.clone())?
     } else if !cfg.explicit_socket

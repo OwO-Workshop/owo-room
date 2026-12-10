@@ -98,13 +98,6 @@ impl ControlListener {
         Ok(Self::Launchd { listener, policy })
     }
 
-    /// Wraps an already-bound `launchd`-managed [`UnixListener`] that must never be unlinked
-    /// on drop (`KeepAlive=false` socket-activation preservation).
-    #[must_use]
-    pub fn from_adopted_listener(listener: UnixListener, policy: PeerAuthPolicy) -> Self {
-        Self::Launchd { listener, policy }
-    }
-
     /// Probes macOS `launchd` for a pre-bound socket descriptor, returning `Ok(None)` when the
     /// process was not launched by `launchd` (`ESRCH` / `ENOENT`).
     pub fn adopt_launchd_if_present(
@@ -355,13 +348,13 @@ pub fn serve_control_connection<H: ControlHandler>(
                         Err(error) => (Envelope::ResErr { id, error }, false),
                     }
                 };
-                write_frame(&mut stream, &response, max_frame_bytes)?;
-                stream.flush()?;
+                let write_res = write_frame(&mut stream, &response, max_frame_bytes);
                 if is_ok {
                     handler.after_response_flushed(&method);
-                    if shutdown.load(Ordering::Acquire) {
-                        return Ok(());
-                    }
+                }
+                write_res?;
+                if shutdown.load(Ordering::Acquire) {
+                    return Ok(());
                 }
             }
             Envelope::Ping { ts_ms } => {
@@ -555,12 +548,13 @@ fn serve_service_rpc_v1<H: ControlHandler>(
                 )
             }
         };
-        write_ndjson_line(&mut writer, &resp)?;
+        let write_res = write_ndjson_line(&mut writer, &resp);
         if is_ok {
             handler.after_response_flushed(method);
-            if shutdown.load(Ordering::Acquire) {
-                return Ok(());
-            }
+        }
+        write_res?;
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
         }
     }
 }

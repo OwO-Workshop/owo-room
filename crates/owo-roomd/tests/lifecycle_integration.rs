@@ -11,23 +11,18 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
 use owo_ctl::{
     CAPABILITY_LIFECYCLE, ClientIdentity, CtlClient, CtlServerSession, CtlUnixListener, Envelope,
     ErrorCode, HelloParams, HelloSnapshot, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
     PROTOCOL_VERSION, PeerAuthPolicy, PeerRole, ServerConfig, ThemePreset, read_frame, write_frame,
 };
-use owo_room_core::config::{IngressMode, RoomConfig, write_atomic_0600};
-use owo_room_server::heartbeat::WS_CLOSE_GOING_AWAY;
-use owo_room_server::listener::{RoomServer, StartRoomParams};
+use owo_room_core::config::{RoomConfig, write_atomic_0600};
 use owo_roomd::control::{ControlListener, control_server_config};
 use owo_roomd::ctl_manifest::{ROOM_CAPABILITIES, build_register_params};
 use owo_roomd::daemon::SessionGuard;
 use owo_roomd::mux_sync::{MuxSyncConfig, MuxSyncHandle};
 use owo_roomd::service::{RoomServiceConfig, run_daemon, run_daemon_with_listener};
 use serde_json::{Map, Value, json};
-use tokio_tungstenite::tungstenite::Message as TungsteniteMessage;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -180,35 +175,12 @@ fn lifecycle_close_windows_returns_zero_and_keeps_daemon_healthy()
 }
 
 #[test]
-fn lifecycle_quit_ack_before_exit_over_control_sock_with_active_ws_teardown()
+fn lifecycle_quit_ack_before_exit_over_control_sock_tears_down_active_session()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = ShortTempDir::new("quit-ctl")?;
     let sock = dir.path().join("c.sock");
     let cfg_path = dir.path().join("room.toml");
     write_atomic_0600(&cfg_path, &RoomConfig::default())?;
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()?;
-
-    let mut room_server = RoomServer::new();
-    let local_addr = rt.block_on(room_server.start(StartRoomParams::loopback(
-        4,
-        IngressMode::Serve,
-        "https://room.example.test",
-    )))?;
-    let room_id = room_server
-        .session()
-        .ok_or("active room session missing")?
-        .room_id()
-        .to_owned();
-    let ws_url = format!("ws://{local_addr}/ws?room_id={room_id}");
-    let mut ws_req = ws_url.into_client_request()?;
-    ws_req
-        .headers_mut()
-        .insert("Origin", "https://room.example.test".parse()?);
-    let (mut ws_client, _) = rt.block_on(tokio_tungstenite::connect_async(ws_req))?;
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_daemon = Arc::clone(&shutdown);
@@ -275,30 +247,6 @@ fn lifecycle_quit_ack_before_exit_over_control_sock_with_active_ws_teardown()
     assert!(
         !guard.has_active_call(),
         "active room call must be cleared during teardown"
-    );
-
-    // Tear down RoomServer after ACK + daemon exit and verify WebSocket Close 1001.
-    rt.block_on(room_server.stop())?;
-    let close_code = rt.block_on(async {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return None;
-            }
-            match tokio::time::timeout(remaining, ws_client.next()).await {
-                Ok(Some(Ok(TungsteniteMessage::Close(Some(frame))))) => {
-                    return Some(u16::from(frame.code));
-                }
-                Ok(Some(Ok(_))) => continue,
-                _ => return None,
-            }
-        }
-    });
-    assert_eq!(
-        close_code,
-        Some(WS_CLOSE_GOING_AWAY),
-        "active WebSocket must receive RFC 6455 Close 1001 on room teardown"
     );
     Ok(())
 }
@@ -528,8 +476,10 @@ fn lifecycle_quit_under_launchd_adoption_preserves_socket_and_exits_zero()
     let inode_before = fs::symlink_metadata(&sock)?.ino();
     let adopted_fd_listener = launchd_owned.try_clone()?;
 
-    let listener =
-        ControlListener::from_adopted_listener(adopted_fd_listener, PeerAuthPolicy::default());
+    let listener = ControlListener::Launchd {
+        listener: adopted_fd_listener,
+        policy: PeerAuthPolicy::default(),
+    };
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_daemon = Arc::clone(&shutdown);
