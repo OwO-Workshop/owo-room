@@ -255,7 +255,15 @@ async function initPreviewMedia() {
   }
 }
 
+function syncMuteControls() {
+  dom.btnToggleMic.setAttribute('aria-pressed', String(state.media.audioMuted));
+  dom.btnToggleMic.textContent = state.media.audioMuted ? 'Unmute Mic' : 'Mute Mic';
+  dom.btnToggleCam.setAttribute('aria-pressed', String(state.media.videoMuted));
+  dom.btnToggleCam.textContent = state.media.videoMuted ? 'Camera On' : 'Camera Off';
+}
+
 function enterActiveCall(admittedMsg) {
+  syncMuteControls();
   state.localPeerId = admittedMsg.peer_id;
   dom.peerGrid.replaceChildren();
   state.peers.clear();
@@ -484,11 +492,18 @@ async function boot() {
 
   await initPreviewMedia();
 
+  syncMuteControls();
+
   if (state.auth.mode === 'host') {
     dom.modeBadge.textContent = 'Host Tab';
-    dom.lobbySubtitle.textContent = 'Connecting as room host...';
-    dom.knockSubmitBtn.disabled = true;
-    connectAndAuthenticate('Host');
+    dom.lobbySubtitle.textContent =
+      'Confirm to join as room host. Your microphone and camera start muted until you enable them.';
+    if (!dom.displayNameInput.value.trim()) {
+      dom.displayNameInput.value = 'Host';
+    }
+    dom.knockSubmitBtn.textContent = 'Confirm & Join as Host';
+    dom.knockSubmitBtn.disabled = false;
+    showView('lobby');
   } else {
     dom.modeBadge.textContent = 'Guest Lobby';
     showView('lobby');

@@ -682,7 +682,12 @@ impl AdmitApprovalStore {
         if now >= entry.expires_at {
             entry.card.state = ApprovalCardState::Expired;
             entry.single_use_token = None;
-            let _ = self.stager.update_card(&entry.card);
+            if let Err(err) = self.stager.update_card(&entry.card) {
+                eprintln!(
+                    "owo-room: failed to persist expired approval card {}: {err}",
+                    entry.card.approval_id
+                );
+            }
             return Err(ApprovalError::Expired);
         }
         let Some(stored_token) = entry.single_use_token.as_ref() else {
@@ -753,7 +758,12 @@ impl AdmitApprovalStore {
         }
         if now >= entry.expires_at {
             entry.card.state = ApprovalCardState::Expired;
-            let _ = self.stager.update_card(&entry.card);
+            if let Err(err) = self.stager.update_card(&entry.card) {
+                eprintln!(
+                    "owo-room: failed to persist expired approval card {}: {err}",
+                    entry.card.approval_id
+                );
+            }
             return Err(ApprovalError::Expired);
         }
         Ok(entry)
@@ -815,7 +825,12 @@ impl AdmitApprovalStore {
                 entry.single_use_token = None;
                 if entry.card.state == ApprovalCardState::Pending {
                     entry.card.state = ApprovalCardState::Expired;
-                    let _ = self.stager.update_card(&entry.card);
+                    if let Err(err) = self.stager.update_card(&entry.card) {
+                        eprintln!(
+                            "owo-room: failed to persist expired approval card {}: {err}",
+                            entry.card.approval_id
+                        );
+                    }
                     expired.push(entry.card.clone());
                 }
             }

@@ -51,6 +51,8 @@ test('MediaManager requests AEC/NS/AGC constraints and toggles mute', async () =
   };
 
   const mgr = new MediaManager({ mediaDevices: fakeMediaDevices });
+  assert.equal(mgr.audioMuted, true);
+  assert.equal(mgr.videoMuted, true);
   await mgr.startLocalMedia();
 
   assert.equal(capturedConstraints.length, 1);
@@ -59,8 +61,19 @@ test('MediaManager requests AEC/NS/AGC constraints and toggles mute', async () =
   assert.equal(DEFAULT_AUDIO_CONSTRAINTS.noiseSuppression, true);
   assert.equal(DEFAULT_AUDIO_CONSTRAINTS.autoGainControl, true);
 
+  // Fail-closed muted-default join: both mic and camera tracks start disabled.
+  assert.equal(mgr.audioMuted, true);
+  assert.equal(audioTrack.enabled, false);
+  assert.equal(mgr.videoMuted, true);
+  assert.equal(videoTrack.enabled, false);
+
+  assert.deepEqual(mgr.toggleAudioMute(), { audioMuted: false });
+  assert.equal(audioTrack.enabled, true);
   assert.deepEqual(mgr.toggleAudioMute(), { audioMuted: true });
   assert.equal(audioTrack.enabled, false);
+
+  assert.deepEqual(mgr.toggleVideoMute(), { videoMuted: false });
+  assert.equal(videoTrack.enabled, true);
   assert.deepEqual(mgr.toggleVideoMute(), { videoMuted: true });
   assert.equal(videoTrack.enabled, false);
 });

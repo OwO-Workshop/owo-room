@@ -116,6 +116,9 @@ echo "==> Checking ui/room strict-CSP bundle integrity & unit tests"
 python3 scripts/build-ui-bundle.py --check
 OWO_TEST_TMPDIR="${CI_TMP_DIR}" python3 scripts/test-ui-bundle.py
 
+echo "==> Running web/call Node.js unit & security tests"
+node --test web/tests/*.test.mjs
+
 echo "==> Running ADR-0003 override governance ratchet gate"
 python3 scripts/check-override-ratchet.py
 

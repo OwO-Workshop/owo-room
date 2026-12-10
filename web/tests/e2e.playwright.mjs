@@ -407,8 +407,11 @@ async function run() {
     assert.equal(resp.headers()['referrer-policy'], 'no-referrer');
     assert.equal(resp.headers()['permissions-policy'], SPA_PERMISSIONS_POLICY);
 
-    await host.page.waitForSelector('#call-view:not(.is-hidden)', { timeout: 5000 });
+    // Fail-closed host Join Confirmation Sheet (no silent auto-join)
+    await host.page.waitForSelector('#lobby-view:not(.is-hidden)', { timeout: 5000 });
     assert.equal(await host.page.evaluate(() => window.location.hash), '');
+    await host.page.click('#knock-submit-btn');
+    await host.page.waitForSelector('#call-view:not(.is-hidden)', { timeout: 5000 });
 
     // 2. Guest 1 knocks with XSS payload display name, scrubs #k=, waits in lobby, gets admitted
     const guest1 = await newTrackedPage();

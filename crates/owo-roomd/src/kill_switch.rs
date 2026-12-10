@@ -160,7 +160,7 @@ impl KillSwitch {
     ) -> KillSwitchReport {
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(logger) = audit {
-            let _ = logger.record(&PtyAuditEvent::KillSwitchTriggered {
+            logger.record_or_log(&PtyAuditEvent::KillSwitchTriggered {
                 revoked_grant_count,
                 severed_stream_count,
                 elapsed_ms,
