@@ -122,4 +122,10 @@ node --test web/tests/*.test.mjs
 echo "==> Running ADR-0003 override governance ratchet gate"
 python3 scripts/check-override-ratchet.py
 
+echo "==> Checking release packaging & scoped-p2p entitlements lint (--dry-run)"
+/bin/bash -n scripts/package-release.sh
+/bin/bash -n scripts/test-package-release.sh
+OWO_TEST_TMPDIR="${CI_TMP_DIR}" /bin/bash scripts/test-package-release.sh
+OWO_PACKAGE_TMPDIR="${CI_TMP_DIR}" /bin/bash scripts/package-release.sh --dry-run
+
 echo "==> All CI checks passed"

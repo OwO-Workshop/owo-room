@@ -32,7 +32,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if ! printf '%s\n' "$TAG_NAME" | grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+          if ! grep -qE '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' <<< "$TAG_NAME"; then
             echo "ERROR: tag '${TAG_NAME}' is not valid SemVer vX.Y.Z" >&2
             exit 1
           fi
@@ -105,10 +105,12 @@ jobs:
       attestations: write
     outputs:
       sha256: ${{ steps.package.outputs.sha256 }}
+      signed: ${{ steps.sign_notarize.outputs.signed }}
       team_id: ${{ steps.sign_notarize.outputs.team_id }}
     steps:
       - name: Preflight Apple Developer ID signing and notarization secrets
         env:
+          TAG_NAME: ${{ needs.verify-version-sync.outputs.tag }}
           CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           CERT_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
@@ -126,8 +128,21 @@ jobs:
           [ -n "$NOTARY_KEY_P8_B64" ] || missing+=("APPLE_NOTARY_KEY_P8_BASE64")
           [ -n "$NOTARY_KEY_ID" ] || missing+=("APPLE_NOTARY_KEY_ID")
           [ -n "$NOTARY_ISSUER_ID" ] || missing+=("APPLE_NOTARY_ISSUER_ID")
+
+          if [ "${#missing[@]}" -eq 7 ]; then
+            case "$TAG_NAME" in
+              v0.*)
+                echo "Developer ID signing and notarization secrets not configured; allowing ad-hoc fallback for pre-1.0 tag (${TAG_NAME})."
+                exit 0
+                ;;
+              *)
+                printf 'ERROR: v1.0+ release (%s) requires Apple Developer ID signing and notarization secrets: %s\n' "$TAG_NAME" "${missing[*]}" >&2
+                exit 1
+                ;;
+            esac
+          fi
           if [ "${#missing[@]}" -gt 0 ]; then
-            printf 'ERROR: governed release requires missing GitHub Actions secret(s): %s\n' "${missing[*]}" >&2
+            printf 'ERROR: partial Apple Developer ID signing/notarization secrets configured; missing: %s\n' "${missing[*]}" >&2
             exit 1
           fi
           if ! [[ "$TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
@@ -153,6 +168,7 @@ jobs:
       - name: Build arm64 release binary
         env:
           RUSTFLAGS: "-C target-cpu=apple-m1"
+          VERSION: ${{ needs.verify-version-sync.outputs.version }}
         run: |
           set -euo pipefail
           cargo build --release --locked --bins
@@ -161,13 +177,18 @@ jobs:
           FILE_OUT="$(file "$BIN")"
           printf '%s\n' "$FILE_OUT"
           grep -q "arm64" <<< "$FILE_OUT"
-          lipo -archs "$BIN" | grep -qx "arm64"
+          ARCHS="$(lipo -archs "$BIN")"
+          grep -qx "arm64" <<< "$ARCHS"
+          VER_OUT="$("$BIN" --version)"
+          echo "Built binary version: ${VER_OUT}"
+          grep -qF "$VERSION" <<< "$VER_OUT"
           SIZE_BYTES="$(stat -f '%z' "$BIN")"
           echo "owo-roomd release binary size: ${SIZE_BYTES} bytes"
 
       - name: Sign and notarize binary with Apple Developer ID
         id: sign_notarize
         env:
+          TAG_NAME: ${{ needs.verify-version-sync.outputs.tag }}
           CERT_P12_B64: ${{ secrets.MACOS_SIGNING_CERT_P12_BASE64 || secrets.APPLE_DEVELOPER_ID_CERT_P12 }}
           CERT_PASS: ${{ secrets.MACOS_SIGNING_CERT_PASSWORD || secrets.APPLE_DEVELOPER_ID_CERT_PASSWORD }}
           SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || secrets.APPLE_DEVELOPER_ID_IDENTITY }}
@@ -177,6 +198,28 @@ jobs:
           NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
         run: |
           set -euo pipefail
+          BIN="target/release/owo-roomd"
+
+          if [ -z "$CERT_P12_B64" ] && [ -z "$CERT_PASS" ] && [ -z "$SIGN_IDENTITY" ] && \
+             [ -z "$TEAM_ID" ] && [ -z "$NOTARY_KEY_P8_B64" ] && [ -z "$NOTARY_KEY_ID" ] && \
+             [ -z "$NOTARY_ISSUER_ID" ]; then
+            case "$TAG_NAME" in
+              v0.*)
+                echo "Keeping ad-hoc signature for pre-1.0 tag (${TAG_NAME})."
+                /bin/bash ./scripts/package-release.sh --lint-entitlements "$BIN"
+                {
+                  echo "signed=false"
+                  echo "team_id="
+                } >> "$GITHUB_OUTPUT"
+                exit 0
+                ;;
+              *)
+                echo "ERROR: v1.0+ release (${TAG_NAME}) cannot fall back to ad-hoc signing." >&2
+                exit 1
+                ;;
+            esac
+          fi
+
           umask 077
 
           SIGNING_DIR="${RUNNER_TEMP}/owo-room-signing"
@@ -237,12 +280,11 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
           rm -f -- "$P12_PATH"
 
-          BIN="target/release/owo-roomd"
           codesign --force --options runtime --timestamp --keychain "$KEYCHAIN_PATH" --sign "$SIGN_IDENTITY" -- "$BIN"
           codesign --verify --deep --strict --verbose=2 -- "$BIN"
 
           sig_info="$(codesign -dvv -- "$BIN" 2>&1)"
-          if ! printf '%s\n' "$sig_info" | grep -qE 'flags=.*runtime'; then
+          if ! grep -qE 'flags=.*runtime' <<< "$sig_info"; then
             echo "ERROR: Hardened Runtime flag missing on signed binary" >&2
             exit 1
           fi
@@ -251,6 +293,8 @@ jobs:
             echo "ERROR: ${BIN} signature does not match Developer ID Application / TeamIdentifier=${TEAM_ID}" >&2
             exit 1
           fi
+
+          /bin/bash ./scripts/package-release.sh --lint-entitlements "$BIN"
 
           # Standalone Mach-O executables cannot be stapled by xcrun stapler; submit zipped
           # binary to Apple Notary so Gatekeeper validates the notarization ticket online via CDHash.
@@ -270,7 +314,10 @@ jobs:
             exit 1
           fi
 
-          echo "team_id=${TEAM_ID}" >> "$GITHUB_OUTPUT"
+          {
+            echo "signed=true"
+            echo "team_id=${TEAM_ID}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Clean up ephemeral signing material
         if: always()
@@ -290,41 +337,15 @@ jobs:
           ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
         run: |
           set -euo pipefail
-          STAGE="dist/owo-room-${VERSION}-aarch64-apple-darwin"
           rm -rf dist
-          mkdir -p \
-            "$STAGE/libexec" \
-            "$STAGE/share/owo/components" \
-            "$STAGE/share/owo/schemas" \
-            "$STAGE/share/owo/ui" \
-            "$STAGE/launchd" \
-            "$STAGE/scripts"
+          /bin/bash ./scripts/package-release.sh \
+            --version "$VERSION" \
+            --binary target/release/owo-roomd \
+            --out-dir dist
 
-          cp -p target/release/owo-roomd "$STAGE/libexec/owo-roomd"
-          cp share/owo/components/room.json "$STAGE/share/owo/components/room.json"
-          cp .owo-spec/schemas/v1/room.schema.json "$STAGE/share/owo/schemas/room.schema.json"
-          cp -R ui/room "$STAGE/share/owo/ui/room"
-          cp launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl "$STAGE/launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl"
-          cp scripts/uninstall.sh "$STAGE/scripts/uninstall.sh"
-          cp LICENSE README.md "$STAGE/"
-
-          chmod 0755 \
-            "$STAGE/libexec/owo-roomd" \
-            "$STAGE/scripts/uninstall.sh"
-          chmod 0644 \
-            "$STAGE/share/owo/components/room.json" \
-            "$STAGE/share/owo/schemas/room.schema.json" \
-            "$STAGE/launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl" \
-            "$STAGE/LICENSE" \
-            "$STAGE/README.md"
-
-          tar -C dist -czf "dist/${ARTIFACT}" "owo-room-${VERSION}-aarch64-apple-darwin"
-          rm -rf "$STAGE"
-
-          (cd dist && LC_ALL=C shasum -a 256 "${ARTIFACT}" > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           SHA256="$(awk -v art="$ARTIFACT" '$2 == art { print $1 }' dist/SHA256SUMS.txt)"
-          if ! printf '%s\n' "$SHA256" | grep -qE '^[0-9a-f]{64}$'; then
+          if ! grep -qE '^[0-9a-f]{64}$' <<< "$SHA256"; then
             echo "ERROR: failed to extract valid SHA-256 for ${ARTIFACT}" >&2
             exit 1
           fi
@@ -382,9 +403,12 @@ jobs:
       VERSION: ${{ needs.verify-version-sync.outputs.version }}
       ARTIFACT: ${{ needs.verify-version-sync.outputs.artifact }}
       EXPECTED_SHA256: ${{ needs.build-and-release.outputs.sha256 }}
+      EXPECTED_SIGNED: ${{ needs.build-and-release.outputs.signed }}
       EXPECTED_TEAM_ID: ${{ needs.build-and-release.outputs.team_id }}
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || secrets.APPLE_DEVELOPER_ID_TEAM_ID }}
     steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
       - name: Download published release assets
         run: |
           set -euo pipefail
@@ -416,46 +440,49 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --bundle "${VERIFY_DIR}/SHA256SUMS.txt.sigstore.json"
 
-      - name: Verify extracted release binary, code signature, TeamIdentifier, and bundle assets
+      - name: Verify extracted release tarball, code signature, entitlements, and bundle assets
         run: |
           set -euo pipefail
+          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
+          /bin/bash ./scripts/package-release.sh \
+            --verify-tarball "${VERIFY_DIR}/${ARTIFACT}" \
+            --version "$VERSION"
+
+          EXTRACT_DIR="${RUNNER_TEMP}/extract-release"
+          rm -rf "$EXTRACT_DIR"
+          mkdir -p "$EXTRACT_DIR"
+          tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
+          BIN="${EXTRACT_DIR}/owo-room-${VERSION}-aarch64-apple-darwin/libexec/owo-roomd"
+
+          if [ "$EXPECTED_SIGNED" != "true" ]; then
+            case "$TAG" in
+              v0.*)
+                echo "Verified pre-1.0 ad-hoc release (${TAG}) with scoped-p2p entitlements lint."
+                exit 0
+                ;;
+              *)
+                echo "ERROR: v1.0+ release (${TAG}) must be Developer ID signed." >&2
+                exit 1
+                ;;
+            esac
+          fi
+
           if [ -z "$APPLE_TEAM_ID" ] || ! [[ "$APPLE_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
             echo "ERROR: APPLE_TEAM_ID secret must be a 10-character uppercase alphanumeric Apple Team ID." >&2
             exit 1
           fi
 
-          VERIFY_DIR="${RUNNER_TEMP}/verify-release"
-          EXTRACT_DIR="${RUNNER_TEMP}/extract-release"
-          rm -rf "$EXTRACT_DIR"
-          mkdir -p "$EXTRACT_DIR"
-
-          tar -C "$EXTRACT_DIR" -xzf "${VERIFY_DIR}/${ARTIFACT}"
-          STAGED_DIR="${EXTRACT_DIR}/owo-room-${VERSION}-aarch64-apple-darwin"
-          BIN="${STAGED_DIR}/libexec/owo-roomd"
-
-          test -x "$BIN"
-          test ! -e "${STAGED_DIR}/bin/owo-room"
-          test -f "${STAGED_DIR}/share/owo/components/room.json"
-          test -f "${STAGED_DIR}/share/owo/schemas/room.schema.json"
-          test -f "${STAGED_DIR}/share/owo/ui/room/index.html"
-          test -f "${STAGED_DIR}/share/owo/ui/room/app.js"
-          test -f "${STAGED_DIR}/share/owo/ui/room/bundle-manifest.json"
-          test -f "${STAGED_DIR}/launchd/dev.constdecimalserrno.owo-roomd.plist.tmpl"
-          test -x "${STAGED_DIR}/scripts/uninstall.sh"
-          test -f "${STAGED_DIR}/LICENSE"
-          test -f "${STAGED_DIR}/README.md"
-
           codesign --verify --deep --strict --verbose=2 -- "$BIN"
           CS_INFO="$(codesign -dvv -- "$BIN" 2>&1)"
-          if ! printf '%s\n' "$CS_INFO" | grep -qE 'flags=.*runtime'; then
+          if ! grep -qE 'flags=.*runtime' <<< "$CS_INFO"; then
             echo "ERROR: extracted release binary missing Hardened Runtime flag" >&2
             exit 1
           fi
-          if ! printf '%s\n' "$CS_INFO" | grep -Fq 'Authority=Developer ID Application:'; then
+          if ! grep -Fq 'Authority=Developer ID Application:' <<< "$CS_INFO"; then
             echo "ERROR: extracted release binary missing Developer ID Application authority" >&2
             exit 1
           fi
-          if ! printf '%s\n' "$CS_INFO" | grep -Fxq "TeamIdentifier=${APPLE_TEAM_ID}"; then
+          if ! grep -Fxq "TeamIdentifier=${APPLE_TEAM_ID}" <<< "$CS_INFO"; then
             echo "ERROR: extracted release binary TeamIdentifier does not match APPLE_TEAM_ID=${APPLE_TEAM_ID}" >&2
             exit 1
           fi
@@ -463,17 +490,6 @@ jobs:
             echo "ERROR: build job TeamIdentifier (${EXPECTED_TEAM_ID}) != APPLE_TEAM_ID (${APPLE_TEAM_ID})" >&2
             exit 1
           fi
-
-          /bin/bash -n "${STAGED_DIR}/scripts/uninstall.sh"
-          UNINSTALL_VERIFY_HOME="${RUNNER_TEMP}/verify-uninstall-home"
-          mkdir -p "$UNINSTALL_VERIFY_HOME"
-          OWO_ROOM_HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${STAGED_DIR}/scripts/uninstall.sh" --dry-run >/dev/null
-          OWO_ROOM_HOME="$UNINSTALL_VERIFY_HOME" /bin/bash "${STAGED_DIR}/scripts/uninstall.sh" --purge-data --dry-run >/dev/null
-
-          VER_OUT="$("$BIN" --version)"
-          echo "Released binary version output: ${VER_OUT}"
-          printf '%s\n' "$VER_OUT" | grep -qF "$VERSION"
-          "$BIN" --help >/dev/null
 
   dispatch-homebrew-tap:
     name: Dispatch Verified Homebrew Tap Bump
