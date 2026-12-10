@@ -7,7 +7,7 @@ status: accepted
 OwO Room adopts a **Native-First Rule** across its Rust daemon (`owo-roomd`), core domain crate (`owo-room-core`), ephemeral signaling server (`owo-room-server`), and embedded web clients (`web/call/` and `ui/room/`): platform-native and workspace-shared crates (`owo-ctl`, `tokio`, `.owo-spec/` UI kit) are the default, and bespoke FFI/syscalls, duplicated vendor bundles, or silent error drops are exceptions of last resort.
 
 An audit of `owo-room` v0.1.0 surfaced accumulated debt:
-- **67 production `unsafe` blocks** (including raw `kqueue`/signal loops in `config_watch.rs` and `daemon.rs` despite `owo_ctl::DirWatcher` and `tokio` already in `Cargo.toml`, plus duplicated atomic file write helpers in `config.rs` and `approval.rs`).
+- **65 production `unsafe` tokens** (including raw `kqueue`/signal loops in `config_watch.rs` and `daemon.rs` despite `owo_ctl::DirWatcher` and `tokio` already in `Cargo.toml`, plus duplicated atomic file write helpers in `config.rs` and `approval.rs`).
 - **9 silent error drops** (`let _ = ...`) on signaling sends (`signaling.rs`), PTY audit writes (`control_rpc.rs`, `kill_switch.rs`, `pty_bridge.rs`), and approval card persistence (`approval.rs`).
 - **1,634 LOC of duplicate vendored CSS** in `web/call/vendor/{owo-ui,themes,tokens}.css` duplicating `ui/room/` and `.owo-spec/`.
 
@@ -26,7 +26,7 @@ Every Ticket and PR that adds `unsafe` Rust, raw OS syscalls, vendored UI assets
 
 `python3 scripts/check-override-ratchet.py` (backed by `scripts/override-ceiling.json`) enforces three non-increasing ceilings in `scripts/ci.sh` and GitHub Actions CI. Whenever a change reduces a count, the ceiling must be ratcheted down in the same PR:
 
-- **`max_unsafe_prod`:** Non-increasing ceiling on production `unsafe` tokens across `crates/*/src/**/*.rs` (baseline: `67`; Wave 1 target: `<= 35`).
+- **`max_unsafe_prod`:** Non-increasing ceiling on production `unsafe` tokens across `crates/*/src/**/*.rs` (baseline: `65`; Wave 1 target: `<= 35`).
 - **`max_silent_drops`:** Non-increasing ceiling on silent error drops (`let _ = ...` on `.try_send(`, `.record(`, `.update_card(`) in production Rust code (baseline: `9`; Wave 2 target: `0`).
 - **`max_dup_vendor_css_loc`:** Non-increasing ceiling on duplicated CSS LOC under `web/call/vendor/*.css` (baseline: `1634`; Wave 3 target: `0`).
 
