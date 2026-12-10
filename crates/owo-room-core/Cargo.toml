@@ -12,7 +12,12 @@ description = "Core domain types and fail-closed architectural invariants for Ow
 workspace = true
 
 [dependencies]
+base64.workspace = true
+getrandom.workspace = true
 libc.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 toml.workspace = true
+zeroize.workspace = true

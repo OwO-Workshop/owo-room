@@ -1,0 +1,25 @@
+[package]
+name = "owo-room-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+description = "Zero-idle-port ephemeral guest HTTP/WSS listener, rate limiter, and WebSocket heartbeat for OwO Room"
+
+[lints]
+workspace = true
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"] }
+lru = "0.19"
+owo-room-core.workspace = true
+rust-embed = "8"
+thiserror.workspace = true
+tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tokio = { version = "1", features = ["io-util", "macros", "rt-multi-thread"] }
+tokio-tungstenite = "0.29"
