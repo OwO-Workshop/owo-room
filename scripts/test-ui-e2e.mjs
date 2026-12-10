@@ -50,7 +50,7 @@ function createMockBackend() {
     peers: [],
     knocks: [],
     terminals: [],
-    recording: { speak_available: false, recording: false },
+    recording: { speak_available: false, recording: false, elapsed_label: '', recordings: [] },
     calls: [],
     reset() {
       this.daemonMode = 'online';
@@ -59,7 +59,7 @@ function createMockBackend() {
       this.peers = [];
       this.knocks = [];
       this.terminals = [];
-      this.recording = { speak_available: false, recording: false };
+      this.recording = { speak_available: false, recording: false, elapsed_label: '', recordings: [] };
       this.calls = [];
     },
   };
@@ -196,6 +196,8 @@ function handleApi(pathname, method, body, backend, res) {
       sendJson(res, 200, {
         speak_available: backend.recording.speak_available,
         recording: backend.recording.recording,
+        elapsed_label: backend.recording.elapsed_label || '',
+        recordings: backend.recording.recordings || [],
         require_visible_indicator: true,
       });
       return;
@@ -308,7 +310,11 @@ async function run() {
     fs.mkdirSync(screenshotDir, { recursive: true });
   }
 
-  const browser = await chromium.launch({ headless: true });
+  const launchOpts = { headless: true };
+  if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+    launchOpts.executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
+  }
+  const browser = await chromium.launch(launchOpts);
   const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await context.newPage();
 
@@ -377,7 +383,8 @@ async function run() {
     }
     await page.selectOption('#theme-select', 'owo_brass');
 
-    // 3. Start Room -> select ingress -> Copy Universal Join Link -> Open Host Call Tab -> Stop Room.
+    // 3. Start Room -> select ingress -> Copy Universal Join Link -> Open Host Call Tab -> Stop Room (via People & Settings tab).
+    await page.click('#tab-people-settings');
     await page.selectOption('#ingress-select', 'serve');
     await page.click('#btn-start-room');
     await page.waitForFunction(() => document.getElementById('join-link-input').value.includes('#cap_secret_fragment'));
@@ -398,7 +405,8 @@ async function run() {
     await page.click('#btn-start-room');
     await page.waitForFunction(() => document.getElementById('room-status-pill').textContent.includes('Active'));
 
-    // 4. Knocking guests (using real owo-roomd nested ApprovalCard.metadata shape) -> Pillar 5 OwOUI.confirmApproval for Approve and Deny.
+    // 4. Knocking guests (on Active Room tab) -> Pillar 5 OwOUI.confirmApproval for Approve and Deny.
+    await page.click('#tab-active-room');
     backend.knocks.push(
       {
         approval_id: 'apr_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
@@ -436,7 +444,7 @@ async function run() {
     await page.click('[data-knock-id="knk_alice"] .owo-btn-primary');
     await page.waitForSelector('.owo-approval[role="dialog"]');
     await page.click('.owo-approval .owo-btn-primary');
-    await page.waitForSelector('[data-peer-id="peer-alice"]');
+    await page.waitForSelector('[data-stage-peer="peer-alice"]');
 
     // Deny Mallory via Pillar 5 OwOUI.confirmApproval modal.
     await page.click('[data-knock-id="knk_mallory"] .owo-btn-primary');
@@ -446,16 +454,19 @@ async function run() {
     const malloryAdmitted = await page.$('[data-peer-id="peer-mallory"]');
     assert.equal(malloryAdmitted, null, 'denied guest must not enter peer roster');
 
-    // 5. Peer roster Kick removes Alice.
+    // 5. Peer roster Kick (People & Settings tab) removes Alice.
+    await page.click('#tab-people-settings');
+    await page.waitForSelector('[data-peer-id="peer-alice"]');
     await page.click('[data-peer-id="peer-alice"] .owo-btn-danger');
     await page.waitForFunction(() => !document.querySelector('[data-peer-id="peer-alice"]'));
 
     // 6. OwO Speak REC pill: hidden when speak_available: false, active when recording: true,
     //    and 1-click toggle invokes speak_meeting_stop / speak_meeting_start.
+    await page.click('#tab-active-room');
     let recHidden = await page.$eval('#speak-rec-pill', (el) => el.classList.contains('is-hidden'));
     assert.equal(recHidden, true, 'REC pill must be hidden when speak_available is false');
 
-    backend.recording = { speak_available: true, recording: true };
+    backend.recording = { speak_available: true, recording: true, elapsed_label: '18:42', recordings: [] };
     await page.click('#btn-refresh');
     await page.waitForFunction(() => !document.getElementById('speak-rec-pill').classList.contains('is-hidden'));
     const recText = await page.textContent('#speak-rec-pill');
@@ -477,7 +488,105 @@ async function run() {
       '1-click REC pill toggle must invoke speak_meeting_start when idle'
     );
 
-    // 7. Degraded & capacity states: room at capacity (5/5), ingress unavailable, daemon starting, daemon offline.
+    // 7. Embedded Mode ([data-owo-embedded="true"]) 3-tab chrome, speaking ring, REC, Knocking Queue, Recordings.
+    backend.peers = [
+      { peer_id: 'peer-mitch', display_name: 'Mitch', role: 'co-working', stream_label: 'cam on', speaking: false, admitted_at_unix_ms: Date.now() },
+      { peer_id: 'peer-agent', display_name: 'Agent-Review', role: 'observer', stream_label: 'transcript', speaking: false, admitted_at_unix_ms: Date.now() },
+      { peer_id: 'peer-mbp', display_name: 'mbp', role: 'screen', stream_label: '2.1ms', speaking: false, admitted_at_unix_ms: Date.now() },
+    ];
+    backend.knocks = [
+      {
+        approval_id: 'apr_cccccccccccccccccccccccccccccccc',
+        action: 'owo_room_admit_peer',
+        state: 'pending',
+        metadata: {
+          knock_id: 'knk_sam',
+          peer_id: 'sam-tailnet-guest',
+          display_name: 'Sam (tailnet-guest)',
+          user_agent: 'requests audio + view',
+        },
+      },
+    ];
+    backend.recording = {
+      speak_available: true,
+      recording: true,
+      elapsed_label: '18:42',
+      recordings: [
+        { id: 'rec-1', title: '2026-12-10 · owo-design-sprint', duration: '18m 42s', participants: 'CDE, Mitch, Agent-Review', transcript_status: 'transcript synced' },
+        { id: 'rec-2', title: '2026-12-09 · print-lab-sync', duration: '34m 10s', participants: '3 action items extracted', transcript_status: 'transcript synced' },
+        { id: 'rec-3', title: '2026-12-08 · engine-shader-review', duration: '22m 05s', participants: 'WASM build verified', transcript_status: 'transcript synced' },
+      ],
+    };
+    await page.click('#btn-refresh');
+    await page.waitForSelector('[data-knock-id="knk_sam"]');
+
+    await page.evaluate(() => {
+      document.documentElement.dataset.owoEmbedded = 'true';
+    });
+
+    const embeddedChrome = await page.evaluate(() => {
+      const topbar = document.querySelector('.owo-topbar');
+      const subnav = document.querySelector('.owo-subnav');
+      const tabs = Array.from(document.querySelectorAll('[role="tab"]')).map((el) => ({
+        id: el.id,
+        text: el.textContent.trim(),
+        selected: el.getAttribute('aria-selected'),
+      }));
+      const speakingTile = document.querySelector('.room-tile--speaking');
+      const speakingRing = document.querySelector('.room-avatar--speaking');
+      const recPill = document.getElementById('speak-rec-pill');
+      return {
+        topbarDisplay: getComputedStyle(topbar).display,
+        subnavHeight: Math.round(subnav.getBoundingClientRect().height),
+        tabs,
+        hasSpeakingTile: Boolean(speakingTile),
+        hasSpeakingRing: Boolean(speakingRing),
+        recVisible: !recPill.classList.contains('is-hidden') && getComputedStyle(recPill).display !== 'none',
+      };
+    });
+
+    assert.equal(embeddedChrome.topbarDisplay, 'none', '.owo-topbar must be hidden in embedded mode');
+    assert.equal(embeddedChrome.subnavHeight, 32, '.owo-subnav must be exactly 32px tall');
+    assert.equal(embeddedChrome.tabs.length, 3, 'expected 3 inline sub-nav tabs');
+    assert.equal(embeddedChrome.tabs[0].text, 'Active Room');
+    assert.equal(embeddedChrome.tabs[0].selected, 'true');
+    assert.equal(embeddedChrome.tabs[1].text, 'People & Settings');
+    assert.equal(embeddedChrome.tabs[2].text, 'Recordings');
+    assert.equal(embeddedChrome.hasSpeakingTile, true, 'expected active speaking tile');
+    assert.equal(embeddedChrome.hasSpeakingRing, true, 'expected active speaking avatar ring');
+    assert.equal(embeddedChrome.recVisible, true, 'REC pill must remain visible in embedded mode');
+
+    // Capture visual verification screenshots in OwO Brass and Slate Light across all 3 tabs.
+    if (screenshotDir) {
+      await page.evaluate(() => {
+        document.querySelectorAll('.owo-toast').forEach((el) => el.remove());
+      });
+      await page.setViewportSize({ width: 960, height: 720 });
+      for (const themePreset of ['owo_brass', 'slate_light']) {
+        await page.evaluate((preset) => window.OwOUI.applyTheme(preset), themePreset);
+        await page.click('#tab-active-room');
+        await page.screenshot({ path: path.join(screenshotDir, `embedded-${themePreset}-tab1-active-room.png`) });
+        await page.click('#tab-people-settings');
+        await page.screenshot({ path: path.join(screenshotDir, `embedded-${themePreset}-tab2-people-settings.png`) });
+        await page.click('#tab-recordings');
+        await page.waitForSelector('[data-recording-id="rec-1"]');
+        await page.screenshot({ path: path.join(screenshotDir, `embedded-${themePreset}-tab3-recordings.png`) });
+      }
+      await page.evaluate(() => window.OwOUI.applyTheme('owo_brass'));
+      await page.setViewportSize({ width: 1280, height: 900 });
+    } else {
+      await page.click('#tab-recordings');
+      await page.waitForSelector('[data-recording-id="rec-1"]');
+    }
+
+    // Restore standalone mode for remaining degraded/Kill-Switch assertions.
+    await page.evaluate(() => {
+      delete document.documentElement.dataset.owoEmbedded;
+    });
+    await page.click('#tab-people-settings');
+
+    // 8. Degraded & capacity states: room at capacity (5/5), ingress unavailable, daemon starting, daemon offline.
+    backend.knocks = [];
     backend.peers = [1, 2, 3, 4, 5].map((n) => ({
       peer_id: `peer-${n}`,
       display_name: `Peer ${n}`,
@@ -496,7 +605,7 @@ async function run() {
     await page.click('#btn-refresh');
     await page.waitForFunction(() => !document.getElementById('banner-ingress').classList.contains('is-hidden'));
 
-    // 8. Phase 3 terminal share + global Kill-Switch.
+    // 9. Phase 3 terminal share + global Kill-Switch.
     backend.ingressStatus = { available: true, mode: 'funnel', reason: '' };
     backend.terminals = [
       { pane_id: 'pane-watch-1', read_only: true, remote_input_granted: false, shared_at_unix_ms: Date.now() },
@@ -538,7 +647,7 @@ async function run() {
     assert.deepEqual(pageErrors, [], `unexpected pageerror: ${pageErrors.join('; ')}`);
     assert.deepEqual(cspViolations, [], `unexpected CSP violations: ${JSON.stringify(cspViolations)}`);
 
-    console.log('OK: all Playwright E2E assertions passed (9 themes, STRICT_CSP, Pillar 5 knocks, peers, REC, degraded/5-5, Kill-Switch)');
+    console.log('OK: all Playwright E2E assertions passed (9 themes, STRICT_CSP, 3-tab embedded chrome, speaking ring, Pillar 5 knocks, peers, REC, recordings, degraded/5-5, Kill-Switch)');
   } finally {
     await browser.close();
     server.close();
