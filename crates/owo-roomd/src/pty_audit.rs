@@ -179,6 +179,17 @@ impl PtyAuditLogger {
                 source,
             })
     }
+
+    /// Appends one structured JSONL audit record, logging any I/O or lock failure to stderr
+    /// instead of silently dropping the error.
+    pub fn record_or_log(&self, event: &PtyAuditEvent) {
+        if let Err(err) = self.record(event) {
+            eprintln!(
+                "owo-roomd: failed to record PTY audit event to {}: {err}",
+                self.path.display()
+            );
+        }
+    }
 }
 
 fn open_append_0600_nofollow(path: &Path) -> Result<File, PtyAuditError> {

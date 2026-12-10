@@ -930,7 +930,7 @@ async fn send_ws_close(
 
 fn record_audit(audit: Option<&PtyAuditLogger>, event: &PtyAuditEvent) {
     if let Some(logger) = audit {
-        let _ = logger.record(event);
+        logger.record_or_log(event);
     }
 }
 

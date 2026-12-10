@@ -897,7 +897,7 @@ impl ControlRpcDispatcher {
                     .map_err(map_pty_grant_err)?;
 
                     if let Some(ref logger) = self.pty_audit {
-                        let _ = logger.record(&PtyAuditEvent::GrantIssued {
+                        logger.record_or_log(&PtyAuditEvent::GrantIssued {
                             peer_id: grant.peer_id.clone(),
                             mux_session_id: grant.mux_session_id.get(),
                             mode: grant.mode,
@@ -961,7 +961,7 @@ impl ControlRpcDispatcher {
                 let revoked_grants = self.pty_grants.revoke_peer(&peer_id, "peer_kicked");
                 if let Some(ref logger) = self.pty_audit {
                     for grant in &revoked_grants {
-                        let _ = logger.record(&PtyAuditEvent::GrantRevoked {
+                        logger.record_or_log(&PtyAuditEvent::GrantRevoked {
                             peer_id: grant.peer_id.clone(),
                             mux_session_id: grant.mux_session_id.get(),
                             reason: "peer_kicked".to_owned(),
@@ -1011,7 +1011,7 @@ impl ControlRpcDispatcher {
                     };
                     if let Some(ref logger) = self.pty_audit {
                         for grant in &revoked_grants {
-                            let _ = logger.record(&PtyAuditEvent::GrantRevoked {
+                            logger.record_or_log(&PtyAuditEvent::GrantRevoked {
                                 peer_id: grant.peer_id.clone(),
                                 mux_session_id: grant.mux_session_id.get(),
                                 reason: "revoke_terminal_share".to_owned(),

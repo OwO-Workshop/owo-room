@@ -16,8 +16,8 @@ export class MediaManager {
     this.audioTrack = null;
     this.cameraTrack = null;
     this.screenTrack = null;
-    this.audioMuted = false;
-    this.videoMuted = false;
+    this.audioMuted = true;
+    this.videoMuted = true;
     this.isScreenSharing = false;
     this._startingScreenShare = false;
     this._screenEndedHandler = null;
@@ -53,8 +53,14 @@ export class MediaManager {
     this.localStream = stream;
     this.audioTrack = stream.getAudioTracks()[0] || null;
     this.cameraTrack = stream.getVideoTracks()[0] || null;
-    this.audioMuted = false;
-    this.videoMuted = false;
+    this.audioMuted = options.startAudioMuted !== false;
+    this.videoMuted = options.startVideoMuted !== false;
+    if (this.audioTrack) {
+      this.audioTrack.enabled = !this.audioMuted;
+    }
+    if (this.cameraTrack) {
+      this.cameraTrack.enabled = !this.videoMuted;
+    }
     this.isScreenSharing = false;
     return stream;
   }

@@ -29,10 +29,11 @@ jobs:
           components: rustfmt, clippy
       - name: Install cargo-deny (Apple Silicon native)
         uses: taiki-e/install-action@3d36addfaf2da3693f98adde65f3f040f0bcdf73 # cargo-deny
-      - name: Run CI checks (License, ADR-0002, fmt, clippy, test, cargo-deny)
+      - name: Run CI checks (License, ADR-0002, fmt, clippy, test, cargo-deny, web tests, ratchet)
         run: |
           set -euo pipefail
           cargo deny --version
+          node --version
           /bin/bash ./scripts/ci.sh
       - name: Verify arm64 release binary
         run: |

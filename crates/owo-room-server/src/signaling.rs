@@ -373,9 +373,20 @@ impl PeerSink {
         (Self { data_tx, close_tx }, data_rx, close_rx)
     }
 
-    /// Best-effort non-blocking JSON send (bounded by [`OUTBOUND_QUEUE_CAPACITY`]).
+    /// Non-blocking JSON send (bounded by [`OUTBOUND_QUEUE_CAPACITY`]).
+    ///
+    /// On outbound queue saturation, logs a structured warning and closes the slow consumer
+    /// fail-closed rather than silently dropping signaling frames.
     pub fn send(&self, msg: ServerMessage) {
-        let _ = self.data_tx.try_send(msg);
+        if let Err(err) = self.data_tx.try_send(msg) {
+            match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    eprintln!(r#"{{"level":"warn","event":"signaling_outbound_queue_full"}}"#);
+                    self.close(4008, "outbound_queue_full");
+                }
+                mpsc::error::TrySendError::Closed(_) => {}
+            }
+        }
     }
 
     /// Infallible out-of-band WebSocket Close signal (cannot be dropped by a full data queue).
