@@ -133,6 +133,13 @@ impl SignalWatcher {
 
     /// Wakes the `kqueue` waiter and joins the signal thread cleanly.
     pub fn stop(mut self) {
+        self.stop_inner();
+    }
+
+    fn stop_inner(&mut self) {
+        let Some(handle) = self.handle.take() else {
+            return;
+        };
         let trigger = libc::kevent {
             ident: SIGNAL_STOP_IDENT,
             filter: libc::EVFILT_USER,
@@ -152,9 +159,13 @@ impl SignalWatcher {
                 std::ptr::null(),
             );
         }
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        let _ = handle.join();
+    }
+}
+
+impl Drop for SignalWatcher {
+    fn drop(&mut self) {
+        self.stop_inner();
     }
 }
 

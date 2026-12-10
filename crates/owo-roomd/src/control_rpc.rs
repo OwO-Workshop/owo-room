@@ -174,6 +174,7 @@ struct ControlRpcState {
     shared_terminals: BTreeMap<String, SharedTerminalSummary>,
     recording_active: bool,
     config_overrides: BTreeMap<String, Value>,
+    mux_seq: u64,
 }
 
 /// Socket configuration used by [`ControlRpcDispatcher`] to dispatch host-only
@@ -256,12 +257,13 @@ impl ControlRpcDispatcher {
 
     /// Pushes the current derived room + `OwO Speak` recording state to `OwO Mux`.
     pub fn sync_mux_state(&self) {
-        let Ok(guard) = self.state.lock() else {
+        let Ok(mut guard) = self.state.lock() else {
             return;
         };
+        let seq = next_mux_seq(&mut guard);
         let signals = self.derive_signals(&guard);
         drop(guard);
-        self.mux_sync.sync_state(signals);
+        self.mux_sync.sync_state_at(seq, signals);
     }
 
     fn derive_signals(&self, state: &ControlRpcState) -> RoomMuxSignals {
@@ -309,6 +311,7 @@ impl ControlRpcDispatcher {
                 shared_terminals: BTreeMap::new(),
                 recording_active: false,
                 config_overrides: BTreeMap::new(),
+                mux_seq: 0,
             })),
         }
     }
@@ -338,9 +341,23 @@ impl ControlRpcDispatcher {
             .state
             .lock()
             .map_err(|_| RpcCallError::Internal("control RPC state lock poisoned".to_owned()))?;
-        Ok(guard
-            .approvals
-            .confirm_approval(approval_id, confirmer_id, is_human, Instant::now())?)
+        let (card, token) = guard.approvals.confirm_approval(
+            approval_id,
+            confirmer_id,
+            is_human,
+            Instant::now(),
+        )?;
+        let mux_update = if card.action == "owo_room_admit_peer" {
+            let seq = next_mux_seq(&mut guard);
+            Some((seq, self.derive_signals(&guard)))
+        } else {
+            None
+        };
+        drop(guard);
+        if let Some((seq, signals)) = mux_update {
+            self.mux_sync.sync_state_at(seq, signals);
+        }
+        Ok((card, token))
     }
 
     /// Dispatches an `owo-ctl/v1` `command.invoke` request through the unified parity pipeline.
@@ -492,10 +509,15 @@ impl ControlRpcDispatcher {
                         metadata,
                         Instant::now(),
                     )?;
-                    let signals = self.derive_signals(&guard);
+                    let mux_update = if tool.mcp_tool == "owo_room_admit_peer" {
+                        let seq = next_mux_seq(&mut guard);
+                        Some((seq, self.derive_signals(&guard)))
+                    } else {
+                        None
+                    };
                     drop(guard);
-                    if tool.mcp_tool == "owo_room_admit_peer" {
-                        self.mux_sync.sync_state(signals);
+                    if let Some((seq, signals)) = mux_update {
+                        self.mux_sync.sync_state_at(seq, signals);
                     }
                     return value_to_map(json!({
                         "status": "approval_required",
@@ -565,14 +587,18 @@ impl ControlRpcDispatcher {
         drop(guard);
         match mux_effect {
             MuxPostEffect::None => {}
-            MuxPostEffect::Started { room_id, signals } => {
-                self.mux_sync.on_room_started(&room_id, signals);
+            MuxPostEffect::Started {
+                seq,
+                room_id,
+                signals,
+            } => {
+                self.mux_sync.on_room_started_at(seq, &room_id, signals);
             }
-            MuxPostEffect::Sync(signals) => {
-                self.mux_sync.sync_state(signals);
+            MuxPostEffect::Sync { seq, signals } => {
+                self.mux_sync.sync_state_at(seq, signals);
             }
-            MuxPostEffect::Stopped => {
-                self.mux_sync.on_room_stopped();
+            MuxPostEffect::Stopped { seq } => {
+                self.mux_sync.on_room_stopped_at(seq);
             }
         }
         Ok(out)
@@ -675,6 +701,7 @@ impl ControlRpcDispatcher {
                 let room_id_for_mux = summary.room_id.clone();
                 state.active_room = Some(summary.clone());
                 mux_effect = MuxPostEffect::Started {
+                    seq: next_mux_seq(state),
                     room_id: room_id_for_mux,
                     signals: self.derive_signals(state),
                 };
@@ -689,7 +716,10 @@ impl ControlRpcDispatcher {
                     admitted_at_unix_ms: current_unix_ms(),
                 };
                 state.peers.insert(peer_id, entry.clone());
-                mux_effect = MuxPostEffect::Sync(self.derive_signals(state));
+                mux_effect = MuxPostEffect::Sync {
+                    seq: next_mux_seq(state),
+                    signals: self.derive_signals(state),
+                };
                 json!({
                     "status": "admitted",
                     "peer": entry,
@@ -703,7 +733,10 @@ impl ControlRpcDispatcher {
                     shared_at_unix_ms: current_unix_ms(),
                 };
                 state.shared_terminals.insert(pane_id, entry.clone());
-                mux_effect = MuxPostEffect::Sync(self.derive_signals(state));
+                mux_effect = MuxPostEffect::Sync {
+                    seq: next_mux_seq(state),
+                    signals: self.derive_signals(state),
+                };
                 json!({
                     "status": "shared",
                     "terminal": entry,
@@ -722,7 +755,9 @@ impl ControlRpcDispatcher {
                 state.active_call_permit = None;
                 state.peers.clear();
                 state.shared_terminals.clear();
-                mux_effect = MuxPostEffect::Stopped;
+                mux_effect = MuxPostEffect::Stopped {
+                    seq: next_mux_seq(state),
+                };
                 json!({
                     "status": "stopped",
                     "was_active": was_active,
@@ -731,7 +766,10 @@ impl ControlRpcDispatcher {
             }
             ParsedAction::KickPeer { peer_id } => {
                 let removed = state.peers.remove(&peer_id).is_some();
-                mux_effect = MuxPostEffect::Sync(self.derive_signals(state));
+                mux_effect = MuxPostEffect::Sync {
+                    seq: next_mux_seq(state),
+                    signals: self.derive_signals(state),
+                };
                 json!({
                     "status": "kicked",
                     "peer_id": peer_id,
@@ -740,7 +778,10 @@ impl ControlRpcDispatcher {
             }
             ParsedAction::RevokeTerminalShare { pane_id } => {
                 let removed = state.shared_terminals.remove(&pane_id).is_some();
-                mux_effect = MuxPostEffect::Sync(self.derive_signals(state));
+                mux_effect = MuxPostEffect::Sync {
+                    seq: next_mux_seq(state),
+                    signals: self.derive_signals(state),
+                };
                 json!({
                     "status": "revoked",
                     "pane_id": pane_id,
@@ -757,14 +798,25 @@ impl ControlRpcDispatcher {
     }
 }
 
+fn next_mux_seq(state: &mut ControlRpcState) -> u64 {
+    state.mux_seq = state.mux_seq.saturating_add(1);
+    state.mux_seq
+}
+
 enum MuxPostEffect {
     None,
     Started {
+        seq: u64,
         room_id: String,
         signals: RoomMuxSignals,
     },
-    Sync(RoomMuxSignals),
-    Stopped,
+    Sync {
+        seq: u64,
+        signals: RoomMuxSignals,
+    },
+    Stopped {
+        seq: u64,
+    },
 }
 
 enum ParsedAction {

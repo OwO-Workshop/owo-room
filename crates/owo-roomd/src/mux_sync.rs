@@ -12,7 +12,7 @@
 //! - Releases registered sessions cleanly on room stop and on `SIGTERM` daemon shutdown.
 
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
@@ -26,6 +26,7 @@ use owo_room_core::REQUIRE_VISIBLE_REC_INDICATOR;
 use serde_json::{Map, Value, json};
 
 use crate::room_state::{MuxStatusUpdate, RoomMuxSignals, derive_mux_update};
+use crate::speak_watcher::read_bounded_ndjson_line;
 
 /// Canonical `OwO Mux` `owo ui` surface identifier for `OwO Room`.
 pub const MUX_SURFACE_ROOM: &str = "room";
@@ -43,8 +44,8 @@ pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
 /// Maximum byte length accepted for a single `mux/control.sock` JSON-RPC response line (`64 KiB`).
 const MAX_MUX_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Default bounded I/O timeout for one-shot `mux/control.sock` RPCs so room ops never stall.
-pub const DEFAULT_MUX_IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded local `AF_UNIX` I/O timeout so a wedged `OwO Mux` socket never stalls kill-switches.
+pub const DEFAULT_MUX_IO_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Resolves the `OwO Mux` control socket path (`OWO_ROOM_MUX_SOCKET` override, else
 /// `~/Library/Application Support/owo/mux/control.sock`).
@@ -83,21 +84,12 @@ impl MuxSyncConfig {
             io_timeout: DEFAULT_MUX_IO_TIMEOUT,
         }
     }
-
-    /// Creates a disabled [`MuxSyncConfig`] (all sync operations are silent no-ops).
-    #[must_use]
-    pub fn disabled() -> Self {
-        Self::new(None)
-    }
 }
 
 /// Sanitizes a room title for `register_external_app_session` (strips control chars, guarantees non-empty).
 #[must_use]
 pub fn format_room_session_title(room_id: &str) -> String {
-    let clean: String = room_id
-        .chars()
-        .filter(|ch| !ch.is_control())
-        .collect::<String>();
+    let clean: String = room_id.chars().filter(|ch| !ch.is_control()).collect();
     let trimmed = clean.trim();
     if trimmed.is_empty() {
         "OwO Room".to_owned()
@@ -106,24 +98,32 @@ pub fn format_room_session_title(room_id: &str) -> String {
     }
 }
 
+fn ctl_call_request(id: i64, name: &str, arguments: Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "ctl/call",
+        "params": {
+            "name": name,
+            "arguments": arguments,
+        }
+    })
+}
+
 /// Builds a JSON-RPC 2.0 `ctl/call` request for `register_external_app_session`.
 ///
 /// Strictly emits `{ "title": ..., "surface": "room" }` and omits `pid`, `bundle_id`, and
 /// `app_name` per `owo-mux` `ExternalAppTarget` mutual-exclusion rules.
 #[must_use]
 pub fn build_register_request(id: i64, title: &str) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "ctl/call",
-        "params": {
-            "name": "register_external_app_session",
-            "arguments": {
-                "title": title,
-                "surface": MUX_SURFACE_ROOM,
-            }
-        }
-    })
+    ctl_call_request(
+        id,
+        "register_external_app_session",
+        json!({
+            "title": title,
+            "surface": MUX_SURFACE_ROOM,
+        }),
+    )
 }
 
 /// Builds a JSON-RPC 2.0 `ctl/call` request for `set_session_status`.
@@ -154,40 +154,23 @@ pub fn build_set_status_request(
             Value::String(update.indicator.as_str().to_owned()),
         );
     }
-
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "ctl/call",
-        "params": {
-            "name": "set_session_status",
-            "arguments": Value::Object(args),
-        }
-    })
+    ctl_call_request(id, "set_session_status", Value::Object(args))
 }
 
 /// Builds a JSON-RPC 2.0 `ctl/call` request for `release_external_app_session`.
 #[must_use]
 pub fn build_release_request(id: i64, session_id: &Value) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "method": "ctl/call",
-        "params": {
-            "name": "release_external_app_session",
-            "arguments": {
-                "session_id": session_id,
-            }
-        }
-    })
+    ctl_call_request(
+        id,
+        "release_external_app_session",
+        json!({ "session_id": session_id }),
+    )
 }
 
 #[derive(Debug)]
 enum MuxRpcError {
-    Unavailable,
-    SecurityViolation,
-    JsonRpc { code: i64 },
-    Protocol,
+    InvalidParams,
+    Failed,
 }
 
 #[derive(Debug)]
@@ -195,6 +178,7 @@ struct MuxSessionState {
     session_id: Option<Value>,
     indicator_supported: bool,
     last_sent: Option<MuxStatusUpdate>,
+    last_seq: u64,
 }
 
 impl Default for MuxSessionState {
@@ -203,6 +187,7 @@ impl Default for MuxSessionState {
             session_id: None,
             indicator_supported: true,
             last_sent: None,
+            last_seq: 0,
         }
     }
 }
@@ -237,22 +222,26 @@ impl MuxSyncHandle {
     /// Creates a disabled [`MuxSyncHandle`] whose methods are always silent no-ops.
     #[must_use]
     pub fn disabled() -> Self {
-        Self::new(MuxSyncConfig::disabled())
+        Self::new(MuxSyncConfig::new(None))
+    }
+
+    /// Returns `true` when this handle is configured with a target `OwO Mux` control socket path.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.inner.config.mux_socket_path.is_some()
     }
 
     /// Returns `true` when an `OwO Mux` external app session is currently registered.
     #[must_use]
     pub fn is_registered(&self) -> bool {
-        let guard = self.lock_state();
-        guard.session_id.is_some()
+        self.lock_state().session_id.is_some()
     }
 
     /// Returns `true` when `set_session_status` has downgraded to subtitle-only updates
     /// for the current session after receiving `InvalidParams` for `"indicator"`.
     #[must_use]
     pub fn is_indicator_downgraded(&self) -> bool {
-        let guard = self.lock_state();
-        !guard.indicator_supported
+        !self.lock_state().indicator_supported
     }
 
     /// Registers a room session with `OwO Mux` on room start and pushes its initial derived status.
@@ -260,36 +249,43 @@ impl MuxSyncHandle {
     /// If a previous session was still registered, releases it first. Silent no-op if `OwO Mux`
     /// is absent or unreachable.
     pub fn on_room_started(&self, room_id: &str, initial_signals: RoomMuxSignals) {
+        self.on_room_started_inner(None, room_id, initial_signals);
+    }
+
+    /// Sequenced variant of [`Self::on_room_started`] ignoring stale out-of-order transitions.
+    pub(crate) fn on_room_started_at(
+        &self,
+        seq: u64,
+        room_id: &str,
+        initial_signals: RoomMuxSignals,
+    ) {
+        self.on_room_started_inner(Some(seq), room_id, initial_signals);
+    }
+
+    fn on_room_started_inner(
+        &self,
+        seq: Option<u64>,
+        room_id: &str,
+        initial_signals: RoomMuxSignals,
+    ) {
         let Some(socket_path) = self.inner.config.mux_socket_path.as_deref() else {
             return;
         };
         let mut guard = self.lock_state();
+        if let Some(s) = seq {
+            if s < guard.last_seq {
+                return;
+            }
+            guard.last_seq = s;
+        }
 
         // Clean up any stale prior session before registering the new room.
-        if let Some(prev_id) = guard.session_id.take() {
-            let release_id = self.next_rpc_id();
-            let req = build_release_request(release_id, &prev_id);
-            let _ = send_mux_rpc(
-                socket_path,
-                &self.inner.config.peer_policy,
-                self.inner.config.io_timeout,
-                release_id,
-                &req,
-            );
-            guard.last_sent = None;
-            guard.indicator_supported = true;
-        }
+        self.release_locked(socket_path, &mut guard);
 
         let title = format_room_session_title(room_id);
         let reg_id = self.next_rpc_id();
         let reg_req = build_register_request(reg_id, &title);
-        let Ok(result) = send_mux_rpc(
-            socket_path,
-            &self.inner.config.peer_policy,
-            self.inner.config.io_timeout,
-            reg_id,
-            &reg_req,
-        ) else {
+        let Ok(result) = self.send_rpc(socket_path, reg_id, &reg_req) else {
             return;
         };
 
@@ -311,10 +307,25 @@ impl MuxSyncHandle {
     /// Deduplicates unchanged updates, downgrades to subtitle-only on `-32602` (`InvalidParams`),
     /// and silently no-ops if no session is registered or `OwO Mux` is unreachable.
     pub fn sync_state(&self, signals: RoomMuxSignals) {
+        self.sync_state_inner(None, signals);
+    }
+
+    /// Sequenced variant of [`Self::sync_state`] ignoring stale out-of-order transitions.
+    pub(crate) fn sync_state_at(&self, seq: u64, signals: RoomMuxSignals) {
+        self.sync_state_inner(Some(seq), signals);
+    }
+
+    fn sync_state_inner(&self, seq: Option<u64>, signals: RoomMuxSignals) {
         let Some(socket_path) = self.inner.config.mux_socket_path.as_deref() else {
             return;
         };
         let mut guard = self.lock_state();
+        if let Some(s) = seq {
+            if s < guard.last_seq {
+                return;
+            }
+            guard.last_seq = s;
+        }
         if guard.session_id.is_none() {
             return;
         }
@@ -329,10 +340,29 @@ impl MuxSyncHandle {
     ///
     /// Idempotent silent no-op if no session is registered or `OwO Mux` is absent.
     pub fn on_room_stopped(&self) {
+        self.on_room_stopped_inner(None);
+    }
+
+    /// Sequenced variant of [`Self::on_room_stopped`] ignoring stale out-of-order transitions.
+    pub(crate) fn on_room_stopped_at(&self, seq: u64) {
+        self.on_room_stopped_inner(Some(seq));
+    }
+
+    fn on_room_stopped_inner(&self, seq: Option<u64>) {
         let Some(socket_path) = self.inner.config.mux_socket_path.as_deref() else {
             return;
         };
         let mut guard = self.lock_state();
+        if let Some(s) = seq {
+            if s < guard.last_seq {
+                return;
+            }
+            guard.last_seq = s;
+        }
+        self.release_locked(socket_path, &mut guard);
+    }
+
+    fn release_locked(&self, socket_path: &Path, guard: &mut MuxSessionState) {
         let Some(session_id) = guard.session_id.take() else {
             return;
         };
@@ -341,18 +371,7 @@ impl MuxSyncHandle {
 
         let req_id = self.next_rpc_id();
         let req = build_release_request(req_id, &session_id);
-        let _ = send_mux_rpc(
-            socket_path,
-            &self.inner.config.peer_policy,
-            self.inner.config.io_timeout,
-            req_id,
-            &req,
-        );
-    }
-
-    /// Releases any active `OwO Mux` session during daemon shutdown (`SIGTERM` / `SIGINT` / drain).
-    pub fn shutdown(&self) {
-        self.on_room_stopped();
+        let _ = self.send_rpc(socket_path, req_id, &req);
     }
 
     fn push_status_locked(
@@ -368,45 +387,49 @@ impl MuxSyncHandle {
         let req_id = self.next_rpc_id();
         let req = build_set_status_request(req_id, &session_id, update, include_indicator);
 
-        match send_mux_rpc(
-            socket_path,
-            &self.inner.config.peer_policy,
-            self.inner.config.io_timeout,
-            req_id,
-            &req,
-        ) {
+        match self.send_rpc(socket_path, req_id, &req) {
             Ok(_) => {
                 guard.last_sent = Some(update);
             }
-            Err(MuxRpcError::JsonRpc {
-                code: JSONRPC_INVALID_PARAMS,
-            }) if include_indicator => {
-                // Older OwO Mux without `indicator`: remember downgrade for this session
-                // and immediately retry with subtitle-only arguments.
-                guard.indicator_supported = false;
+            Err(MuxRpcError::InvalidParams) if include_indicator => {
+                // Older OwO Mux without `indicator`: retry subtitle-only immediately and latch
+                // the session downgrade only once the fallback retry succeeds.
                 let retry_id = self.next_rpc_id();
                 let retry_req = build_set_status_request(retry_id, &session_id, update, false);
-                if send_mux_rpc(
-                    socket_path,
-                    &self.inner.config.peer_policy,
-                    self.inner.config.io_timeout,
-                    retry_id,
-                    &retry_req,
-                )
-                .is_ok()
-                {
+                if self.send_rpc(socket_path, retry_id, &retry_req).is_ok() {
+                    guard.indicator_supported = false;
                     guard.last_sent = Some(update);
                 }
             }
-            Err(
-                MuxRpcError::Unavailable
-                | MuxRpcError::SecurityViolation
-                | MuxRpcError::JsonRpc { .. }
-                | MuxRpcError::Protocol,
-            ) => {
+            Err(MuxRpcError::InvalidParams | MuxRpcError::Failed) => {
                 // Silent no-op: never fail or spam errors when Mux is absent/unreachable.
             }
         }
+    }
+
+    fn send_rpc(
+        &self,
+        socket_path: &Path,
+        expected_id: i64,
+        request: &Value,
+    ) -> Result<Value, MuxRpcError> {
+        let mut stream = connect_verified_mux_socket(
+            socket_path,
+            &self.inner.config.peer_policy,
+            self.inner.config.io_timeout,
+        )?;
+        let mut wire = serde_json::to_vec(request).map_err(|_| MuxRpcError::Failed)?;
+        wire.push(b'\n');
+        stream
+            .write_all(&wire)
+            .and_then(|()| stream.flush())
+            .map_err(|_| MuxRpcError::Failed)?;
+
+        let line = read_bounded_ndjson_line(&mut stream, MAX_MUX_RESPONSE_BYTES)
+            .map_err(|_| MuxRpcError::Failed)?
+            .ok_or(MuxRpcError::Failed)?;
+
+        parse_jsonrpc_response(&line, expected_id)
     }
 
     fn next_rpc_id(&self) -> i64 {
@@ -430,45 +453,30 @@ fn extract_session_id(result: &Value) -> Option<Value> {
     }
 }
 
-fn send_mux_rpc(
-    socket_path: &Path,
-    peer_policy: &PeerAuthPolicy,
-    timeout: Duration,
-    expected_id: i64,
-    request: &Value,
-) -> Result<Value, MuxRpcError> {
-    let mut stream = connect_verified_mux_socket(socket_path, peer_policy, timeout)?;
-    let mut wire = serde_json::to_vec(request).map_err(|_| MuxRpcError::Protocol)?;
-    wire.push(b'\n');
-    stream
-        .write_all(&wire)
-        .and_then(|()| stream.flush())
-        .map_err(|_| MuxRpcError::Unavailable)?;
-
-    let line = read_bounded_line(&mut stream, MAX_MUX_RESPONSE_BYTES)
-        .map_err(|_| MuxRpcError::Unavailable)?
-        .ok_or(MuxRpcError::Protocol)?;
-
-    parse_jsonrpc_response(&line, expected_id)
-}
-
 fn parse_jsonrpc_response(line: &str, expected_id: i64) -> Result<Value, MuxRpcError> {
-    let parsed: Value = serde_json::from_str(line.trim()).map_err(|_| MuxRpcError::Protocol)?;
-    let obj = parsed.as_object().ok_or(MuxRpcError::Protocol)?;
+    let parsed: Value = serde_json::from_str(line.trim()).map_err(|_| MuxRpcError::Failed)?;
+    let obj = parsed.as_object().ok_or(MuxRpcError::Failed)?;
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
-        return Err(MuxRpcError::Protocol);
+        return Err(MuxRpcError::Failed);
     }
     if obj.get("id").and_then(Value::as_i64) != Some(expected_id) {
-        return Err(MuxRpcError::Protocol);
+        return Err(MuxRpcError::Failed);
     }
-    if let Some(err_obj) = obj.get("error").and_then(Value::as_object) {
-        let code = err_obj
-            .get("code")
+    if let Some(err_val) = obj.get("error")
+        && !err_val.is_null()
+    {
+        let code = err_val
+            .as_object()
+            .and_then(|e| e.get("code"))
             .and_then(Value::as_i64)
-            .ok_or(MuxRpcError::Protocol)?;
-        return Err(MuxRpcError::JsonRpc { code });
+            .ok_or(MuxRpcError::Failed)?;
+        return if code == JSONRPC_INVALID_PARAMS {
+            Err(MuxRpcError::InvalidParams)
+        } else {
+            Err(MuxRpcError::Failed)
+        };
     }
-    obj.get("result").cloned().ok_or(MuxRpcError::Protocol)
+    obj.get("result").cloned().ok_or(MuxRpcError::Failed)
 }
 
 fn connect_verified_mux_socket(
@@ -476,47 +484,25 @@ fn connect_verified_mux_socket(
     peer_policy: &PeerAuthPolicy,
     timeout: Duration,
 ) -> Result<UnixStream, MuxRpcError> {
-    let meta = fs::symlink_metadata(socket_path).map_err(|_| MuxRpcError::Unavailable)?;
-    if meta.file_type().is_symlink() {
-        return Err(MuxRpcError::SecurityViolation);
-    }
-    if !meta.file_type().is_socket() {
-        return Err(MuxRpcError::SecurityViolation);
+    let meta = fs::symlink_metadata(socket_path).map_err(|_| MuxRpcError::Failed)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+        return Err(MuxRpcError::Failed);
     }
     let mode = meta.permissions().mode() & 0o777;
     if mode & 0o077 != 0 {
-        return Err(MuxRpcError::SecurityViolation);
+        return Err(MuxRpcError::Failed);
     }
 
-    let stream = UnixStream::connect(socket_path).map_err(|_| MuxRpcError::Unavailable)?;
-    set_nosigpipe(stream.as_raw_fd()).map_err(|_| MuxRpcError::Protocol)?;
+    let stream = UnixStream::connect(socket_path).map_err(|_| MuxRpcError::Failed)?;
+    set_nosigpipe(stream.as_raw_fd()).map_err(|_| MuxRpcError::Failed)?;
     stream
         .set_read_timeout(Some(timeout))
-        .map_err(|_| MuxRpcError::Protocol)?;
+        .map_err(|_| MuxRpcError::Failed)?;
     stream
         .set_write_timeout(Some(timeout))
-        .map_err(|_| MuxRpcError::Protocol)?;
-    verify_peer_with_policy(stream.as_raw_fd(), peer_policy)
-        .map_err(|_| MuxRpcError::SecurityViolation)?;
+        .map_err(|_| MuxRpcError::Failed)?;
+    verify_peer_with_policy(stream.as_raw_fd(), peer_policy).map_err(|_| MuxRpcError::Failed)?;
     Ok(stream)
-}
-
-fn read_bounded_line<R: Read>(reader: &mut R, max_bytes: usize) -> io::Result<Option<String>> {
-    let mut buf_reader = BufReader::new(reader.take((max_bytes as u64).saturating_add(1)));
-    let mut raw = Vec::new();
-    let n = buf_reader.read_until(b'\n', &mut raw)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if raw.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "mux/control.sock response exceeded maximum frame size",
-        ));
-    }
-    let line = String::from_utf8(raw)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF-8 mux response"))?;
-    Ok(Some(line))
 }
 
 #[cfg(test)]
@@ -584,6 +570,15 @@ mod tests {
         );
         assert!(!args_without.contains_key("indicator"));
         Ok(())
+    }
+
+    #[test]
+    fn parse_jsonrpc_response_rejects_malformed_non_object_error_field() {
+        let bad = r#"{"jsonrpc":"2.0","id":1,"error":"boom","result":{"ok":true}}"#;
+        assert!(matches!(
+            parse_jsonrpc_response(bad, 1),
+            Err(MuxRpcError::Failed)
+        ));
     }
 
     #[test]

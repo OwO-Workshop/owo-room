@@ -1085,7 +1085,7 @@ fn wait_dormant_vnode(
     }
 }
 
-fn read_bounded_ndjson_line(
+pub(crate) fn read_bounded_ndjson_line(
     stream: &mut UnixStream,
     max_bytes: usize,
 ) -> io::Result<Option<String>> {

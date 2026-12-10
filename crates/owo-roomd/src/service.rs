@@ -400,16 +400,13 @@ pub fn run_daemon_with_mux(
         peer_policy: cfg.peer_policy.clone(),
     };
     let dispatcher = match speak_watcher.as_ref() {
-        Some(watcher) => base_dispatcher
-            .with_speak_state(watcher.handle())
-            .with_speak_bridge(speak_bridge)
-            .with_mux_sync(mux_sync.clone()),
-        None => base_dispatcher
-            .with_speak_bridge(speak_bridge)
-            .with_mux_sync(mux_sync.clone()),
-    };
+        Some(watcher) => base_dispatcher.with_speak_state(watcher.handle()),
+        None => base_dispatcher,
+    }
+    .with_speak_bridge(speak_bridge)
+    .with_mux_sync(mux_sync.clone());
 
-    let mux_speak_bridge_handle = if cfg.mux_socket_path.is_some()
+    let mux_speak_bridge_handle = if mux_sync.is_enabled()
         && let Some(watcher) = speak_watcher.as_ref()
     {
         let rx = watcher.subscribe();
@@ -567,7 +564,7 @@ pub fn run_daemon_with_mux(
     }
 
     // Release any active OwO Mux session before exiting on SIGTERM / SIGINT / update.drain.
-    mux_sync.shutdown();
+    mux_sync.on_room_stopped();
 
     // `listener` drops here, unlinking owned `control.sock` and releasing `flock`.
     drop(listener);
