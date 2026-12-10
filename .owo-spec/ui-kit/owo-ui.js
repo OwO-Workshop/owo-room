@@ -40,8 +40,32 @@
 
   const LIGHT_PRESETS = Object.freeze(new Set(['slate_light', 'monochrome_light']));
   const TOKEN_RE = /^[0-9a-f]{32,128}$/i;
+  const PRODUCT_SLUGS = Object.freeze(
+    new Set([
+      'owo-line',
+      'owo-mux',
+      'owo-control',
+      'owo-speak',
+      'owo-terminal',
+      'owo-pad',
+      'owo-studio',
+      'owo-macros',
+      'owo-maker',
+      'owo-print',
+      'owo-engine',
+      'owo-pixel',
+      'owo-room',
+      'owo-harness',
+      'owo-monitor',
+    ])
+  );
+  const CANONICAL_STATES = Object.freeze(
+    new Set(['idle', 'thinking', 'working', 'happy', 'alert', 'sleeping'])
+  );
+  const MAX_TOASTS = 4;
 
   let runtimeToken = null;
+  let approvalIdSeq = 0;
 
   function normalizeTheme(raw) {
     if (typeof raw !== 'string') {
@@ -77,6 +101,97 @@
       }
     }
     return id;
+  }
+
+  function getTheme() {
+    if (typeof document !== 'undefined' && document.documentElement && document.documentElement.dataset) {
+      return normalizeTheme(document.documentElement.dataset.owoTheme);
+    }
+    return 'owo_brass';
+  }
+
+  function validateIconBase(rawBase) {
+    const base = rawBase === undefined ? './assets/product-icons/svg' : rawBase;
+    if (typeof base !== 'string') {
+      throw new Error('OwOUI.mountProductBadge: iconBase must be a relative or same-origin path');
+    }
+    const raw = base.trim();
+    if (raw === '/') {
+      return '';
+    }
+    const trimmed = raw.replace(/\/+$/, '');
+    if (
+      trimmed.length === 0 ||
+      trimmed.startsWith('//') ||
+      /^[a-z][a-z0-9+.-]*:/i.test(trimmed) ||
+      trimmed.includes('..') ||
+      /[\\?#\r\n\0]/.test(trimmed)
+    ) {
+      throw new Error('OwOUI.mountProductBadge: invalid iconBase (external URL, scheme, or traversal disallowed)');
+    }
+    return trimmed;
+  }
+
+  function mountProductBadge(config) {
+    if (typeof document === 'undefined' || !document.body) {
+      return null;
+    }
+    const cfg = config && typeof config === 'object' ? config : {};
+    if (typeof cfg.slug !== 'string' || !PRODUCT_SLUGS.has(cfg.slug)) {
+      throw new Error(`OwOUI.mountProductBadge: invalid product slug ${JSON.stringify(cfg.slug)}`);
+    }
+    if (typeof cfg.name !== 'string' || cfg.name.trim().length === 0 || cfg.name.trim().toLowerCase() === 'owo') {
+      throw new Error('OwOUI.mountProductBadge: product name must not be empty or bare "OwO"');
+    }
+    const safeBase = validateIconBase(cfg.iconBase);
+    const target =
+      cfg.container instanceof Element
+        ? cfg.container
+        : document.querySelector('.owo-topbar-actions');
+    if (!target) {
+      throw new Error('OwOUI.mountProductBadge: no target container found (expected .owo-topbar-actions)');
+    }
+
+    const badge = document.createElement('div');
+    badge.className = 'owo-product-badge';
+
+    const icon = document.createElement('img');
+    icon.className = 'owo-product-badge-icon';
+    icon.setAttribute('src', `${safeBase}/${cfg.slug}.svg`);
+    icon.setAttribute('alt', '');
+    icon.setAttribute('decoding', 'async');
+    icon.setAttribute('width', '24');
+    icon.setAttribute('height', '24');
+    badge.appendChild(icon);
+
+    const title = document.createElement('span');
+    title.className = 'owo-product-badge-title';
+    title.textContent = cfg.name.trim();
+    badge.appendChild(title);
+
+    if (typeof cfg.meta === 'string' && cfg.meta.trim().length > 0) {
+      const meta = document.createElement('span');
+      meta.className = 'owo-product-badge-meta';
+      meta.textContent = cfg.meta.trim();
+      badge.appendChild(meta);
+    }
+
+    const dot = document.createElement('span');
+    dot.className = 'owo-product-badge-dot';
+    dot.setAttribute('aria-hidden', 'true');
+    badge.appendChild(dot);
+
+    function setState(nextState) {
+      if (typeof nextState === 'string' && CANONICAL_STATES.has(nextState)) {
+        badge.setAttribute('data-owo-state', nextState);
+      } else {
+        badge.removeAttribute('data-owo-state');
+      }
+    }
+
+    setState(cfg.state);
+    target.appendChild(badge);
+    return { element: badge, setState };
   }
 
   function transport() {
@@ -122,7 +237,7 @@
     if (typeof endpoint !== 'string' || !endpoint.startsWith('/') || endpoint.startsWith('//')) {
       throw new Error('OwOUI.call: endpoint must be a same-origin path starting with "/"');
     }
-    if (endpoint.includes('..') || /[\r\n\0]/.test(endpoint)) {
+    if (endpoint.includes('..') || /[\\\r\n\0]/.test(endpoint)) {
       throw new Error('OwOUI.call: endpoint contains disallowed traversal or control characters');
     }
     return endpoint;
@@ -208,7 +323,7 @@
       return null;
     }
     const safeKind = kind === 'warn' || kind === 'error' ? kind : 'ok';
-    const ttl = typeof durationMs === 'number' && durationMs > 0 ? durationMs : 3200;
+    const ttl = Number.isFinite(durationMs) && durationMs > 0 ? durationMs : 3200;
 
     const item = document.createElement('div');
     item.className = `owo-toast owo-toast--${safeKind}`;
@@ -216,6 +331,9 @@
     item.textContent = String(message);
 
     const region = ensureToastRegion();
+    while (region.children.length >= MAX_TOASTS && region.firstElementChild) {
+      region.firstElementChild.remove();
+    }
     region.appendChild(item);
 
     const timer = setTimeout(() => {
@@ -234,19 +352,27 @@
     }
     const cfg = config && typeof config === 'object' ? config : {};
     const container = cfg.container instanceof Element ? cfg.container : document.body;
+    const isModal = Boolean(cfg.modal);
+    const previousFocus = document.activeElement;
 
     return new Promise((resolve) => {
       let settled = false;
       const card = document.createElement('section');
       card.className = cfg.danger ? 'owo-approval owo-approval--danger' : 'owo-approval';
       card.setAttribute('role', 'dialog');
-      card.setAttribute('aria-modal', 'false');
+      card.setAttribute('aria-modal', isModal ? 'true' : 'false');
 
       const header = document.createElement('div');
       header.className = 'owo-approval-header';
 
       const heading = document.createElement('h3');
-      heading.textContent = typeof cfg.title === 'string' ? cfg.title : 'Confirm trust-boundary action';
+      const headingId = `owo-approval-title-${++approvalIdSeq}`;
+      heading.setAttribute('id', headingId);
+      heading.textContent =
+        typeof cfg.title === 'string' && cfg.title.trim().length > 0
+          ? cfg.title
+          : 'Confirm trust-boundary action';
+      card.setAttribute('aria-labelledby', headingId);
       header.appendChild(heading);
 
       if (typeof cfg.badge === 'string' && cfg.badge.length > 0) {
@@ -297,12 +423,26 @@
       const denyBtn = document.createElement('button');
       denyBtn.type = 'button';
       denyBtn.className = 'owo-btn';
-      denyBtn.textContent = typeof cfg.denyLabel === 'string' ? cfg.denyLabel : 'Deny';
+      denyBtn.textContent =
+        typeof cfg.denyLabel === 'string' && cfg.denyLabel.trim().length > 0
+          ? cfg.denyLabel
+          : 'Deny';
 
       const approveBtn = document.createElement('button');
       approveBtn.type = 'button';
       approveBtn.className = cfg.danger ? 'owo-btn owo-btn-danger' : 'owo-btn owo-btn-primary';
-      approveBtn.textContent = typeof cfg.approveLabel === 'string' ? cfg.approveLabel : 'Approve';
+      approveBtn.textContent =
+        typeof cfg.approveLabel === 'string' && cfg.approveLabel.trim().length > 0
+          ? cfg.approveLabel
+          : 'Approve';
+
+      let mountNode = card;
+      if (isModal) {
+        const backdrop = document.createElement('div');
+        backdrop.className = 'owo-modal-backdrop';
+        backdrop.appendChild(card);
+        mountNode = backdrop;
+      }
 
       function finish(approved) {
         if (settled) {
@@ -310,7 +450,10 @@
         }
         settled = true;
         document.removeEventListener('keydown', onKeyDown);
-        card.remove();
+        mountNode.remove();
+        if (previousFocus && typeof previousFocus.focus === 'function') {
+          previousFocus.focus();
+        }
         resolve(approved);
       }
 
@@ -327,7 +470,7 @@
       actions.appendChild(denyBtn);
       actions.appendChild(approveBtn);
       card.appendChild(actions);
-      container.appendChild(card);
+      container.appendChild(mountNode);
       denyBtn.focus();
     });
   }
@@ -336,6 +479,8 @@
     PRESETS,
     normalizeTheme,
     applyTheme,
+    getTheme,
+    mountProductBadge,
     transport,
     setToken,
     getToken,
