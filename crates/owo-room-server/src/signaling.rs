@@ -29,6 +29,7 @@ use owo_room_core::peer::{
     check_admitted_capacity, check_lobby_capacity, validate_peer_transition,
 };
 use owo_room_core::token::{CapabilityToken, REDACTED, RoomId};
+pub use owo_room_core::turn::IceServer;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
@@ -79,36 +80,6 @@ pub enum SignalingError {
     /// Internal hub lock was poisoned.
     #[error("signaling hub state lock poisoned")]
     LockPoisoned,
-}
-
-/// WebRTC ICE server entry delivered to [`PeerState::Admitted`] peers only.
-///
-/// Redacts `credential` in `Debug` and zeroizes it on drop.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IceServer {
-    pub urls: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub username: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub credential: Option<String>,
-}
-
-impl fmt::Debug for IceServer {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("IceServer")
-            .field("urls", &self.urls)
-            .field("username", &self.username)
-            .field("credential", &self.credential.as_ref().map(|_| REDACTED))
-            .finish()
-    }
-}
-
-impl Drop for IceServer {
-    fn drop(&mut self) {
-        if let Some(ref mut cred) = self.credential {
-            cred.zeroize();
-        }
-    }
 }
 
 /// Resolves the `ice_servers` list for admitted peers.
@@ -1302,7 +1273,9 @@ mod tests {
             ice_servers: vec![IceServer {
                 urls: vec!["turns:turn.example.net:5349".to_owned()],
                 username: Some("u".to_owned()),
-                credential: Some("SUPER_SECRET_TURN_CRED".to_owned()),
+                credential: Some(owo_room_core::turn::TurnCredential::new(
+                    "SUPER_SECRET_TURN_CRED".to_owned(),
+                )),
             }],
             peers: Vec::new(),
         };
