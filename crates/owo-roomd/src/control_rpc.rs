@@ -299,6 +299,20 @@ impl ControlRpcDispatcher {
         &self.kill_switch
     }
 
+    /// Tears down any active room session, call permit, peer roster, and Phase 3 terminal
+    /// co-working grants/streams during daemon shutdown (`lifecycle.quit`, `update.drain`, `SIGTERM`).
+    pub fn shutdown_active_sessions(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active_room = None;
+            state.active_call_permit = None;
+            state.peers.clear();
+            state.shared_terminals.clear();
+        }
+        let _ = self
+            .kill_switch
+            .trigger(&self.pty_grants, self.pty_audit.as_deref());
+    }
+
     /// Triggers the global terminal co-working [`KillSwitch`] (wired to `owo ui room`
     /// in-window kill-switch control/shortcut and `OwO Mux.app` workspace keybinding),
     /// revoking all grants, clearing shared terminals, and syncing `OwO Mux` status.

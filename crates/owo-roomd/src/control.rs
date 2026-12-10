@@ -11,11 +11,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use owo_ctl::{
-    AuditToken, CtlError, CtlServerSession, CtlUnixListener, Envelope, ErrorCode, ErrorObject,
-    HANDSHAKE_TIMEOUT_MS, HelloSnapshot, MAX_FRAME_BYTES, MAX_JSON_DEPTH, PeerAuthPolicy,
-    PollInterest, ServerConfig, ThemePreset, VerifiedPeer, check_json_depth, read_frame,
-    set_nosigpipe, validate_audit_token_fields, validate_frame_len, verify_peer_with_policy,
-    wait_ready, write_frame,
+    AuditToken, CAPABILITY_LIFECYCLE, CtlError, CtlServerSession, CtlUnixListener, Envelope,
+    ErrorCode, ErrorObject, HANDSHAKE_TIMEOUT_MS, HelloSnapshot, MAX_FRAME_BYTES, MAX_JSON_DEPTH,
+    PeerAuthPolicy, PollInterest, ServerConfig, ThemePreset, VerifiedPeer, check_json_depth,
+    read_frame, set_nosigpipe, validate_audit_token_fields, validate_frame_len,
+    verify_peer_with_policy, wait_ready, write_frame,
 };
 use owo_room_core::version;
 use serde_json::{Map, Value};
@@ -58,6 +58,10 @@ pub trait ControlHandler: Send + Sync {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Map<String, Value>, ErrorObject>;
+
+    /// Optional hook invoked strictly after a successful response frame has been written and
+    /// flushed to the peer socket (used to enforce ACK-before-exit on `lifecycle.quit`).
+    fn after_response_flushed(&self, _method: &str) {}
 }
 
 /// Hardened `AF_UNIX` listener for `control.sock`, either bound directly (with `0600` mode,
@@ -92,6 +96,13 @@ impl ControlListener {
         // owned exclusively by this process.
         let listener = unsafe { UnixListener::from_raw_fd(raw_fd) };
         Ok(Self::Launchd { listener, policy })
+    }
+
+    /// Wraps an already-bound `launchd`-managed [`UnixListener`] that must never be unlinked
+    /// on drop (`KeepAlive=false` socket-activation preservation).
+    #[must_use]
+    pub fn from_adopted_listener(listener: UnixListener, policy: PeerAuthPolicy) -> Self {
+        Self::Launchd { listener, policy }
     }
 
     /// Probes macOS `launchd` for a pre-bound socket descriptor, returning `Ok(None)` when the
@@ -185,6 +196,7 @@ pub fn control_server_config() -> ServerConfig {
             "command.invoke".to_owned(),
             "health.get".to_owned(),
             "update.lifecycle".to_owned(),
+            CAPABILITY_LIFECYCLE.to_owned(),
         ],
         ..ServerConfig::default()
     }
@@ -329,18 +341,28 @@ pub fn serve_control_connection<H: ControlHandler>(
 
         match frame {
             Envelope::Req { id, method, params } => {
-                let response = if method == "ping" {
-                    Envelope::ResOk {
-                        id,
-                        result: Map::new(),
-                    }
+                let (response, is_ok) = if method == "ping" {
+                    (
+                        Envelope::ResOk {
+                            id,
+                            result: Map::new(),
+                        },
+                        true,
+                    )
                 } else {
                     match handler.handle_request(&peer, &method, params) {
-                        Ok(result) => Envelope::ResOk { id, result },
-                        Err(error) => Envelope::ResErr { id, error },
+                        Ok(result) => (Envelope::ResOk { id, result }, true),
+                        Err(error) => (Envelope::ResErr { id, error }, false),
                     }
                 };
                 write_frame(&mut stream, &response, max_frame_bytes)?;
+                stream.flush()?;
+                if is_ok {
+                    handler.after_response_flushed(&method);
+                    if shutdown.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                }
             }
             Envelope::Ping { ts_ms } => {
                 write_frame(&mut stream, &Envelope::Pong { ts_ms }, max_frame_bytes)?;
@@ -492,7 +514,7 @@ fn serve_service_rpc_v1<H: ControlHandler>(
             }
         };
 
-        let resp = match handler.handle_request(&peer, method, params) {
+        let (resp, is_ok) = match handler.handle_request(&peer, method, params) {
             Ok(result) => {
                 let result_val = if method == "tools/call" {
                     let encoded = serde_json::to_string(&Value::Object(result))
@@ -504,11 +526,14 @@ fn serve_service_rpc_v1<H: ControlHandler>(
                 } else {
                     Value::Object(result)
                 };
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": result_val
-                })
+                (
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": result_val
+                    }),
+                    true,
+                )
             }
             Err(err) => {
                 let code = match err.code {
@@ -517,17 +542,26 @@ fn serve_service_rpc_v1<H: ControlHandler>(
                     ErrorCode::Unauthorized => -32001,
                     _ => -32000,
                 };
-                serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": {
-                        "code": code,
-                        "message": err.message
-                    }
-                })
+                (
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {
+                            "code": code,
+                            "message": err.message
+                        }
+                    }),
+                    false,
+                )
             }
         };
         write_ndjson_line(&mut writer, &resp)?;
+        if is_ok {
+            handler.after_response_flushed(method);
+            if shutdown.load(Ordering::Acquire) {
+                return Ok(());
+            }
+        }
     }
 }
 
