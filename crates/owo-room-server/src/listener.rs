@@ -42,7 +42,11 @@ use crate::rate_limit::{
 use crate::signaling::{IceServer, SignalingHub, resolve_ice_servers, run_signaling_session};
 
 /// Strict Content-Security-Policy for the ephemeral guest WebRTC SPA.
-pub const GUEST_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
+pub const GUEST_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self'; media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; object-src 'none'";
+
+/// Strict Permissions-Policy for the ephemeral guest WebRTC SPA.
+pub const GUEST_PERMISSIONS_POLICY_HEADER: &str =
+    "camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=(), usb=()";
 
 /// Maximum graceful drain window during room teardown before aborting stalled tasks.
 /// Keeps total teardown strictly below the `250ms` SLA.
@@ -52,7 +56,7 @@ const TEARDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(120);
 const KNOCK_REAPER_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Embed)]
-#[folder = "assets/"]
+#[folder = "../../web/call/"]
 struct GuestAssets;
 
 /// Typed fail-closed errors for bind-address validation and listener lifecycle.
@@ -555,6 +559,10 @@ fn apply_security_headers(headers: &mut HeaderMap, no_store: bool) {
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(
+        HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static(GUEST_PERMISSIONS_POLICY_HEADER),
+    );
     if no_store {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
@@ -605,14 +613,18 @@ fn serve_embedded_file(path: &str) -> Response {
 fn mime_for_path(path: &str) -> &'static str {
     if path.ends_with(".html") {
         "text/html; charset=utf-8"
-    } else if path.ends_with(".js") {
+    } else if path.ends_with(".js") || path.ends_with(".mjs") {
         "application/javascript; charset=utf-8"
     } else if path.ends_with(".css") {
         "text/css; charset=utf-8"
+    } else if path.ends_with(".woff2") {
+        "font/woff2"
     } else if path.ends_with(".svg") {
         "image/svg+xml"
     } else if path.ends_with(".json") {
         "application/json; charset=utf-8"
+    } else if path.ends_with(".txt") {
+        "text/plain; charset=utf-8"
     } else {
         "application/octet-stream"
     }

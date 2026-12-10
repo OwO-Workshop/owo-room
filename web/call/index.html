@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en" data-owo-theme="owo_brass">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <meta name="referrer" content="no-referrer">
+  <title>OwO Room</title>
+  <link rel="stylesheet" href="/assets/vendor/tokens.css">
+  <link rel="stylesheet" href="/assets/vendor/themes.css">
+  <link rel="stylesheet" href="/assets/vendor/owo-ui.css">
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body class="room-body">
+  <div id="rec-banner" class="rec-banner is-hidden" role="status" aria-live="assertive" data-recording="false">
+    <span class="rec-dot" aria-hidden="true">●</span>
+    <span class="rec-label">REC · OwO Speak</span>
+    <span class="rec-note">This room is being recorded and transcribed locally by the host.</span>
+  </div>
+
+  <header class="room-topbar">
+    <div class="room-brand">
+      <span class="room-brand-title">OwO Room</span>
+      <span id="room-mode-badge" class="room-badge">Direct P2P</span>
+    </div>
+    <div id="room-peer-count" class="room-peer-count" aria-live="polite">0 / 5 peers</div>
+  </header>
+
+  <main id="owo-room-app" class="room-main">
+    <section id="lobby-view" class="room-view lobby-view" aria-label="Knocking Lobby">
+      <div class="lobby-card">
+        <div class="lobby-preview-wrap">
+          <video id="lobby-preview" class="video-el" autoplay muted playsinline></video>
+          <div id="lobby-preview-fallback" class="video-fallback is-hidden">Camera off</div>
+        </div>
+        <div class="lobby-controls">
+          <h1 class="lobby-title">Join Room</h1>
+          <p id="lobby-subtitle" class="lobby-subtitle">
+            Enter your display name and knock. The host must admit you before audio or video is shared.
+          </p>
+          <form id="knock-form" class="knock-form">
+            <label class="field-label" for="display-name-input">Display name</label>
+            <input
+              id="display-name-input"
+              class="owo-input"
+              type="text"
+              name="display_name"
+              maxlength="48"
+              autocomplete="nickname"
+              placeholder="Your name"
+              required
+            >
+            <div class="device-row">
+              <label class="field-label" for="lobby-audio-select">Microphone</label>
+              <select id="lobby-audio-select" class="owo-select"></select>
+            </div>
+            <div class="device-row">
+              <label class="field-label" for="lobby-video-select">Camera</label>
+              <select id="lobby-video-select" class="owo-select"></select>
+            </div>
+            <p id="lobby-error" class="inline-error is-hidden" role="alert"></p>
+            <p id="lobby-waiting-status" class="waiting-banner is-hidden" role="status" aria-live="polite"></p>
+            <button id="knock-submit-btn" class="owo-btn owo-btn--primary" type="submit">
+              Knock to Join
+            </button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <section id="call-view" class="room-view call-view is-hidden" aria-label="Active Call">
+      <div id="peer-grid" class="peer-grid" data-peer-count="1" data-screen-share="false"></div>
+
+      <footer class="call-controls" aria-label="Call Controls">
+        <div class="controls-group">
+          <button id="btn-toggle-mic" class="owo-btn" type="button" aria-pressed="false">
+            Mute Mic
+          </button>
+          <button id="btn-toggle-cam" class="owo-btn" type="button" aria-pressed="false">
+            Camera Off
+          </button>
+          <button id="btn-toggle-screen" class="owo-btn" type="button" aria-pressed="false">
+            Share Screen
+          </button>
+        </div>
+        <div class="controls-group controls-devices">
+          <select id="call-audio-select" class="owo-select owo-select--inline" aria-label="Microphone"></select>
+          <select id="call-video-select" class="owo-select owo-select--inline" aria-label="Camera"></select>
+        </div>
+        <div class="controls-group">
+          <button id="btn-leave-room" class="owo-btn owo-btn--danger" type="button">
+            Leave Room
+          </button>
+        </div>
+      </footer>
+    </section>
+
+    <section id="status-view" class="room-view status-view is-hidden" aria-label="Room Status" data-status-code="">
+      <div class="status-card">
+        <h1 id="status-title" class="status-title">Session status</h1>
+        <p id="status-detail" class="status-detail"></p>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="/assets/app.js"></script>
+</body>
+</html>

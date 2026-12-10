@@ -18,7 +18,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
-use owo_room_core::REQUIRE_KNOCKING_ROOM;
 use owo_room_core::approval::{
     ACTION_ADMIT_PEER, AdmitApprovalStore, AdmitPeerPayload, ApprovalCard, ApprovalCardState,
     ApprovalError, ApprovalId,
@@ -30,6 +29,7 @@ use owo_room_core::peer::{
 };
 use owo_room_core::token::{CapabilityToken, REDACTED, RoomId};
 pub use owo_room_core::turn::IceServer;
+use owo_room_core::{REQUIRE_KNOCKING_ROOM, REQUIRE_VISIBLE_REC_INDICATOR};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
@@ -258,6 +258,8 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sdp_m_line_index: Option<u16>,
     },
+    /// Mandatory visible `OwO Speak` recording transparency broadcast (`REQUIRE_VISIBLE_REC_INDICATOR`).
+    RecordingState { recording: bool, source: String },
     /// Typed signaling error frame.
     Error { code: String, message: String },
 }
@@ -311,6 +313,11 @@ impl fmt::Debug for ServerMessage {
                 .field("from", from)
                 .field("sdp_mid", sdp_mid)
                 .field("sdp_m_line_index", sdp_m_line_index)
+                .finish(),
+            Self::RecordingState { recording, source } => f
+                .debug_struct("RecordingState")
+                .field("recording", recording)
+                .field("source", source)
                 .finish(),
             Self::Error { code, message } => f
                 .debug_struct("Error")
@@ -414,6 +421,7 @@ struct HubState {
     admitted: HashMap<PeerId, AdmittedEntry>,
     kicked_peers: HashSet<PeerId>,
     revoked_session_digests: HashSet<[u8; 32]>,
+    recording: bool,
 }
 
 /// Thread-safe knocking-room lobby, Pillar 5 approval gate, and 2–5 peer WebRTC signaling hub.
@@ -453,6 +461,7 @@ impl SignalingHub {
                 admitted: HashMap::new(),
                 kicked_peers: HashSet::new(),
                 revoked_session_digests: HashSet::new(),
+                recording: false,
             }),
         }
     }
@@ -615,6 +624,12 @@ impl SignalingHub {
             ice_servers,
             peers: existing_peers,
         });
+        if st.recording {
+            admitted_entry.sink.send(ServerMessage::RecordingState {
+                recording: true,
+                source: "owo_speak".to_owned(),
+            });
+        }
 
         for other in st.admitted.values() {
             other.sink.send(ServerMessage::PeerJoined {
@@ -747,6 +762,27 @@ impl SignalingHub {
         )
     }
 
+    /// Broadcasts `OwO Speak` recording state to all admitted peers.
+    pub fn set_recording_state(&self, recording: bool) {
+        const { assert!(REQUIRE_VISIBLE_REC_INDICATOR) };
+        let Ok(mut st) = self.state.lock() else {
+            return;
+        };
+        st.recording = recording;
+        for peer in st.admitted.values() {
+            peer.sink.send(ServerMessage::RecordingState {
+                recording,
+                source: "owo_speak".to_owned(),
+            });
+        }
+    }
+
+    /// Returns whether local `OwO Speak` recording is currently active for this room.
+    #[must_use]
+    pub fn is_recording(&self) -> bool {
+        self.state.lock().is_ok_and(|st| st.recording)
+    }
+
     /// Inspects a staged Pillar 5 approval card by ID.
     #[must_use]
     pub fn approval_card(&self, id: ApprovalId) -> Option<ApprovalCard> {
@@ -867,6 +903,12 @@ fn handle_host_join(
         ice_servers,
         peers: existing_peers,
     });
+    if st.recording {
+        sink.send(ServerMessage::RecordingState {
+            recording: true,
+            source: "owo_speak".to_owned(),
+        });
+    }
 
     for other in st.admitted.values() {
         other.sink.send(ServerMessage::PeerJoined {
@@ -1310,5 +1352,82 @@ mod tests {
         assert_eq!(with_turn[0].urls, vec!["turns:turn.example.net:5349"]);
         assert_eq!(with_turn[0].username.as_deref(), Some("room-user"));
         assert!(with_turn[0].credential.is_none());
+    }
+
+    #[test]
+    fn recording_state_broadcasts_to_admitted_and_late_joining_peers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let room_id = RoomId::generate()?;
+        let cap = CapabilityToken::generate()?;
+        let host_tok = HostSeatToken::generate()?;
+        let hub = SignalingHub::new(
+            room_id,
+            cap.clone(),
+            host_tok.clone(),
+            5,
+            resolve_ice_servers(None, &[]),
+            AdmitApprovalStore::new(),
+        );
+        assert!(!hub.is_recording());
+
+        let (host_sink, mut host_rx, _host_close) = PeerSink::channel();
+        let mut host_peer = None;
+        let now = Instant::now();
+        hub.handle_client_message(
+            &mut host_peer,
+            ClientMessage::HostJoin {
+                host_seat_token: host_tok.encode().as_str().to_owned(),
+                display_name: "Host".to_owned(),
+            },
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            None,
+            &host_sink,
+            now,
+        );
+        assert!(matches!(
+            host_rx.try_recv(),
+            Ok(ServerMessage::Admitted { .. })
+        ));
+
+        hub.set_recording_state(true);
+        assert!(hub.is_recording());
+        assert_eq!(
+            host_rx.try_recv().ok(),
+            Some(ServerMessage::RecordingState {
+                recording: true,
+                source: "owo_speak".to_owned(),
+            })
+        );
+
+        // Late-joining guest receives RecordingState immediately upon admission.
+        let (guest_sink, mut guest_rx, _guest_close) = PeerSink::channel();
+        let mut guest_peer = None;
+        hub.handle_client_message(
+            &mut guest_peer,
+            ClientMessage::Knock {
+                capability_token: cap.encode().as_str().to_owned(),
+                display_name: "Guest".to_owned(),
+            },
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            None,
+            &guest_sink,
+            now,
+        );
+        let Ok(ServerMessage::LobbyWaiting { approval_id, .. }) = guest_rx.try_recv() else {
+            return Err("expected LobbyWaiting".into());
+        };
+        let _ = hub.admit_peer(approval_id, now)?;
+        assert!(matches!(
+            guest_rx.try_recv(),
+            Ok(ServerMessage::Admitted { .. })
+        ));
+        assert_eq!(
+            guest_rx.try_recv().ok(),
+            Some(ServerMessage::RecordingState {
+                recording: true,
+                source: "owo_speak".to_owned(),
+            })
+        );
+        Ok(())
     }
 }
