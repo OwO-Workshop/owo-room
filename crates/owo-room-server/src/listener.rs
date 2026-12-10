@@ -10,21 +10,24 @@
 //! - `< 250ms` teardown sending WebSocket Close `1001` to all connected clients.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{ConnectInfo, Path, Request, State, WebSocketUpgrade};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER,
+    CACHE_CONTROL, CONTENT_TYPE, HeaderName, HeaderValue, ORIGIN, RETRY_AFTER, USER_AGENT,
 };
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use owo_room_core::ZERO_IDLE_PORTS;
+use owo_room_core::approval::AdmitApprovalStore;
 use owo_room_core::config::IngressMode;
 use owo_room_core::lifecycle::{ActiveRoomSession, LifecycleError, RoomLifecycle, RoomState};
+use owo_room_core::peer::{HostSeatToken, PeerError};
 use owo_room_core::token::RoomId;
 use rust_embed::Embed;
 use thiserror::Error;
@@ -32,10 +35,11 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::heartbeat::{HeartbeatConfig, run_heartbeat_loop};
+use crate::heartbeat::HeartbeatConfig;
 use crate::rate_limit::{
     ClientIpPolicy, RateLimitConfig, RateLimiter, SocketCap, extract_client_ip, retry_after_secs,
 };
+use crate::signaling::{IceServer, SignalingHub, resolve_ice_servers, run_signaling_session};
 
 /// Strict Content-Security-Policy for the ephemeral guest WebRTC SPA.
 pub const GUEST_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'";
@@ -43,6 +47,9 @@ pub const GUEST_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style
 /// Maximum graceful drain window during room teardown before aborting stalled tasks.
 /// Keeps total teardown strictly below the `250ms` SLA.
 const TEARDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(120);
+
+/// Periodic sweep interval for expiring `120s`-TTL knocking-room Pillar 5 cards.
+const KNOCK_REAPER_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Embed)]
 #[folder = "assets/"]
@@ -54,6 +61,10 @@ pub enum ListenerError {
     /// Lifecycle state-machine error (invalid transition, bad `max_peers`, bad origin).
     #[error(transparent)]
     Lifecycle(#[from] LifecycleError),
+
+    /// Peer/token initialization error (e.g., OS CSPRNG failure generating `HostSeatToken`).
+    #[error(transparent)]
+    Peer(#[from] PeerError),
 
     /// Wildcard bind address (`0.0.0.0` or `::`) is strictly forbidden.
     #[error("refusing to bind wildcard address {addr} (0.0.0.0 and :: are forbidden)")]
@@ -159,6 +170,10 @@ pub struct StartRoomParams {
     pub max_concurrent_sockets: usize,
     /// WebSocket heartbeat and frame-size configuration (defaults to `25s`/`10s`/`64 KiB`).
     pub heartbeat: HeartbeatConfig,
+    /// WebRTC ICE servers delivered to admitted peers (defaults to configurable STUN when `[turn]` is absent).
+    pub ice_servers: Vec<IceServer>,
+    /// Optional standalone `0600` JSON fallback directory for Pillar 5 Micro-Approval Cards.
+    pub approval_fallback_dir: Option<PathBuf>,
 }
 
 impl StartRoomParams {
@@ -177,6 +192,8 @@ impl StartRoomParams {
             rate_limit: RateLimitConfig::default(),
             max_concurrent_sockets: crate::rate_limit::MAX_CONCURRENT_SOCKETS,
             heartbeat: HeartbeatConfig::default(),
+            ice_servers: resolve_ice_servers(None, &[]),
+            approval_fallback_dir: None,
         }
     }
 }
@@ -204,6 +221,7 @@ struct AppState {
     rate_limiter: RateLimiter,
     socket_cap: SocketCap,
     heartbeat: HeartbeatConfig,
+    signaling: Arc<SignalingHub>,
     ws_shutdown_tx: watch::Sender<bool>,
     ws_tasks: Arc<Mutex<JoinSet<()>>>,
 }
@@ -213,8 +231,11 @@ struct RunningServer {
     http_shutdown_tx: Option<oneshot::Sender<()>>,
     ws_shutdown_tx: watch::Sender<bool>,
     server_task: JoinHandle<()>,
+    reaper_task: JoinHandle<()>,
     ws_tasks: Arc<Mutex<JoinSet<()>>>,
     socket_cap: SocketCap,
+    signaling: Arc<SignalingHub>,
+    host_seat_token: HostSeatToken,
 }
 
 impl Drop for RunningServer {
@@ -223,6 +244,7 @@ impl Drop for RunningServer {
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.reaper_task.abort();
         self.server_task.abort();
         if let Ok(mut guard) = self.ws_tasks.lock() {
             guard.abort_all();
@@ -275,6 +297,18 @@ impl RoomServer {
             .map_or(0, |r| r.socket_cap.active_sockets())
     }
 
+    /// Returns the active [`SignalingHub`] handle when a room is running, or `None` when idle.
+    #[must_use]
+    pub fn signaling(&self) -> Option<&Arc<SignalingHub>> {
+        self.running.as_ref().map(|r| &r.signaling)
+    }
+
+    /// Returns the ephemeral [`HostSeatToken`] for direct Host Browser Tab join when active.
+    #[must_use]
+    pub fn host_seat_token(&self) -> Option<&HostSeatToken> {
+        self.running.as_ref().map(|r| &r.host_seat_token)
+    }
+
     /// Transitions `Idle -> Starting -> Active`, binding the ephemeral `TcpListener` only
     /// during start and rolling back to `Idle` if binding fails.
     pub async fn start(&mut self, params: StartRoomParams) -> Result<SocketAddr, ListenerError> {
@@ -285,7 +319,16 @@ impl RoomServer {
             params.expected_origin.clone(),
         )?;
         let active_room_id = session.room_id();
+        let capability_token = session.secrets().capability_token().clone();
+        let max_peers = session.max_peers();
         let expected_origin = session.expected_origin().to_owned();
+        let host_seat_token = match HostSeatToken::generate() {
+            Ok(tok) => tok,
+            Err(err) => {
+                let _ = self.lifecycle.abort_start();
+                return Err(ListenerError::Peer(err));
+            }
+        };
 
         let listener = match TcpListener::bind(bind_addr).await {
             Ok(l) => l,
@@ -316,6 +359,19 @@ impl RoomServer {
         let socket_cap = SocketCap::with_max(params.max_concurrent_sockets);
         let client_ip_policy = client_ip_policy_for_mode(params.ingress_mode);
 
+        let approvals = match params.approval_fallback_dir {
+            Some(dir) => AdmitApprovalStore::with_fallback_dir(dir),
+            None => AdmitApprovalStore::new(),
+        };
+        let signaling = Arc::new(SignalingHub::new(
+            active_room_id,
+            capability_token,
+            host_seat_token.clone(),
+            max_peers,
+            params.ice_servers,
+            approvals,
+        ));
+
         let state = AppState {
             active_room_id,
             expected_origin,
@@ -323,6 +379,7 @@ impl RoomServer {
             rate_limiter: RateLimiter::with_config(params.rate_limit),
             socket_cap: socket_cap.clone(),
             heartbeat: params.heartbeat,
+            signaling: Arc::clone(&signaling),
             ws_shutdown_tx: ws_shutdown_tx.clone(),
             ws_tasks: Arc::clone(&ws_tasks),
         };
@@ -337,14 +394,33 @@ impl RoomServer {
                 .await;
         });
 
+        let reaper_hub = Arc::clone(&signaling);
+        let mut reaper_shutdown = ws_shutdown_tx.subscribe();
+        let reaper_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(KNOCK_REAPER_INTERVAL);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = async { let _ = reaper_shutdown.wait_for(|&stopped| stopped).await; } => break,
+                    _ = ticker.tick() => {
+                        let _ = reaper_hub.expire_pending_knocks(std::time::Instant::now());
+                    }
+                }
+            }
+        });
+
         let _ = self.lifecycle.finish_start()?;
         self.running = Some(RunningServer {
             local_addr,
             http_shutdown_tx: Some(http_shutdown_tx),
             ws_shutdown_tx,
             server_task,
+            reaper_task,
             ws_tasks,
             socket_cap,
+            signaling,
+            host_seat_token,
         });
 
         Ok(local_addr)
@@ -363,6 +439,9 @@ impl RoomServer {
             if let Some(tx) = running.http_shutdown_tx.take() {
                 let _ = tx.send(());
             }
+
+            running.reaper_task.abort();
+            let _ = (&mut running.reaper_task).await;
 
             // 2. Drain active WebSocket tasks and the server task within TEARDOWN_DRAIN_TIMEOUT.
             let mut drained_ws = take_ws_tasks(&running.ws_tasks);
@@ -541,6 +620,7 @@ fn mime_for_path(path: &str) -> &'static str {
 
 async fn ws_upgrade_handler(
     State(state): State<AppState>,
+    ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
     req_permit: axum::Extension<PermitSlot>,
@@ -558,13 +638,27 @@ async fn ws_upgrade_handler(
     let heartbeat_cfg = state.heartbeat;
     let shutdown_rx = state.ws_shutdown_tx.subscribe();
     let ws_tasks = Arc::clone(&state.ws_tasks);
+    let signaling = Arc::clone(&state.signaling);
+    let client_ip = extract_client_ip(peer_addr.ip(), &headers, state.client_ip_policy);
+    let user_agent = headers
+        .get(USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
 
     ws.max_message_size(heartbeat_cfg.max_message_bytes)
         .max_frame_size(heartbeat_cfg.max_message_bytes)
         .on_upgrade(move |socket| async move {
             let task = async move {
                 let _permit = ws_permit;
-                let _ = run_heartbeat_loop(socket, heartbeat_cfg, shutdown_rx).await;
+                let _ = run_signaling_session(
+                    socket,
+                    heartbeat_cfg,
+                    shutdown_rx,
+                    signaling,
+                    client_ip,
+                    user_agent,
+                )
+                .await;
             };
             if let Ok(mut guard) = ws_tasks.lock() {
                 // Reap any completed tasks opportunistically to keep JoinSet bounded.
@@ -686,13 +780,23 @@ mod tests {
             TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
         let addr = listener.local_addr()?;
         let (ws_shutdown_tx, _) = watch::channel(false);
+        let active_room_id = RoomId::generate()?;
+        let signaling = Arc::new(SignalingHub::new(
+            active_room_id,
+            owo_room_core::token::CapabilityToken::generate()?,
+            HostSeatToken::generate()?,
+            5,
+            resolve_ice_servers(None, &[]),
+            AdmitApprovalStore::new(),
+        ));
         let state = AppState {
-            active_room_id: RoomId::generate()?,
+            active_room_id,
             expected_origin: "https://room.local".to_owned(),
             client_ip_policy: ClientIpPolicy::DirectPeerOnly,
             rate_limiter: RateLimiter::new(),
             socket_cap: SocketCap::new(),
             heartbeat: HeartbeatConfig::default(),
+            signaling,
             ws_shutdown_tx,
             ws_tasks: Arc::new(Mutex::new(JoinSet::new())),
         };

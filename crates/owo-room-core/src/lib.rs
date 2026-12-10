@@ -1,8 +1,10 @@
 //! Core domain types and binding Pillar 2 / Pillar 5 architectural invariants for OwO Room.
 
+pub mod approval;
 pub mod config;
 pub mod lifecycle;
 pub mod paths;
+pub mod peer;
 pub mod token;
 pub mod turn;
 
