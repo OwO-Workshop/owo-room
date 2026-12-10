@@ -102,10 +102,12 @@ export class SignalingClient {
     this.handlers = handlers;
     this.ws = null;
     this.closedByUser = false;
+    this.terminalEmitted = false;
   }
 
   connect(locationObj = window.location, WebSocketImpl = WebSocket) {
     this.closedByUser = false;
+    this.terminalEmitted = false;
     const wsProto = locationObj.protocol === 'https:' ? 'wss:' : 'ws:';
     // Strictly same-origin /ws with zero query params so secrets never touch HTTP logs.
     const url = `${wsProto}//${locationObj.host}/ws`;
@@ -133,9 +135,10 @@ export class SignalingClient {
 
     ws.addEventListener('close', (event) => {
       this.ws = null;
-      if (this.closedByUser) {
+      if (this.closedByUser || this.terminalEmitted) {
         return;
       }
+      this.terminalEmitted = true;
       const mapped = mapCloseEventToUiState(event.code, event.reason);
       if (typeof this.handlers.onTerminalState === 'function') {
         this.handlers.onTerminalState(mapped);
@@ -211,7 +214,9 @@ export class SignalingClient {
       case 'error': {
         const terminal = mapServerErrorToUiState(msg.code, msg.message);
         if (terminal && typeof h.onTerminalState === 'function') {
+          this.terminalEmitted = true;
           h.onTerminalState(terminal);
+          this.close();
         } else if (typeof h.onError === 'function') {
           h.onError(msg);
         }

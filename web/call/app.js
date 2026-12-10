@@ -43,7 +43,6 @@ const state = {
   auth: null,
   localPeerId: null,
   localDisplayName: '',
-  admitted: false,
   recording: false,
   peers: new Map(), // peerId -> { displayName, role, tileEl, videoEl, iceBadgeEl }
   localTile: null,
@@ -59,7 +58,6 @@ function showView(name) {
 }
 
 function showTerminalStatus(info) {
-  state.admitted = false;
   if (state.mesh) {
     state.mesh.closeAll();
     state.mesh = null;
@@ -210,7 +208,6 @@ async function initPreviewMedia() {
 }
 
 function enterActiveCall(admittedMsg) {
-  state.admitted = true;
   state.localPeerId = admittedMsg.peer_id;
   dom.peerGrid.replaceChildren();
   state.peers.clear();
@@ -285,17 +282,17 @@ function connectAndAuthenticate(displayName) {
     },
     onSignalOffer: (msg) => {
       if (state.mesh) {
-        void state.mesh.handleOffer(msg.from, msg.sdp);
+        state.mesh.handleOffer(msg.from, msg.sdp).catch(() => {});
       }
     },
     onSignalAnswer: (msg) => {
       if (state.mesh) {
-        void state.mesh.handleAnswer(msg.from, msg.sdp);
+        state.mesh.handleAnswer(msg.from, msg.sdp).catch(() => {});
       }
     },
     onSignalIce: (msg) => {
       if (state.mesh) {
-        void state.mesh.handleIceCandidate(msg.from, msg);
+        state.mesh.handleIceCandidate(msg.from, msg).catch(() => {});
       }
     },
     onRecordingState: (msg) => {
@@ -340,27 +337,24 @@ function bindControls() {
     dom.btnToggleCam.textContent = videoMuted ? 'Camera On' : 'Camera Off';
   });
 
+  const resetScreenShareUi = () => {
+    dom.btnToggleScreen.setAttribute('aria-pressed', 'false');
+    dom.btnToggleScreen.textContent = 'Share Screen';
+    if (state.localTile) {
+      state.localTile.videoEl.srcObject = state.media.localStream;
+    }
+    updatePeerCount();
+  };
+
   dom.btnToggleScreen.addEventListener('click', async () => {
     const getVideoSenders = () => (state.mesh ? state.mesh.getSenders('video') : []);
     if (state.media.isScreenSharing) {
       await state.media.stopScreenShare(getVideoSenders);
-      dom.btnToggleScreen.setAttribute('aria-pressed', 'false');
-      dom.btnToggleScreen.textContent = 'Share Screen';
-      if (state.localTile) {
-        state.localTile.videoEl.srcObject = state.media.localStream;
-      }
-      updatePeerCount();
+      resetScreenShareUi();
       return;
     }
     try {
-      await state.media.startScreenShare(getVideoSenders, () => {
-        dom.btnToggleScreen.setAttribute('aria-pressed', 'false');
-        dom.btnToggleScreen.textContent = 'Share Screen';
-        if (state.localTile) {
-          state.localTile.videoEl.srcObject = state.media.localStream;
-        }
-        updatePeerCount();
-      });
+      await state.media.startScreenShare(getVideoSenders, resetScreenShareUi);
       dom.btnToggleScreen.setAttribute('aria-pressed', 'true');
       dom.btnToggleScreen.textContent = 'Stop Sharing';
       if (state.localTile) {
@@ -368,30 +362,38 @@ function bindControls() {
       }
       updatePeerCount();
     } catch (_err) {
-      dom.btnToggleScreen.setAttribute('aria-pressed', 'false');
+      resetScreenShareUi();
     }
   });
 
   const handleAudioSwitch = async (event) => {
     const deviceId = event.target.value;
     if (!deviceId) return;
-    dom.lobbyAudioSelect.value = deviceId;
-    dom.callAudioSelect.value = deviceId;
-    const senders = state.mesh ? state.mesh.getSenders('audio') : [];
-    await state.media.switchAudioDevice(deviceId, senders);
+    try {
+      const senders = state.mesh ? state.mesh.getSenders('audio') : [];
+      await state.media.switchAudioDevice(deviceId, senders);
+      dom.lobbyAudioSelect.value = deviceId;
+      dom.callAudioSelect.value = deviceId;
+    } catch (_err) {
+      // Keep previous device active if selected input is unavailable.
+    }
   };
 
   const handleVideoSwitch = async (event) => {
     const deviceId = event.target.value;
     if (!deviceId) return;
-    dom.lobbyVideoSelect.value = deviceId;
-    dom.callVideoSelect.value = deviceId;
-    const senders = state.mesh ? state.mesh.getSenders('video') : [];
-    await state.media.switchVideoDevice(deviceId, senders);
-    if (state.localTile && !state.media.isScreenSharing) {
-      state.localTile.videoEl.srcObject = state.media.localStream;
+    try {
+      const senders = state.mesh ? state.mesh.getSenders('video') : [];
+      await state.media.switchVideoDevice(deviceId, senders);
+      dom.lobbyVideoSelect.value = deviceId;
+      dom.callVideoSelect.value = deviceId;
+      if (state.localTile && !state.media.isScreenSharing) {
+        state.localTile.videoEl.srcObject = state.media.localStream;
+      }
+      dom.lobbyPreview.srcObject = state.media.localStream;
+    } catch (_err) {
+      // Keep previous camera active if selected input is unavailable.
     }
-    dom.lobbyPreview.srcObject = state.media.localStream;
   };
 
   dom.lobbyAudioSelect.addEventListener('change', (e) => void handleAudioSwitch(e));

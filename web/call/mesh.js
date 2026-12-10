@@ -1,5 +1,5 @@
 // 2-5 peer full-mesh WebRTC manager implementing W3C Perfect Negotiation,
-// H.264 SDP preference, ICE restart, and per-peer ICE state reporting.
+// H.264 SDP preference, ICE candidate queueing, ICE restart, and per-peer ICE state reporting.
 
 import { preferH264 } from './sdp.js';
 
@@ -22,16 +22,6 @@ export class MeshManager {
     this.peers = new Map();
   }
 
-  setLocalStream(stream) {
-    this.localStream = stream;
-    if (!stream) {
-      return;
-    }
-    for (const entry of this.peers.values()) {
-      attachLocalTracks(entry.pc, stream);
-    }
-  }
-
   peerIds() {
     return Array.from(this.peers.keys());
   }
@@ -49,7 +39,10 @@ export class MeshManager {
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
-      iceRestarted: false,
+      negotiationGen: 0,
+      pendingCandidates: [],
+      iceRestartedOnDisconnected: false,
+      iceRestartedOnFailed: false,
       iceState: 'new',
       remoteStream: null,
     };
@@ -76,9 +69,14 @@ export class MeshManager {
     };
 
     pc.onnegotiationneeded = async () => {
+      const gen = entry.negotiationGen;
       try {
         entry.makingOffer = true;
         const offer = await pc.createOffer();
+        // Guard against a remote offer completing while createOffer() was in flight.
+        if (entry.negotiationGen !== gen || pc.signalingState !== 'stable') {
+          return;
+        }
         const tuned = { type: offer.type, sdp: this.transformSdp(offer.sdp) };
         await pc.setLocalDescription(tuned);
         if (pc.localDescription && pc.localDescription.sdp) {
@@ -109,31 +107,37 @@ export class MeshManager {
       }
     };
 
-    const handleIceChange = () => {
-      const raw = pc.iceConnectionState || pc.connectionState || 'new';
-      if (raw === 'disconnected') {
-        entry.iceState = 'reconnecting';
-        this.onPeerIceState(remotePeerId, 'reconnecting');
-        if (!entry.iceRestarted && typeof pc.restartIce === 'function') {
-          entry.iceRestarted = true;
+    const handleConnectionStateChange = () => {
+      const iceState = pc.iceConnectionState || 'new';
+      const connState = pc.connectionState || 'new';
+      let nextState = entry.iceState;
+
+      if (connState === 'failed' || iceState === 'failed') {
+        nextState = 'failed';
+        if (!entry.iceRestartedOnFailed && typeof pc.restartIce === 'function') {
+          entry.iceRestartedOnFailed = true;
           pc.restartIce();
         }
-      } else if (raw === 'failed') {
-        entry.iceState = 'failed';
-        this.onPeerIceState(remotePeerId, 'failed');
-        if (!entry.iceRestarted && typeof pc.restartIce === 'function') {
-          entry.iceRestarted = true;
+      } else if (iceState === 'disconnected' || connState === 'disconnected') {
+        nextState = 'reconnecting';
+        if (!entry.iceRestartedOnDisconnected && typeof pc.restartIce === 'function') {
+          entry.iceRestartedOnDisconnected = true;
           pc.restartIce();
         }
-      } else if (raw === 'connected' || raw === 'completed') {
-        entry.iceRestarted = false;
-        entry.iceState = 'connected';
-        this.onPeerIceState(remotePeerId, 'connected');
+      } else if (iceState === 'connected' || iceState === 'completed') {
+        entry.iceRestartedOnDisconnected = false;
+        entry.iceRestartedOnFailed = false;
+        nextState = 'connected';
+      }
+
+      if (nextState !== entry.iceState) {
+        entry.iceState = nextState;
+        this.onPeerIceState(remotePeerId, nextState);
       }
     };
 
-    pc.oniceconnectionstatechange = handleIceChange;
-    pc.onconnectionstatechange = handleIceChange;
+    pc.oniceconnectionstatechange = handleConnectionStateChange;
+    pc.onconnectionstatechange = handleConnectionStateChange;
 
     if (this.localStream) {
       attachLocalTracks(pc, this.localStream);
@@ -156,11 +160,14 @@ export class MeshManager {
       return;
     }
 
+    entry.negotiationGen += 1;
     if (offerCollision && pc.signalingState !== 'stable') {
       await pc.setLocalDescription({ type: 'rollback' });
     }
 
     await pc.setRemoteDescription({ type: 'offer', sdp });
+    await flushPendingCandidates(entry);
+
     const answer = await pc.createAnswer();
     const tuned = { type: answer.type, sdp: this.transformSdp(answer.sdp) };
     await pc.setLocalDescription(tuned);
@@ -181,6 +188,7 @@ export class MeshManager {
     entry.isSettingRemoteAnswerPending = true;
     try {
       await entry.pc.setRemoteDescription({ type: 'answer', sdp });
+      await flushPendingCandidates(entry);
     } finally {
       entry.isSettingRemoteAnswerPending = false;
     }
@@ -191,12 +199,18 @@ export class MeshManager {
     if (!entry) {
       return;
     }
+    const candidateInit = {
+      candidate: payload.candidate,
+      sdpMid: payload.sdp_mid ?? null,
+      sdpMLineIndex: payload.sdp_m_line_index ?? null,
+    };
+    // Queue trickle ICE candidates until remoteDescription is applied.
+    if (!entry.pc.remoteDescription) {
+      entry.pendingCandidates.push(candidateInit);
+      return;
+    }
     try {
-      await entry.pc.addIceCandidate({
-        candidate: payload.candidate,
-        sdpMid: payload.sdp_mid ?? null,
-        sdpMLineIndex: payload.sdp_m_line_index ?? null,
-      });
+      await entry.pc.addIceCandidate(candidateInit);
     } catch (err) {
       if (!entry.ignoreOffer) {
         throw err;
@@ -207,8 +221,22 @@ export class MeshManager {
   getSenders(kind) {
     const out = [];
     for (const entry of this.peers.values()) {
+      const matched = new Set();
+      if (typeof entry.pc.getTransceivers === 'function') {
+        for (const transceiver of entry.pc.getTransceivers()) {
+          const sender = transceiver.sender;
+          const trackKind =
+            (sender && sender.track && sender.track.kind) ||
+            (transceiver.receiver && transceiver.receiver.track && transceiver.receiver.track.kind);
+          if (sender && trackKind === kind && !matched.has(sender)) {
+            matched.add(sender);
+            out.push(sender);
+          }
+        }
+      }
       for (const sender of entry.pc.getSenders()) {
-        if (sender.track && sender.track.kind === kind) {
+        if (sender.track && sender.track.kind === kind && !matched.has(sender)) {
+          matched.add(sender);
           out.push(sender);
         }
       }
@@ -222,6 +250,7 @@ export class MeshManager {
       return;
     }
     this.peers.delete(remotePeerId);
+    entry.pendingCandidates.length = 0;
     entry.pc.onicecandidate = null;
     entry.pc.onnegotiationneeded = null;
     entry.pc.ontrack = null;
@@ -234,6 +263,17 @@ export class MeshManager {
   closeAll() {
     for (const peerId of this.peerIds()) {
       this.removePeer(peerId);
+    }
+  }
+}
+
+async function flushPendingCandidates(entry) {
+  while (entry.pendingCandidates.length > 0) {
+    const next = entry.pendingCandidates.shift();
+    try {
+      await entry.pc.addIceCandidate(next);
+    } catch (_err) {
+      // Ignore stale candidates from rolled-back offers.
     }
   }
 }

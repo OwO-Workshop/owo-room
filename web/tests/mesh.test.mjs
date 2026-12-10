@@ -132,10 +132,31 @@ test('MeshManager reports ICE reconnecting/failed, triggers restartIce, and clea
     ['peer-b', 'failed'],
     ['peer-b', 'connected'],
   ]);
-  assert.ok(entry.pc.restartedIce >= 1);
+  assert.equal(entry.pc.restartedIce, 2);
+
+  // DTLS failure (connectionState === 'failed' while iceConnectionState stays 'connected')
+  entry.pc.connectionState = 'failed';
+  entry.pc.onconnectionstatechange();
+  assert.equal(iceEvents[iceEvents.length - 1][1], 'failed');
 
   mgr.removePeer('peer-b');
   assert.equal(entry.pc.closed, true);
   assert.deepEqual(removed, ['peer-b']);
   assert.equal(mgr.peerIds().length, 0);
+});
+
+test('MeshManager queues early ICE candidates until remoteDescription is set', async () => {
+  const mgr = new MeshManager({
+    localPeerId: 'peer-a',
+    iceServers: [],
+    sendSignal: () => {},
+    createPeerConnection: (cfg) => new FakeRTCPeerConnection(cfg),
+  });
+  const entry = mgr.ensurePeer('peer-b');
+  await mgr.handleIceCandidate('peer-b', { candidate: 'candidate:1', sdp_mid: '0', sdp_m_line_index: 0 });
+  assert.equal(entry.pc.addedCandidates.length, 0);
+
+  await mgr.handleOffer('peer-b', 'v=0\r\nremote-offer');
+  assert.equal(entry.pc.addedCandidates.length, 1);
+  assert.equal(entry.pc.addedCandidates[0].candidate, 'candidate:1');
 });

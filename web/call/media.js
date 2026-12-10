@@ -15,11 +15,11 @@ export class MediaManager {
     this.localStream = null;
     this.audioTrack = null;
     this.cameraTrack = null;
-    this.screenStream = null;
     this.screenTrack = null;
     this.audioMuted = false;
     this.videoMuted = false;
     this.isScreenSharing = false;
+    this._startingScreenShare = false;
     this._screenEndedHandler = null;
   }
 
@@ -104,7 +104,12 @@ export class MediaManager {
     }
 
     nextTrack.enabled = !this.audioMuted;
-    await replaceTrackOnSenders(senders, nextTrack);
+    try {
+      await replaceTrackOnSenders(senders, nextTrack);
+    } catch (err) {
+      nextTrack.stop();
+      throw err;
+    }
 
     const prevTrack = this.audioTrack;
     if (this.localStream) {
@@ -138,10 +143,14 @@ export class MediaManager {
 
     nextTrack.enabled = !this.videoMuted;
     const prevCamera = this.cameraTrack;
-    this.cameraTrack = nextTrack;
 
     if (!this.isScreenSharing) {
-      await replaceTrackOnSenders(senders, nextTrack);
+      try {
+        await replaceTrackOnSenders(senders, nextTrack);
+      } catch (err) {
+        nextTrack.stop();
+        throw err;
+      }
       if (this.localStream) {
         if (prevCamera) {
           this.localStream.removeTrack(prevCamera);
@@ -152,6 +161,7 @@ export class MediaManager {
       }
     }
 
+    this.cameraTrack = nextTrack;
     if (prevCamera) {
       prevCamera.stop();
     }
@@ -159,43 +169,52 @@ export class MediaManager {
   }
 
   async startScreenShare(sendersOrGetter, onAutoRevert) {
+    if (this._startingScreenShare || this.isScreenSharing) {
+      return this.screenTrack;
+    }
     if (!this.mediaDevices || typeof this.mediaDevices.getDisplayMedia !== 'function') {
       throw new Error('Screen sharing is unavailable in this browser.');
     }
 
-    const displayStream = await this.mediaDevices.getDisplayMedia({
-      video: true,
-      audio: false,
-    });
-    const screenTrack = displayStream.getVideoTracks()[0];
-    if (!screenTrack) {
-      throw new Error('Screen share returned no video track.');
-    }
-
-    const senders = resolveSenders(sendersOrGetter);
-    await replaceTrackOnSenders(senders, screenTrack);
-
-    if (this.localStream && this.cameraTrack) {
-      this.localStream.removeTrack(this.cameraTrack);
-    }
-    if (this.localStream) {
-      this.localStream.addTrack(screenTrack);
-    }
-
-    this.screenStream = displayStream;
-    this.screenTrack = screenTrack;
-    this.isScreenSharing = true;
-
-    const onEnded = () => {
-      void this.stopScreenShare(sendersOrGetter).finally(() => {
-        if (typeof onAutoRevert === 'function') {
-          onAutoRevert();
-        }
+    this._startingScreenShare = true;
+    try {
+      const displayStream = await this.mediaDevices.getDisplayMedia({
+        video: true,
+        audio: false,
       });
-    };
-    this._screenEndedHandler = onEnded;
-    screenTrack.addEventListener('ended', onEnded);
-    return screenTrack;
+      const screenTrack = displayStream.getVideoTracks()[0];
+      if (!screenTrack) {
+        throw new Error('Screen share returned no video track.');
+      }
+
+      const senders = resolveSenders(sendersOrGetter);
+      await replaceTrackOnSenders(senders, screenTrack);
+
+      if (this.localStream) {
+        if (this.cameraTrack) {
+          this.localStream.removeTrack(this.cameraTrack);
+        }
+        this.localStream.addTrack(screenTrack);
+      } else {
+        this.localStream = displayStream;
+      }
+
+      this.screenTrack = screenTrack;
+      this.isScreenSharing = true;
+
+      const onEnded = () => {
+        void this.stopScreenShare(sendersOrGetter).finally(() => {
+          if (typeof onAutoRevert === 'function') {
+            onAutoRevert();
+          }
+        });
+      };
+      this._screenEndedHandler = onEnded;
+      screenTrack.addEventListener('ended', onEnded);
+      return screenTrack;
+    } finally {
+      this._startingScreenShare = false;
+    }
   }
 
   async stopScreenShare(sendersOrGetter = []) {
@@ -217,7 +236,6 @@ export class MediaManager {
       }
       activeScreenTrack.stop();
     }
-    this.screenStream = null;
 
     if (this.localStream && this.cameraTrack) {
       this.localStream.addTrack(this.cameraTrack);
@@ -225,10 +243,6 @@ export class MediaManager {
 
     const senders = resolveSenders(sendersOrGetter);
     await replaceTrackOnSenders(senders, this.cameraTrack || null);
-  }
-
-  activeVideoTrack() {
-    return this.isScreenSharing ? this.screenTrack : this.cameraTrack;
   }
 
   stopAll() {
@@ -252,9 +266,9 @@ export class MediaManager {
     this.localStream = null;
     this.audioTrack = null;
     this.cameraTrack = null;
-    this.screenStream = null;
     this.screenTrack = null;
     this.isScreenSharing = false;
+    this._startingScreenShare = false;
     this._screenEndedHandler = null;
   }
 }
@@ -270,5 +284,5 @@ async function replaceTrackOnSenders(senders, nextTrack) {
       tasks.push(sender.replaceTrack(nextTrack));
     }
   }
-  await Promise.all(tasks);
+  await Promise.allSettled(tasks);
 }
