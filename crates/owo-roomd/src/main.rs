@@ -1,4 +1,5 @@
 use std::env;
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -87,7 +88,18 @@ where
 }
 
 fn main() -> ExitCode {
-    run(env::args().skip(1), io::stdout(), io::stderr())
+    let args: Result<Vec<String>, OsString> =
+        env::args_os().skip(1).map(OsString::into_string).collect();
+    match args {
+        Ok(utf8_args) => run(utf8_args, io::stdout(), io::stderr()),
+        Err(_) => {
+            let _ = writeln!(
+                io::stderr(),
+                "{DAEMON_BIN_NAME}: error: arguments must be valid UTF-8 (run with --help)"
+            );
+            ExitCode::from(2)
+        }
+    }
 }
 
 #[cfg(test)]
