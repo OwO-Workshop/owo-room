@@ -75,6 +75,15 @@ assert manifest["supports_mux_metal_stage"] is False
 assert len(manifest["direct_socket"].encode("utf-8")) <= 103
 assert re.match(r"^[a-z0-9][a-z0-9_-]{0,31}\.toml$", manifest["config_file"])
 
+ui_surface = manifest["ui_surface"]
+ui_allowed = set(schema["$defs"]["uiSurface"]["properties"].keys())
+assert not (set(ui_surface.keys()) - ui_allowed), f"unknown ui_surface keys: {set(ui_surface.keys()) - ui_allowed}"
+for req in schema["$defs"]["uiSurface"]["required"]:
+    assert req in ui_surface, f"ui_surface missing required key: {req}"
+assert ui_surface["surface"] == "room"
+assert ui_surface["bundle_dir"] == "share/owo/ui/room"
+assert ui_surface["icon"] == "owo-room"
+
 purge = manifest["purge_metadata"]
 purge_allowed = set(schema["$defs"]["purgeMetadata"]["properties"].keys())
 assert not (set(purge.keys()) - purge_allowed), f"unknown purge_metadata keys: {set(purge.keys()) - purge_allowed}"
@@ -162,5 +171,9 @@ if [ "$BEFORE_TREE" != "$AFTER_T2" ]; then
   echo "ERROR: uninstall.sh --purge-data --dry-run mutated FAKE_HOME" >&2
   exit 1
 fi
+
+echo "==> Checking ui/room strict-CSP bundle integrity & unit tests"
+python3 scripts/build-ui-bundle.py --check
+OWO_TEST_TMPDIR="${CI_TMP_DIR}" python3 scripts/test-ui-bundle.py
 
 echo "==> All CI checks passed"

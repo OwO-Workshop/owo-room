@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="en" data-owo-theme="owo_brass">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>OwO Room — Local Control Plane</title>
+  <link rel="icon" type="image/svg+xml" href="/room/assets/product-icons/svg/owo-room.svg">
+  <link rel="stylesheet" href="/room/tokens/tokens.css">
+  <link rel="stylesheet" href="/room/themes/themes.css">
+  <link rel="stylesheet" href="/room/ui-kit/owo-ui.css">
+  <link rel="stylesheet" href="/room/styles.css">
+  <script src="/room/ui-kit/owo-ui.js" defer></script>
+  <script src="/room/app.js" defer></script>
+</head>
+<body>
+  <div class="owo-shell owo-shell--no-sidebar">
+    <header class="owo-topbar" role="banner">
+      <div class="owo-topbar-title room-topbar-left">
+        <span class="owo-pill owo-pill--idle" id="room-status-pill" aria-live="polite">Idle</span>
+        <span class="owo-pill owo-pill--idle" id="room-capacity-pill" aria-live="polite">0/5 peers</span>
+        <span class="owo-pill owo-pill--idle is-hidden" id="speak-rec-pill" aria-live="polite" aria-hidden="true">REC</span>
+      </div>
+      <div class="owo-topbar-actions" id="room-topbar-actions">
+        <label class="room-sr-only" for="theme-select">Theme preset</label>
+        <select class="owo-select owo-select--inline" id="theme-select" aria-label="Theme preset">
+          <option value="owo_brass">OwO Brass</option>
+          <option value="midnight">Midnight</option>
+          <option value="nord">Nord</option>
+          <option value="gruvbox">Gruvbox</option>
+          <option value="catppuccin">Catppuccin</option>
+          <option value="tokyo_night">Tokyo Night</option>
+          <option value="monochrome_dark">Monochrome Dark</option>
+          <option value="slate_light">Slate Light</option>
+          <option value="monochrome_light">Monochrome Light</option>
+        </select>
+        <button type="button" class="owo-btn" id="btn-refresh">Refresh</button>
+        <button type="button" class="owo-btn owo-btn-danger" id="btn-kill-switch" title="Immediately revoke all terminal shares and stop the active room">
+          Kill-Switch
+        </button>
+      </div>
+    </header>
+
+    <main class="owo-main room-main" id="room-main" role="main">
+      <div class="owo-stack room-banners" id="room-banners">
+        <div class="owo-banner owo-banner--error is-hidden" id="banner-daemon" role="alert"></div>
+        <div class="owo-banner owo-banner--warn is-hidden" id="banner-ingress" role="status"></div>
+        <div class="owo-banner owo-banner--warn is-hidden" id="banner-capacity" role="status"></div>
+      </div>
+
+      <div class="room-grid">
+        <section class="owo-stack" aria-label="Room lifecycle and knocking queue">
+          <article class="owo-card" id="card-session">
+            <header class="owo-card-header">
+              <div>
+                <h2>Room Session &amp; Ingress</h2>
+                <p class="owo-muted">Zero idle ports when stopped. Ephemeral guest plane binds only while active.</p>
+              </div>
+              <span class="owo-pill owo-pill--idle" id="ingress-readiness-pill">Checking ingress</span>
+            </header>
+            <div class="owo-card-body owo-stack">
+              <div class="room-form-row">
+                <div class="owo-field room-field-grow">
+                  <label class="owo-label" for="ingress-select">Ingress mode</label>
+                  <select class="owo-select" id="ingress-select">
+                    <option value="funnel">Tailscale Funnel (Public HTTPS)</option>
+                    <option value="serve">Tailscale Serve (--private, tailnet only)</option>
+                    <option value="lan">Local LAN (--lan, RFC 1918 only)</option>
+                    <option value="custom">Custom HTTPS Origin (--url)</option>
+                  </select>
+                </div>
+                <div class="owo-field room-field-narrow">
+                  <label class="owo-label" for="max-peers-select">Max peers</label>
+                  <select class="owo-select" id="max-peers-select">
+                    <option value="2">2</option>
+                    <option value="3">3</option>
+                    <option value="4">4</option>
+                    <option value="5" selected>5</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="owo-field is-hidden" id="custom-url-wrap">
+                <label class="owo-label" for="custom-url-input">Custom HTTPS origin</label>
+                <input class="owo-input" id="custom-url-input" type="url" placeholder="https://room.example.net" autocomplete="off">
+              </div>
+
+              <div class="owo-row room-actions-row">
+                <button type="button" class="owo-btn owo-btn-primary" id="btn-start-room">Start Room</button>
+                <button type="button" class="owo-btn owo-btn-danger" id="btn-stop-room" disabled>Stop Room</button>
+                <button type="button" class="owo-btn" id="btn-open-call-tab" disabled>Open Host Call Tab</button>
+              </div>
+
+              <div class="owo-field" id="join-link-wrap">
+                <label class="owo-label" for="join-link-input">Universal Join Link (fragment-only secret)</label>
+                <div class="owo-row room-link-row">
+                  <input class="owo-input room-mono" id="join-link-input" type="text" readonly placeholder="Start a room to mint a Universal Join Link">
+                  <button type="button" class="owo-btn" id="btn-copy-link" disabled>Copy Link</button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <article class="owo-card" id="card-knocks">
+            <header class="owo-card-header">
+              <div>
+                <h2>Pillar 5 Knocking Queue</h2>
+                <p class="owo-muted">Guests never auto-enter. Every admission requires explicit Pillar 5 confirmation.</p>
+              </div>
+              <span class="owo-pill owo-pill--idle" id="knock-count-pill">0 pending</span>
+            </header>
+            <div class="owo-card-body owo-stack">
+              <div class="owo-empty" id="knocks-empty">
+                <div class="owo-empty-title">No pending knocks</div>
+                <div class="owo-empty-desc">Incoming guests appear here as Pillar 5 Micro-Approval Cards.</div>
+              </div>
+              <div class="owo-stack" id="knocks-list" aria-live="polite"></div>
+            </div>
+          </article>
+        </section>
+
+        <section class="owo-stack" aria-label="Peer roster and Phase 3 terminal co-working">
+          <article class="owo-card" id="card-peers">
+            <header class="owo-card-header">
+              <div>
+                <h2>Peer Roster</h2>
+                <p class="owo-muted">Live connected peers. Kick immediately revokes WebRTC and terminal access.</p>
+              </div>
+              <span class="owo-pill owo-pill--idle" id="peer-count-pill">0/5</span>
+            </header>
+            <div class="owo-card-body owo-stack">
+              <div class="owo-empty" id="peers-empty">
+                <div class="owo-empty-title">No peers connected</div>
+                <div class="owo-empty-desc">Admitted guests appear here with instant per-peer Kick controls.</div>
+              </div>
+              <ul class="room-list" id="peers-list" aria-live="polite"></ul>
+            </div>
+          </article>
+
+          <article class="owo-card" id="card-terminals">
+            <header class="owo-card-header">
+              <div>
+                <h2>Phase 3 Terminal Co-Working</h2>
+                <p class="owo-muted">Read-only watch by default; drive requires explicit approval. Kill-Switch revokes all shares.</p>
+              </div>
+              <span class="owo-pill owo-pill--idle" id="terminal-count-pill">0 shared</span>
+            </header>
+            <div class="owo-card-body owo-stack">
+              <div class="owo-row room-link-row">
+                <label class="room-sr-only" for="pane-id-input">OwO Mux pane ID</label>
+                <input class="owo-input room-mono" id="pane-id-input" type="text" placeholder="pane-1" autocomplete="off">
+                <button type="button" class="owo-btn" id="btn-share-terminal" disabled>Share Pane (Watch)</button>
+              </div>
+              <div class="owo-empty" id="terminals-empty">
+                <div class="owo-empty-title">No terminals shared</div>
+                <div class="owo-empty-desc">Share an OwO Mux pane in read-only watch mode while a room is active.</div>
+              </div>
+              <ul class="room-list" id="terminals-list" aria-live="polite"></ul>
+            </div>
+          </article>
+        </section>
+      </div>
+    </main>
+  </div>
+</body>
+</html>
