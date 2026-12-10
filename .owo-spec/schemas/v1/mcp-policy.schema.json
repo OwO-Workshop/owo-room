@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://owo-workshop.github.io/owo-spec/schemas/v1/mcp-policy.schema.json",
   "title": "OwO Unified MCP Policy (mcp-policy.toml)",
-  "description": "Opt-in permissions policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing the unified `owo mcp` router and `owo <service> <action>` / `owo-ctl/v1` Service RPC v1 surfaces (`owo_<service>_<action>`). Follows the Start-Free Default (CHARTER.md Pillar 5 & Pillar 6): when mcp-policy.toml is absent or minimal ({ \"schema_version\": 1 }), every service and action resolves to 'allow' with zero approval prompts. Users may opt into stricter tiers ('read-only', 'prompt-user', or 'deny') per-service, per-action, or per-profile. Existing malformed, symlinked (O_NOFOLLOW), or group/world-writable (mode & 0o022 != 0) mcp-policy.toml files fail closed to 'deny' across all services (Pillar 2). Evaluation precedence (highest to lowest): (1) profile.tool_denylist -> (2) profile.actions -> (3) top-level actions / services.<id>.actions (stricter wins if both set: deny > prompt-user > allow) -> (4) profile.services.<id> -> (5) services.<id>.mode -> (6) default_action ('allow').",
+  "description": "Opt-in permissions policy at ~/.config/owo/mcp-policy.toml (mode 0600) governing the unified `owo mcp` router and `owo <service> <action>` / `owo-ctl/v1` Service RPC v1 surfaces (`owo_<service>_<action>`). Follows the Start-Free Default (CHARTER.md Pillar 5 & Pillar 6): when mcp-policy.toml is absent or minimal ({ \"schema_version\": 1 }), every service and action resolves to 'allow' with zero approval prompts. Users may opt into stricter tiers ('read-only', 'prompt-user', or 'deny') per-service, per-action, or per-profile. Loaders auto-heal same-UID, non-symlink regular mcp-policy.toml files whose permissions drifted to 0644 (or other group/world-readable modes without group/world write bits) via chmod 0600 (with a warning log), and fail closed to 'deny' across all services on symlink (O_NOFOLLOW), foreign-UID, non-regular file, group/world-writable (mode & 0o022 != 0), or corrupt/invalid TOML (Pillar 2). Evaluation precedence (highest to lowest): (1) profile.tool_denylist -> (2) profile.actions -> (3) top-level actions / services.<id>.actions (stricter wins if both set: deny > prompt-user > allow) -> (4) profile.services.<id> -> (5) services.<id>.mode -> (6) default_action ('allow').",
   "type": "object",
   "additionalProperties": false,
   "required": ["schema_version"],
@@ -19,7 +19,7 @@
     "fail_closed_on_invalid": {
       "const": true,
       "default": true,
-      "description": "Pillar 2 host-security invariant: any syntax, schema, symlink (O_NOFOLLOW), or file-permission (mode & 0o022 != 0) error on an existing mcp-policy.toml immediately fails closed to 'deny' across all services. An absent mcp-policy.toml defaults to 'allow'."
+      "description": "Pillar 2 host-security invariant: loaders auto-heal same-UID, non-symlink regular mcp-policy.toml files whose permissions drifted to 0644 (or other group/world-readable modes without group/world write bits) by chmod 0600 (with a warning log), and immediately fail closed to 'deny' across all services on symlink (O_NOFOLLOW), foreign-UID, non-regular file, group/world-writable (mode & 0o022 != 0), or corrupt/schema-invalid TOML. An absent mcp-policy.toml defaults to 'allow'."
     },
     "immutable_via_mcp": {
       "type": "boolean",
