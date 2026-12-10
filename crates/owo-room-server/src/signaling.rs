@@ -8,10 +8,11 @@
 //! - Zero pre-admission metadata leakage in `LobbyWaiting`.
 //! - Server-stamped `from` on `SignalOffer` / `SignalAnswer` / `SignalIce` strictly between
 //!   `Admitted` peers.
-//! - Immediate `4003` close on host denial and `4008` close + token revocation + `PeerLeft`
-//!   broadcast on `kick_peer`.
+//! - Dedicated non-droppable out-of-band close channel for immediate `4003` denial and
+//!   `4008` `kick_peer` revocation (cannot be starved by a full data queue).
 
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -19,19 +20,20 @@ use std::time::{Duration, Instant};
 use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use owo_room_core::REQUIRE_KNOCKING_ROOM;
 use owo_room_core::approval::{
-    ACTION_ADMIT_PEER, AdmitApprovalStore, AdmitPeerPayload, ApprovalCard, ApprovalError,
-    ApprovalId,
+    ACTION_ADMIT_PEER, AdmitApprovalStore, AdmitPeerPayload, ApprovalCard, ApprovalCardState,
+    ApprovalError, ApprovalId,
 };
 use owo_room_core::config::TurnConfig;
 use owo_room_core::peer::{
     DisplayName, HostSeatToken, MAX_PEERS, PeerError, PeerId, PeerRole, PeerState, SessionToken,
     check_admitted_capacity, check_lobby_capacity, validate_peer_transition,
 };
-use owo_room_core::token::{CapabilityToken, RoomId};
+use owo_room_core::token::{CapabilityToken, REDACTED, RoomId};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant as TokioInstant, MissedTickBehavior};
+use zeroize::Zeroize;
 
 use crate::heartbeat::{
     HeartbeatConfig, WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG, WsCloseReason,
@@ -56,7 +58,7 @@ pub const WS_CLOSE_KICKED: u16 = 4008;
 /// Application WebSocket close code: lobby waiter cap (`16`) or room peer cap (`5`) reached.
 pub const WS_CLOSE_CAPACITY: u16 = 4009;
 
-/// Bounded per-peer outbound WebSocket command queue depth.
+/// Bounded per-peer outbound JSON signaling queue depth.
 const OUTBOUND_QUEUE_CAPACITY: usize = 64;
 
 /// Typed fail-closed errors for signaling operations and host admission controls.
@@ -80,13 +82,33 @@ pub enum SignalingError {
 }
 
 /// WebRTC ICE server entry delivered to [`PeerState::Admitted`] peers only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `credential` in `Debug` and zeroizes it on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IceServer {
     pub urls: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+}
+
+impl fmt::Debug for IceServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IceServer")
+            .field("urls", &self.urls)
+            .field("username", &self.username)
+            .field("credential", &self.credential.as_ref().map(|_| REDACTED))
+            .finish()
+    }
+}
+
+impl Drop for IceServer {
+    fn drop(&mut self) {
+        if let Some(ref mut cred) = self.credential {
+            cred.zeroize();
+        }
+    }
 }
 
 /// Resolves the `ice_servers` list for admitted peers.
@@ -123,8 +145,8 @@ pub fn resolve_ice_servers(
 /// Strict client-to-server WebSocket signaling messages.
 ///
 /// Rejects any unknown or spoofed fields (such as client-supplied `from`) via
-/// `#[serde(deny_unknown_fields)]`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// `#[serde(deny_unknown_fields)]`. Redacts secret tokens in `Debug` and zeroizes them on drop.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ClientMessage {
     /// Direct host-seat authentication for the local Host Browser Tab.
@@ -154,6 +176,63 @@ pub enum ClientMessage {
     Resume { session_token: String },
 }
 
+impl fmt::Debug for ClientMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HostJoin { display_name, .. } => f
+                .debug_struct("HostJoin")
+                .field("host_seat_token", &REDACTED)
+                .field("display_name", display_name)
+                .finish(),
+            Self::Knock { display_name, .. } => f
+                .debug_struct("Knock")
+                .field("capability_token", &REDACTED)
+                .field("display_name", display_name)
+                .finish(),
+            Self::SignalOffer { to, sdp } => f
+                .debug_struct("SignalOffer")
+                .field("to", to)
+                .field("sdp_len", &sdp.len())
+                .finish(),
+            Self::SignalAnswer { to, sdp } => f
+                .debug_struct("SignalAnswer")
+                .field("to", to)
+                .field("sdp_len", &sdp.len())
+                .finish(),
+            Self::SignalIce {
+                to,
+                sdp_mid,
+                sdp_m_line_index,
+                ..
+            } => f
+                .debug_struct("SignalIce")
+                .field("to", to)
+                .field("sdp_mid", sdp_mid)
+                .field("sdp_m_line_index", sdp_m_line_index)
+                .finish(),
+            Self::Resume { .. } => f
+                .debug_struct("Resume")
+                .field("session_token", &REDACTED)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for ClientMessage {
+    fn drop(&mut self) {
+        match self {
+            Self::HostJoin {
+                host_seat_token, ..
+            } => host_seat_token.zeroize(),
+            Self::Knock {
+                capability_token, ..
+            } => capability_token.zeroize(),
+            Self::Resume { session_token } => session_token.zeroize(),
+            Self::SignalOffer { .. } | Self::SignalAnswer { .. } | Self::SignalIce { .. } => {}
+        }
+    }
+}
+
 /// Public peer summary visible only to [`PeerState::Admitted`] peers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerSummary {
@@ -171,7 +250,9 @@ pub enum PeerLeaveReason {
 }
 
 /// Server-to-client WebSocket signaling messages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Redacts `session_token` in `Debug` and zeroizes it on drop.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerMessage {
     /// Pre-admission lobby acknowledgement containing ZERO peer, SDP, or ICE metadata.
@@ -210,6 +291,73 @@ pub enum ServerMessage {
     Error { code: String, message: String },
 }
 
+impl fmt::Debug for ServerMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::LobbyWaiting {
+                peer_id,
+                approval_id,
+            } => f
+                .debug_struct("LobbyWaiting")
+                .field("peer_id", peer_id)
+                .field("approval_id", approval_id)
+                .finish(),
+            Self::Admitted {
+                peer_id,
+                ice_servers,
+                peers,
+                ..
+            } => f
+                .debug_struct("Admitted")
+                .field("peer_id", peer_id)
+                .field("session_token", &REDACTED)
+                .field("ice_servers", ice_servers)
+                .field("peers", peers)
+                .finish(),
+            Self::PeerJoined { peer } => f.debug_struct("PeerJoined").field("peer", peer).finish(),
+            Self::PeerLeft { peer_id, reason } => f
+                .debug_struct("PeerLeft")
+                .field("peer_id", peer_id)
+                .field("reason", reason)
+                .finish(),
+            Self::SignalOffer { from, sdp } => f
+                .debug_struct("SignalOffer")
+                .field("from", from)
+                .field("sdp_len", &sdp.len())
+                .finish(),
+            Self::SignalAnswer { from, sdp } => f
+                .debug_struct("SignalAnswer")
+                .field("from", from)
+                .field("sdp_len", &sdp.len())
+                .finish(),
+            Self::SignalIce {
+                from,
+                sdp_mid,
+                sdp_m_line_index,
+                ..
+            } => f
+                .debug_struct("SignalIce")
+                .field("from", from)
+                .field("sdp_mid", sdp_mid)
+                .field("sdp_m_line_index", sdp_m_line_index)
+                .finish(),
+            Self::Error { code, message } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .finish(),
+        }
+    }
+}
+
+impl Drop for ServerMessage {
+    fn drop(&mut self) {
+        if let Self::Admitted { session_token, .. } = self {
+            session_token.zeroize();
+        }
+    }
+}
+
 /// Snapshot of a pending knock for `owo_room_list_knocks` and `owo ui room`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingKnockInfo {
@@ -219,13 +367,41 @@ pub struct PendingKnockInfo {
     pub client_ip: IpAddr,
 }
 
-/// Outbound command queued for a connected peer WebSocket task.
-#[derive(Debug, Clone)]
-pub enum OutboundCommand {
-    /// Serialize and send a JSON [`ServerMessage`].
-    Send(ServerMessage),
-    /// Immediately send a WebSocket Close frame and terminate the connection.
-    Close { code: u16, reason: &'static str },
+/// Out-of-band WebSocket close signal `(close_code, reason)`.
+pub type CloseSignal = Option<(u16, &'static str)>;
+
+/// Dedicated per-peer outbound signaling and non-droppable out-of-band close handle.
+///
+/// Close signals (`4001`, `4003`, `4008`, `4009`) travel over `close_tx` (`watch`), so a
+/// flooded data queue can never drop or delay a `kick_peer` or `deny_peer` termination.
+#[derive(Clone)]
+pub struct PeerSink {
+    data_tx: mpsc::Sender<ServerMessage>,
+    close_tx: watch::Sender<CloseSignal>,
+}
+
+impl PeerSink {
+    /// Creates a matched `(PeerSink, data_rx, close_rx)` triple for a peer connection.
+    #[must_use]
+    pub fn channel() -> (
+        Self,
+        mpsc::Receiver<ServerMessage>,
+        watch::Receiver<CloseSignal>,
+    ) {
+        let (data_tx, data_rx) = mpsc::channel(OUTBOUND_QUEUE_CAPACITY);
+        let (close_tx, close_rx) = watch::channel(None);
+        (Self { data_tx, close_tx }, data_rx, close_rx)
+    }
+
+    /// Best-effort non-blocking JSON send (bounded by [`OUTBOUND_QUEUE_CAPACITY`]).
+    pub fn send(&self, msg: ServerMessage) {
+        let _ = self.data_tx.try_send(msg);
+    }
+
+    /// Infallible out-of-band WebSocket Close signal (cannot be dropped by a full data queue).
+    pub fn close(&self, code: u16, reason: &'static str) {
+        self.close_tx.send_replace(Some((code, reason)));
+    }
 }
 
 struct LobbyEntry {
@@ -233,18 +409,15 @@ struct LobbyEntry {
     display_name: DisplayName,
     client_ip: IpAddr,
     approval_id: ApprovalId,
-    payload_bytes: Vec<u8>,
-    state: PeerState,
-    tx: mpsc::Sender<OutboundCommand>,
+    sink: PeerSink,
 }
 
 struct AdmittedEntry {
     peer_id: PeerId,
     display_name: DisplayName,
     role: PeerRole,
-    state: PeerState,
     session_token: SessionToken,
-    tx: mpsc::Sender<OutboundCommand>,
+    sink: PeerSink,
 }
 
 impl AdmittedEntry {
@@ -315,81 +488,82 @@ impl SignalingHub {
 
     /// Processes a single deserialized [`ClientMessage`] from a WebSocket connection.
     ///
-    /// Returns `true` if the connection should be closed immediately after sending any
-    /// queued [`OutboundCommand::Close`].
+    /// Returns `true` if the connection was signalled to close via `sink.close(...)`.
     pub fn handle_client_message(
         &self,
         conn_peer: &mut Option<PeerId>,
         msg: ClientMessage,
         client_ip: IpAddr,
         user_agent: Option<&str>,
-        tx: &mpsc::Sender<OutboundCommand>,
+        sink: &PeerSink,
         now: Instant,
     ) -> bool {
         let Ok(mut st) = self.state.lock() else {
-            let _ = tx.try_send(OutboundCommand::Close {
-                code: WS_CLOSE_GOING_AWAY,
-                reason: "internal error",
-            });
+            sink.close(WS_CLOSE_GOING_AWAY, "internal error");
             return true;
         };
 
         if let Some(pid) = *conn_peer
             && st.kicked_peers.contains(&pid)
         {
-            let _ = tx.try_send(OutboundCommand::Close {
-                code: WS_CLOSE_KICKED,
-                reason: "kicked",
-            });
+            sink.close(WS_CLOSE_KICKED, "kicked");
             return true;
         }
 
         match msg {
             ClientMessage::HostJoin {
-                host_seat_token,
-                display_name,
-            } => handle_host_join(&mut st, conn_peer, &host_seat_token, &display_name, tx),
+                ref host_seat_token,
+                ref display_name,
+            } => handle_host_join(&mut st, conn_peer, host_seat_token, display_name, sink),
             ClientMessage::Knock {
-                capability_token,
-                display_name,
+                ref capability_token,
+                ref display_name,
             } => handle_knock(
                 &mut st,
                 conn_peer,
-                &capability_token,
-                &display_name,
-                client_ip,
-                user_agent,
-                tx,
+                capability_token,
+                display_name,
+                KnockClientMeta {
+                    ip: client_ip,
+                    user_agent,
+                },
+                sink,
                 now,
             ),
-            ClientMessage::SignalOffer { to, sdp } => {
-                handle_signal_relay(&st, *conn_peer, &to, tx, |from| {
-                    ServerMessage::SignalOffer { from, sdp }
+            ClientMessage::SignalOffer { ref to, ref sdp } => {
+                handle_signal_relay(&st, *conn_peer, to, sink, |from| {
+                    ServerMessage::SignalOffer {
+                        from,
+                        sdp: sdp.clone(),
+                    }
                 });
                 false
             }
-            ClientMessage::SignalAnswer { to, sdp } => {
-                handle_signal_relay(&st, *conn_peer, &to, tx, |from| {
-                    ServerMessage::SignalAnswer { from, sdp }
+            ClientMessage::SignalAnswer { ref to, ref sdp } => {
+                handle_signal_relay(&st, *conn_peer, to, sink, |from| {
+                    ServerMessage::SignalAnswer {
+                        from,
+                        sdp: sdp.clone(),
+                    }
                 });
                 false
             }
             ClientMessage::SignalIce {
-                to,
-                candidate,
-                sdp_mid,
+                ref to,
+                ref candidate,
+                ref sdp_mid,
                 sdp_m_line_index,
             } => {
-                handle_signal_relay(&st, *conn_peer, &to, tx, |from| ServerMessage::SignalIce {
+                handle_signal_relay(&st, *conn_peer, to, sink, |from| ServerMessage::SignalIce {
                     from,
-                    candidate,
-                    sdp_mid,
+                    candidate: candidate.clone(),
+                    sdp_mid: sdp_mid.clone(),
                     sdp_m_line_index,
                 });
                 false
             }
-            ClientMessage::Resume { session_token } => {
-                handle_resume(&st, &session_token, tx);
+            ClientMessage::Resume { ref session_token } => {
+                handle_resume(&st, session_token, sink);
                 true
             }
         }
@@ -409,23 +583,34 @@ impl SignalingHub {
             .map_err(|_| SignalingError::LockPoisoned)?;
 
         let Some(&peer_id) = st.approval_to_peer.get(&approval_id) else {
-            // Surface accurate AlreadyConsumed / Expired / NotFound from the approval store.
-            return match st
-                .approvals
-                .approve(approval_id, ACTION_ADMIT_PEER, &[], now)
-            {
-                Ok(_) => Err(SignalingError::Approval(ApprovalError::NotFound)),
-                Err(e) => Err(SignalingError::Approval(e)),
+            return match st.approvals.get(approval_id).map(|c| c.state) {
+                Some(ApprovalCardState::Expired) => {
+                    Err(SignalingError::Approval(ApprovalError::Expired))
+                }
+                Some(state @ (ApprovalCardState::Approved | ApprovalCardState::Denied)) => {
+                    Err(SignalingError::Approval(ApprovalError::AlreadyConsumed {
+                        state,
+                    }))
+                }
+                _ => Err(SignalingError::Approval(ApprovalError::NotFound)),
             };
         };
 
         check_admitted_capacity(st.admitted.len(), st.max_peers)?;
 
-        let Some(entry) = st.lobby.get(&peer_id) else {
-            return Err(SignalingError::PeerNotFound(peer_id));
+        let payload_bytes = {
+            let Some(entry) = st.lobby.get(&peer_id) else {
+                return Err(SignalingError::PeerNotFound(peer_id));
+            };
+            validate_peer_transition(PeerState::Knocking, PeerState::Admitted)?;
+            AdmitPeerPayload::new(
+                st.room_id,
+                entry.peer_id,
+                &entry.display_name,
+                entry.client_ip,
+            )
+            .to_canonical_bytes()?
         };
-        validate_peer_transition(entry.state, PeerState::Admitted)?;
-        let payload_bytes = entry.payload_bytes.clone();
 
         // Atomic BLAKE3-bound single-use consumption.
         let _approved_card =
@@ -448,27 +633,22 @@ impl SignalingHub {
             peer_id,
             display_name: entry.display_name,
             role: PeerRole::Guest,
-            state: PeerState::Admitted,
             session_token,
-            tx: entry.tx,
+            sink: entry.sink,
         };
         let new_summary = admitted_entry.summary();
 
-        let _ = admitted_entry
-            .tx
-            .try_send(OutboundCommand::Send(ServerMessage::Admitted {
-                peer_id,
-                session_token: encoded_session_token.as_str().to_owned(),
-                ice_servers,
-                peers: existing_peers,
-            }));
+        admitted_entry.sink.send(ServerMessage::Admitted {
+            peer_id,
+            session_token: encoded_session_token.as_str().to_owned(),
+            ice_servers,
+            peers: existing_peers,
+        });
 
         for other in st.admitted.values() {
-            let _ = other
-                .tx
-                .try_send(OutboundCommand::Send(ServerMessage::PeerJoined {
-                    peer: new_summary.clone(),
-                }));
+            other.sink.send(ServerMessage::PeerJoined {
+                peer: new_summary.clone(),
+            });
         }
 
         st.admitted.insert(peer_id, admitted_entry);
@@ -491,12 +671,11 @@ impl SignalingHub {
             return Err(SignalingError::Approval(ApprovalError::NotFound));
         };
         if let Some(entry) = st.lobby.remove(&peer_id) {
-            let _ = validate_peer_transition(entry.state, PeerState::Kicked);
+            validate_peer_transition(PeerState::Knocking, PeerState::Kicked)?;
             st.kicked_peers.insert(peer_id);
-            let _ = entry.tx.try_send(OutboundCommand::Close {
-                code: WS_CLOSE_ADMISSION_DENIED,
-                reason: "admission denied",
-            });
+            entry
+                .sink
+                .close(WS_CLOSE_ADMISSION_DENIED, "admission denied");
         }
         Ok(peer_id)
     }
@@ -511,33 +690,26 @@ impl SignalingHub {
             .map_err(|_| SignalingError::LockPoisoned)?;
 
         if let Some(entry) = st.admitted.remove(&peer_id) {
-            validate_peer_transition(entry.state, PeerState::Kicked)?;
+            validate_peer_transition(PeerState::Admitted, PeerState::Kicked)?;
             st.revoked_session_digests
                 .insert(entry.session_token.revocation_digest());
             st.kicked_peers.insert(peer_id);
-            let _ = entry.tx.try_send(OutboundCommand::Close {
-                code: WS_CLOSE_KICKED,
-                reason: "kicked by host",
-            });
+            entry.sink.close(WS_CLOSE_KICKED, "kicked by host");
             for other in st.admitted.values() {
-                let _ = other
-                    .tx
-                    .try_send(OutboundCommand::Send(ServerMessage::PeerLeft {
-                        peer_id,
-                        reason: PeerLeaveReason::Kicked,
-                    }));
+                other.sink.send(ServerMessage::PeerLeft {
+                    peer_id,
+                    reason: PeerLeaveReason::Kicked,
+                });
             }
             return Ok(());
         }
 
         if let Some(entry) = st.lobby.remove(&peer_id) {
-            validate_peer_transition(entry.state, PeerState::Kicked)?;
+            validate_peer_transition(PeerState::Knocking, PeerState::Kicked)?;
             st.approval_to_peer.remove(&entry.approval_id);
+            let _ = st.approvals.deny(entry.approval_id, Instant::now());
             st.kicked_peers.insert(peer_id);
-            let _ = entry.tx.try_send(OutboundCommand::Close {
-                code: WS_CLOSE_KICKED,
-                reason: "kicked by host",
-            });
+            entry.sink.close(WS_CLOSE_KICKED, "kicked by host");
             return Ok(());
         }
 
@@ -550,42 +722,28 @@ impl SignalingHub {
         let Ok(mut st) = self.state.lock() else {
             return Vec::new();
         };
-        let expired_cards = st.approvals.expire_stale(now);
-        let mut expired_peers = Vec::with_capacity(expired_cards.len());
-        for card in expired_cards {
-            if let Some(peer_id) = st.approval_to_peer.remove(&card.approval_id)
-                && let Some(entry) = st.lobby.remove(&peer_id)
-            {
-                let _ = validate_peer_transition(entry.state, PeerState::Disconnected);
-                let _ = entry.tx.try_send(OutboundCommand::Close {
-                    code: WS_CLOSE_ADMISSION_DENIED,
-                    reason: "knock expired",
-                });
-                expired_peers.push(peer_id);
-            }
-        }
-        expired_peers
+        expire_pending_knocks_locked(&mut st, now)
     }
 
-    /// Cleans up a peer upon WebSocket disconnect (broadcasting `PeerLeft` only if admitted).
+    /// Cleans up a peer upon WebSocket disconnect (broadcasting `PeerLeft` only if admitted,
+    /// and consuming any orphaned pending Pillar 5 card if knocking).
     pub fn on_disconnect(&self, peer_id: PeerId) {
         let Ok(mut st) = self.state.lock() else {
             return;
         };
         if let Some(entry) = st.lobby.remove(&peer_id) {
             st.approval_to_peer.remove(&entry.approval_id);
+            let _ = st.approvals.deny(entry.approval_id, Instant::now());
             return;
         }
         if let Some(entry) = st.admitted.remove(&peer_id) {
             st.revoked_session_digests
                 .insert(entry.session_token.revocation_digest());
             for other in st.admitted.values() {
-                let _ = other
-                    .tx
-                    .try_send(OutboundCommand::Send(ServerMessage::PeerLeft {
-                        peer_id,
-                        reason: PeerLeaveReason::Disconnected,
-                    }));
+                other.sink.send(ServerMessage::PeerLeft {
+                    peer_id,
+                    reason: PeerLeaveReason::Disconnected,
+                });
             }
         }
     }
@@ -659,67 +817,62 @@ impl SignalingHub {
     }
 }
 
+fn expire_pending_knocks_locked(st: &mut HubState, now: Instant) -> Vec<PeerId> {
+    let expired_cards = st.approvals.expire_stale(now);
+    let mut expired_peers = Vec::with_capacity(expired_cards.len());
+    for card in expired_cards {
+        if let Some(peer_id) = st.approval_to_peer.remove(&card.approval_id)
+            && let Some(entry) = st.lobby.remove(&peer_id)
+        {
+            entry.sink.close(WS_CLOSE_ADMISSION_DENIED, "knock expired");
+            expired_peers.push(peer_id);
+        }
+    }
+    expired_peers
+}
+
 fn handle_host_join(
     st: &mut HubState,
     conn_peer: &mut Option<PeerId>,
     raw_token: &str,
     raw_display_name: &str,
-    tx: &mpsc::Sender<OutboundCommand>,
+    sink: &PeerSink,
 ) -> bool {
     if conn_peer.is_some() {
-        let _ = tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+        sink.send(ServerMessage::Error {
             code: "already_joined".to_owned(),
             message: "connection already registered".to_owned(),
-        }));
+        });
         return false;
     }
 
-    let Ok(candidate) = HostSeatToken::parse(raw_token) else {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_UNAUTHORIZED,
-            reason: "invalid host seat token",
-        });
-        return true;
-    };
-    if !st.host_seat_token.verify(&candidate) {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_UNAUTHORIZED,
-            reason: "invalid host seat token",
-        });
+    if !HostSeatToken::parse(raw_token).is_ok_and(|c| st.host_seat_token.verify(&c)) {
+        sink.close(WS_CLOSE_UNAUTHORIZED, "invalid host seat token");
         return true;
     }
     if st.host_seat_claimed {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_UNAUTHORIZED,
-            reason: "host seat already occupied",
-        });
+        sink.close(WS_CLOSE_UNAUTHORIZED, "host seat already occupied");
         return true;
     }
 
     let display_name = match DisplayName::parse(raw_display_name) {
         Ok(name) => name,
         Err(err) => {
-            let _ = tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+            sink.send(ServerMessage::Error {
                 code: "invalid_display_name".to_owned(),
                 message: err.to_string(),
-            }));
+            });
             return false;
         }
     };
 
     if check_admitted_capacity(st.admitted.len(), st.max_peers).is_err() {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_CAPACITY,
-            reason: "room full",
-        });
+        sink.close(WS_CLOSE_CAPACITY, "room full");
         return true;
     }
 
     let (Ok(peer_id), Ok(session_token)) = (PeerId::generate(), SessionToken::generate()) else {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_GOING_AWAY,
-            reason: "rng failure",
-        });
+        sink.close(WS_CLOSE_GOING_AWAY, "rng failure");
         return true;
     };
 
@@ -732,25 +885,22 @@ fn handle_host_join(
         peer_id,
         display_name,
         role: PeerRole::Host,
-        state: PeerState::Admitted,
         session_token,
-        tx: tx.clone(),
+        sink: sink.clone(),
     };
     let host_summary = host_entry.summary();
 
-    let _ = tx.try_send(OutboundCommand::Send(ServerMessage::Admitted {
+    sink.send(ServerMessage::Admitted {
         peer_id,
         session_token: encoded_session_token.as_str().to_owned(),
         ice_servers,
         peers: existing_peers,
-    }));
+    });
 
     for other in st.admitted.values() {
-        let _ = other
-            .tx
-            .try_send(OutboundCommand::Send(ServerMessage::PeerJoined {
-                peer: host_summary.clone(),
-            }));
+        other.sink.send(ServerMessage::PeerJoined {
+            peer: host_summary.clone(),
+        });
     }
 
     st.host_seat_claimed = true;
@@ -759,75 +909,56 @@ fn handle_host_join(
     false
 }
 
-#[allow(clippy::too_many_arguments)]
+struct KnockClientMeta<'a> {
+    ip: IpAddr,
+    user_agent: Option<&'a str>,
+}
+
 fn handle_knock(
     st: &mut HubState,
     conn_peer: &mut Option<PeerId>,
     raw_capability_token: &str,
     raw_display_name: &str,
-    client_ip: IpAddr,
-    user_agent: Option<&str>,
-    tx: &mpsc::Sender<OutboundCommand>,
+    client: KnockClientMeta<'_>,
+    sink: &PeerSink,
     now: Instant,
 ) -> bool {
     if conn_peer.is_some() {
-        let _ = tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+        sink.send(ServerMessage::Error {
             code: "already_knocking".to_owned(),
             message: "connection already registered".to_owned(),
-        }));
+        });
         return false;
     }
 
     // Constant-time capability_token verification BEFORE allocating any lobby slot or
     // staging any Pillar 5 approval card (prevents unauthenticated Funnel card-spam DoS).
-    let Ok(candidate) = CapabilityToken::parse(raw_capability_token) else {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_UNAUTHORIZED,
-            reason: "invalid capability token",
-        });
-        return true;
-    };
-    if !st.capability_token.verify(&candidate) {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_UNAUTHORIZED,
-            reason: "invalid capability token",
-        });
+    if !CapabilityToken::parse(raw_capability_token).is_ok_and(|c| st.capability_token.verify(&c)) {
+        sink.close(WS_CLOSE_UNAUTHORIZED, "invalid capability token");
         return true;
     }
 
     let display_name = match DisplayName::parse(raw_display_name) {
         Ok(name) => name,
         Err(err) => {
-            let _ = tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+            sink.send(ServerMessage::Error {
                 code: "invalid_display_name".to_owned(),
                 message: err.to_string(),
-            }));
+            });
             return false;
         }
     };
 
+    // Reclaim any TTL-expired lobby slots before checking MAX_LOBBY_WAITERS.
+    let _ = expire_pending_knocks_locked(st, now);
+
     if check_lobby_capacity(st.lobby.len()).is_err() {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_CAPACITY,
-            reason: "lobby full",
-        });
+        sink.close(WS_CLOSE_CAPACITY, "lobby full");
         return true;
     }
 
     let Ok(peer_id) = PeerId::generate() else {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_GOING_AWAY,
-            reason: "rng failure",
-        });
-        return true;
-    };
-
-    let payload = AdmitPeerPayload::new(st.room_id, peer_id, &display_name, client_ip);
-    let Ok(payload_bytes) = payload.to_canonical_bytes() else {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_GOING_AWAY,
-            reason: "internal serialization error",
-        });
+        sink.close(WS_CLOSE_GOING_AWAY, "rng failure");
         return true;
     };
 
@@ -835,14 +966,11 @@ fn handle_knock(
         st.room_id,
         peer_id,
         &display_name,
-        client_ip,
-        user_agent,
+        client.ip,
+        client.user_agent,
         now,
     ) else {
-        let _ = tx.try_send(OutboundCommand::Close {
-            code: WS_CLOSE_GOING_AWAY,
-            reason: "approval staging failed",
-        });
+        sink.close(WS_CLOSE_GOING_AWAY, "approval staging failed");
         return true;
     };
 
@@ -852,21 +980,19 @@ fn handle_knock(
         LobbyEntry {
             peer_id,
             display_name,
-            client_ip,
+            client_ip: client.ip,
             approval_id,
-            payload_bytes,
-            state: PeerState::Knocking,
-            tx: tx.clone(),
+            sink: sink.clone(),
         },
     );
     st.approval_to_peer.insert(approval_id, peer_id);
     *conn_peer = Some(peer_id);
 
     // Pre-admission response: ZERO exposure of peers, peer count, SDP, or ICE servers.
-    let _ = tx.try_send(OutboundCommand::Send(ServerMessage::LobbyWaiting {
+    sink.send(ServerMessage::LobbyWaiting {
         peer_id,
         approval_id,
-    }));
+    });
     false
 }
 
@@ -874,73 +1000,66 @@ fn handle_signal_relay<F>(
     st: &HubState,
     conn_peer: Option<PeerId>,
     raw_to: &str,
-    sender_tx: &mpsc::Sender<OutboundCommand>,
+    sender_sink: &PeerSink,
     build_msg: F,
 ) where
     F: FnOnce(PeerId) -> ServerMessage,
 {
     let Some(from_id) = conn_peer else {
-        let _ = sender_tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+        sender_sink.send(ServerMessage::Error {
             code: "not_admitted".to_owned(),
             message: "peer must be admitted before signaling".to_owned(),
-        }));
+        });
         return;
     };
     if !st.admitted.contains_key(&from_id) {
-        let _ = sender_tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+        sender_sink.send(ServerMessage::Error {
             code: "not_admitted".to_owned(),
             message: "peer must be admitted before signaling".to_owned(),
-        }));
+        });
         return;
     }
 
     let Ok(target_id) = PeerId::parse(raw_to) else {
-        let _ = sender_tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+        sender_sink.send(ServerMessage::Error {
             code: "invalid_target".to_owned(),
             message: "invalid target peer_id".to_owned(),
-        }));
+        });
         return;
     };
     if target_id == from_id {
-        let _ = sender_tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+        sender_sink.send(ServerMessage::Error {
             code: "invalid_target".to_owned(),
             message: "cannot relay signaling message to self".to_owned(),
-        }));
+        });
         return;
     }
 
     let Some(target) = st.admitted.get(&target_id) else {
-        let _ = sender_tx.try_send(OutboundCommand::Send(ServerMessage::Error {
+        sender_sink.send(ServerMessage::Error {
             code: "unknown_peer".to_owned(),
             message: "target peer is not admitted".to_owned(),
-        }));
+        });
         return;
     };
 
-    let _ = target
-        .tx
-        .try_send(OutboundCommand::Send(build_msg(from_id)));
+    target.sink.send(build_msg(from_id));
 }
 
-fn handle_resume(st: &HubState, raw_token: &str, tx: &mpsc::Sender<OutboundCommand>) {
+fn handle_resume(st: &HubState, raw_token: &str, sink: &PeerSink) {
     if let Ok(token) = SessionToken::parse(raw_token) {
         let digest = token.revocation_digest();
         if st.revoked_session_digests.contains(&digest) {
-            let _ = tx.try_send(OutboundCommand::Close {
-                code: WS_CLOSE_KICKED,
-                reason: "session token revoked",
-            });
+            sink.close(WS_CLOSE_KICKED, "session token revoked");
             return;
         }
     }
-    let _ = tx.try_send(OutboundCommand::Close {
-        code: WS_CLOSE_UNAUTHORIZED,
-        reason: "invalid session token",
-    });
+    sink.close(WS_CLOSE_UNAUTHORIZED, "invalid session token");
 }
 
 /// Runs a single WebSocket signaling connection with integrated heartbeat (`25s`/`10s`),
-/// `64 KiB` frame enforcement (`1009`), room teardown (`1001`), and `SignalingHub` dispatch.
+/// `64 KiB` frame enforcement (`1009`), room teardown (`1001`), and non-droppable
+/// out-of-band `4001`/`4003`/`4008`/`4009` close signaling.
 pub async fn run_signaling_session(
     mut socket: WebSocket,
     cfg: HeartbeatConfig,
@@ -959,7 +1078,7 @@ pub async fn run_signaling_session(
         return WsCloseReason::Shutdown;
     }
 
-    let (outbound_tx, mut outbound_rx) = mpsc::channel::<OutboundCommand>(OUTBOUND_QUEUE_CAPACITY);
+    let (peer_sink, mut outbound_rx, mut close_rx) = PeerSink::channel();
     let mut conn_peer: Option<PeerId> = None;
 
     let ping_interval = cfg.ping_interval.max(Duration::from_millis(1));
@@ -986,23 +1105,31 @@ pub async fn run_signaling_session(
                 break WsCloseReason::Shutdown;
             }
 
+            // Out-of-band close channel has strictly higher priority than data frames so
+            // `kick_peer` (4008) / `deny_peer` (4003) can never be starved by a full queue.
+            close_cmd = async {
+                let _ = close_rx.wait_for(Option::is_some).await;
+                *close_rx.borrow()
+            } => {
+                if let Some((code, reason)) = close_cmd {
+                    let _ = socket
+                        .send(Message::Close(Some(CloseFrame {
+                            code,
+                            reason: reason.into(),
+                        })))
+                        .await;
+                }
+                break WsCloseReason::PeerClosed;
+            }
+
             outbound = outbound_rx.recv() => {
                 match outbound {
-                    Some(OutboundCommand::Send(msg)) => {
+                    Some(msg) => {
                         if let Ok(text) = serde_json::to_string(&msg)
                             && socket.send(Message::Text(text.into())).await.is_err()
                         {
                             break WsCloseReason::TransportError;
                         }
-                    }
-                    Some(OutboundCommand::Close { code, reason }) => {
-                        let _ = socket
-                            .send(Message::Close(Some(CloseFrame {
-                                code,
-                                reason: reason.into(),
-                            })))
-                            .await;
-                        break WsCloseReason::PeerClosed;
                     }
                     None => break WsCloseReason::Shutdown,
                 }
@@ -1058,28 +1185,18 @@ pub async fn run_signaling_session(
                                             client_msg,
                                             client_ip,
                                             user_agent.as_deref(),
-                                            &outbound_tx,
+                                            &peer_sink,
                                             Instant::now(),
                                         );
                                         if should_close {
-                                            // Drain the queued Close command immediately.
-                                            while let Ok(cmd) = outbound_rx.try_recv() {
-                                                match cmd {
-                                                    OutboundCommand::Send(m) => {
-                                                        if let Ok(s) = serde_json::to_string(&m) {
-                                                            let _ = socket.send(Message::Text(s.into())).await;
-                                                        }
-                                                    }
-                                                    OutboundCommand::Close { code, reason } => {
-                                                        let _ = socket
-                                                            .send(Message::Close(Some(CloseFrame {
-                                                                code,
-                                                                reason: reason.into(),
-                                                            })))
-                                                            .await;
-                                                        break;
-                                                    }
-                                                }
+                                            let close_cmd = *close_rx.borrow();
+                                            if let Some((code, reason)) = close_cmd {
+                                                let _ = socket
+                                                    .send(Message::Close(Some(CloseFrame {
+                                                        code,
+                                                        reason: reason.into(),
+                                                    })))
+                                                    .await;
                                             }
                                             break WsCloseReason::PeerClosed;
                                         }
@@ -1166,6 +1283,33 @@ mod tests {
         let extra_host =
             r#"{"type":"host_join","host_seat_token":"abc","display_name":"H","role":"host"}"#;
         assert!(serde_json::from_str::<ClientMessage>(extra_host).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn debug_redacts_tokens_and_turn_credentials() -> Result<(), PeerError> {
+        let knock = ClientMessage::Knock {
+            capability_token: "SUPER_SECRET_CAP_TOKEN".to_owned(),
+            display_name: "Alice".to_owned(),
+        };
+        let dbg_knock = format!("{knock:?}");
+        assert!(dbg_knock.contains(REDACTED));
+        assert!(!dbg_knock.contains("SUPER_SECRET_CAP_TOKEN"));
+
+        let admitted = ServerMessage::Admitted {
+            peer_id: PeerId::generate()?,
+            session_token: "SUPER_SECRET_SESSION_TOKEN".to_owned(),
+            ice_servers: vec![IceServer {
+                urls: vec!["turns:turn.example.net:5349".to_owned()],
+                username: Some("u".to_owned()),
+                credential: Some("SUPER_SECRET_TURN_CRED".to_owned()),
+            }],
+            peers: Vec::new(),
+        };
+        let dbg_admitted = format!("{admitted:?}");
+        assert!(dbg_admitted.contains(REDACTED));
+        assert!(!dbg_admitted.contains("SUPER_SECRET_SESSION_TOKEN"));
+        assert!(!dbg_admitted.contains("SUPER_SECRET_TURN_CRED"));
         Ok(())
     }
 

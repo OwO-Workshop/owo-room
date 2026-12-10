@@ -19,12 +19,11 @@ use owo_room_core::token::{CapabilityToken, RoomId};
 use owo_room_server::listener::{RoomServer, StartRoomParams};
 use owo_room_server::rate_limit::RateLimitConfig;
 use owo_room_server::signaling::{
-    ClientMessage, DEFAULT_STUN_SERVERS, OutboundCommand, PeerLeaveReason, ServerMessage,
-    SignalingError, SignalingHub, WS_CLOSE_ADMISSION_DENIED, WS_CLOSE_CAPACITY, WS_CLOSE_KICKED,
+    ClientMessage, DEFAULT_STUN_SERVERS, PeerLeaveReason, PeerSink, ServerMessage, SignalingError,
+    SignalingHub, WS_CLOSE_ADMISSION_DENIED, WS_CLOSE_CAPACITY, WS_CLOSE_KICKED,
     WS_CLOSE_UNAUTHORIZED, resolve_ice_servers,
 };
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as ClientMsg;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
@@ -135,7 +134,7 @@ async fn full_ws_flow_host_join_invalid_knock_valid_knock_admit_and_5_peer_mesh_
     )
     .await?;
     let (_, host_msg) = recv_server_msg(&mut host_ws).await?;
-    let host_peer_id = match host_msg {
+    let host_peer_id = match &host_msg {
         ServerMessage::Admitted {
             peer_id,
             session_token,
@@ -145,7 +144,7 @@ async fn full_ws_flow_host_join_invalid_knock_valid_knock_admit_and_5_peer_mesh_
             assert!(!session_token.is_empty());
             assert_eq!(ice_servers[0].urls.len(), DEFAULT_STUN_SERVERS.len());
             assert!(peers.is_empty());
-            peer_id
+            *peer_id
         }
         other => return Err(format!("expected Host Admitted, got {other:?}").into()),
     };
@@ -232,15 +231,15 @@ async fn full_ws_flow_host_join_invalid_knock_valid_knock_admit_and_5_peer_mesh_
     assert_eq!(admitted1, guest1_id);
 
     let (_, g1_admit) = recv_server_msg(&mut guest1_ws).await?;
-    match g1_admit {
+    match &g1_admit {
         ServerMessage::Admitted {
             peer_id,
             session_token,
             ice_servers,
             peers,
         } => {
-            assert_eq!(peer_id, guest1_id);
-            assert!(SessionToken::parse(&session_token).is_ok());
+            assert_eq!(*peer_id, guest1_id);
+            assert!(SessionToken::parse(session_token).is_ok());
             assert_eq!(ice_servers[0].urls[0], DEFAULT_STUN_SERVERS[0]);
             assert_eq!(peers.len(), 1);
             assert_eq!(peers[0].peer_id, host_peer_id);
@@ -250,7 +249,7 @@ async fn full_ws_flow_host_join_invalid_knock_valid_knock_admit_and_5_peer_mesh_
     }
 
     let (_, host_joined1) = recv_server_msg(&mut host_ws).await?;
-    match host_joined1 {
+    match &host_joined1 {
         ServerMessage::PeerJoined { peer } => {
             assert_eq!(peer.peer_id, guest1_id);
             assert_eq!(peer.display_name, "Alice");
@@ -457,8 +456,8 @@ async fn kick_peer_closes_ws_4008_broadcasts_peer_left_and_rejects_revoked_token
     };
     hub.admit_peer(aid, Instant::now())?;
     let (_, admit_msg) = recv_server_msg(&mut guest_ws).await?;
-    let revoked_token_str = match admit_msg {
-        ServerMessage::Admitted { session_token, .. } => session_token,
+    let revoked_token_str = match &admit_msg {
+        ServerMessage::Admitted { session_token, .. } => session_token.clone(),
         other => return Err(format!("expected Admitted, got {other:?}").into()),
     };
     let _ = recv_server_msg(&mut host_ws).await?;
@@ -598,7 +597,7 @@ fn sim_concurrent_5_admitted_16_knocking_flood_interleaved_lifecycle() -> TestRe
     let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
 
     // Host seat joins directly
-    let (host_tx, mut host_rx) = mpsc::channel(64);
+    let (host_sink, mut host_rx, _host_close_rx) = PeerSink::channel();
     let mut host_peer = None;
     assert!(!hub.handle_client_message(
         &mut host_peer,
@@ -608,7 +607,7 @@ fn sim_concurrent_5_admitted_16_knocking_flood_interleaved_lifecycle() -> TestRe
         },
         ip,
         Some("SimHost/1.0"),
-        &host_tx,
+        &host_sink,
         t0,
     ));
     let host_id = host_peer.ok_or("host not joined")?;
@@ -616,7 +615,7 @@ fn sim_concurrent_5_admitted_16_knocking_flood_interleaved_lifecycle() -> TestRe
 
     // Flood 50 invalid-token knocks -> 0 cards staged, 0 lobby slots
     for i in 0..50u32 {
-        let (tx, mut rx) = mpsc::channel(8);
+        let (sink, _rx, close_rx) = PeerSink::channel();
         let mut peer = None;
         let bad_cap = CapabilityToken::generate()?.encode();
         assert!(hub.handle_client_message(
@@ -627,29 +626,21 @@ fn sim_concurrent_5_admitted_16_knocking_flood_interleaved_lifecycle() -> TestRe
             },
             ip,
             Some("FloodBot/1.0"),
-            &tx,
+            &sink,
             t0,
         ));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(OutboundCommand::Close {
-                code: WS_CLOSE_UNAUTHORIZED,
-                ..
-            })
-        ));
+        assert_eq!(
+            close_rx.borrow().map(|(c, _)| c),
+            Some(WS_CLOSE_UNAUTHORIZED)
+        );
     }
     assert_eq!(hub.total_staged_approvals(), 0);
     assert!(hub.pending_knocks().is_empty());
 
     // Queue 16 valid knocking waiters
-    let mut waiters: Vec<(
-        PeerId,
-        ApprovalId,
-        mpsc::Sender<OutboundCommand>,
-        mpsc::Receiver<OutboundCommand>,
-    )> = Vec::new();
+    let mut waiters = Vec::with_capacity(MAX_LOBBY_WAITERS);
     for i in 0..MAX_LOBBY_WAITERS {
-        let (tx, mut rx) = mpsc::channel(64);
+        let (sink, mut rx, close_rx) = PeerSink::channel();
         let mut peer = None;
         assert!(!hub.handle_client_message(
             &mut peer,
@@ -659,17 +650,17 @@ fn sim_concurrent_5_admitted_16_knocking_flood_interleaved_lifecycle() -> TestRe
             },
             ip,
             Some("SimGuest/1.0"),
-            &tx,
+            &sink,
             t0,
         ));
-        let Ok(OutboundCommand::Send(ServerMessage::LobbyWaiting {
+        let Ok(ServerMessage::LobbyWaiting {
             peer_id,
             approval_id,
-        })) = rx.try_recv()
+        }) = rx.try_recv()
         else {
             return Err("expected LobbyWaiting".into());
         };
-        waiters.push((peer_id, approval_id, tx, rx));
+        waiters.push((peer_id, approval_id, sink, rx, close_rx));
     }
     assert_eq!(hub.pending_knocks().len(), MAX_LOBBY_WAITERS);
 
@@ -679,21 +670,25 @@ fn sim_concurrent_5_admitted_16_knocking_flood_interleaved_lifecycle() -> TestRe
     }
     assert_eq!(hub.admitted_peers().len(), MAX_PEERS);
 
-    // Deny waiters 4..8 -> Close 4003
-    for waiter in waiters.iter_mut().take(8).skip(4) {
+    // Deny waiters 4..8 -> Close 4003 even if a peer floods its own outbound data queue
+    for _ in 0..100 {
+        waiters[4].2.send(ServerMessage::Error {
+            code: "flood".to_owned(),
+            message: "fill data queue".to_owned(),
+        });
+    }
+    for waiter in waiters.iter().take(8).skip(4) {
         hub.deny_peer(waiter.1, t0 + Duration::from_secs(2))?;
-        assert!(matches!(
-            waiter.3.try_recv(),
-            Ok(OutboundCommand::Close {
-                code: WS_CLOSE_ADMISSION_DENIED,
-                ..
-            })
-        ));
+        assert_eq!(
+            waiter.4.borrow().map(|(c, _)| c),
+            Some(WS_CLOSE_ADMISSION_DENIED)
+        );
     }
 
     // Mid-handshake kick of admitted guest 0 -> Close 4008, then room has 4 admitted peers
     let kicked_id = waiters[0].0;
     hub.kick_peer(kicked_id)?;
+    assert_eq!(waiters[0].4.borrow().map(|(c, _)| c), Some(WS_CLOSE_KICKED));
     assert_eq!(hub.admitted_peers().len(), 4);
 
     // Kicked guest attempting to relay SignalOffer is blocked with Close 4008
@@ -710,19 +705,42 @@ fn sim_concurrent_5_admitted_16_knocking_flood_interleaved_lifecycle() -> TestRe
         t0 + Duration::from_secs(3),
     ));
 
-    // Expire remaining knocking waiters 8..16 at t0 + 120s -> Close 4003
-    let expired = hub.expire_pending_knocks(t0 + Duration::from_secs(120));
-    assert_eq!(expired.len(), 8);
-    for waiter in waiters.iter_mut().take(16).skip(8) {
-        assert!(matches!(
-            waiter.3.try_recv(),
-            Ok(OutboundCommand::Close {
-                code: WS_CLOSE_ADMISSION_DENIED,
-                ..
-            })
-        ));
+    // Disconnecting a knocking waiter consumes its approval card (never returns PayloadMismatch)
+    let disc_waiter_id = waiters[8].0;
+    let disc_approval_id = waiters[8].1;
+    hub.on_disconnect(disc_waiter_id);
+    assert!(matches!(
+        hub.admit_peer(disc_approval_id, t0 + Duration::from_secs(4)),
+        Err(SignalingError::Approval(ApprovalError::AlreadyConsumed {
+            state: ApprovalCardState::Denied
+        }))
+    ));
+
+    // Expire remaining knocking waiters 9..16 via handle_knock at t0 + 120s -> auto-reclaimed!
+    let (fresh_sink, mut fresh_rx, _fresh_close) = PeerSink::channel();
+    let mut fresh_peer = None;
+    assert!(!hub.handle_client_message(
+        &mut fresh_peer,
+        ClientMessage::Knock {
+            capability_token: cap.encode().as_str().to_owned(),
+            display_name: "FreshAfterExpiry".to_owned(),
+        },
+        ip,
+        Some("SimGuest/2.0"),
+        &fresh_sink,
+        t0 + Duration::from_secs(120),
+    ));
+    assert!(matches!(
+        fresh_rx.try_recv(),
+        Ok(ServerMessage::LobbyWaiting { .. })
+    ));
+    for waiter in waiters.iter().take(16).skip(9) {
+        assert_eq!(
+            waiter.4.borrow().map(|(c, _)| c),
+            Some(WS_CLOSE_ADMISSION_DENIED)
+        );
     }
-    assert!(hub.pending_knocks().is_empty());
+    assert_eq!(hub.pending_knocks().len(), 1);
 
     // Disconnect admitted guest 1 -> leaves 3 admitted peers
     hub.on_disconnect(waiters[1].0);
@@ -775,7 +793,7 @@ fn fuzz_adversarial_signaling_and_approval_boundaries() -> TestResult {
     );
     for _ in 0..25 {
         let forged = HostSeatToken::generate()?.encode();
-        let (tx, mut rx) = mpsc::channel(4);
+        let (sink, _rx, close_rx) = PeerSink::channel();
         let mut conn = None;
         assert!(hub.handle_client_message(
             &mut conn,
@@ -785,16 +803,13 @@ fn fuzz_adversarial_signaling_and_approval_boundaries() -> TestResult {
             },
             ip,
             None,
-            &tx,
+            &sink,
             now,
         ));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(OutboundCommand::Close {
-                code: WS_CLOSE_UNAUTHORIZED,
-                ..
-            })
-        ));
+        assert_eq!(
+            close_rx.borrow().map(|(c, _)| c),
+            Some(WS_CLOSE_UNAUTHORIZED)
+        );
     }
     assert!(hub.admitted_peers().is_empty());
 

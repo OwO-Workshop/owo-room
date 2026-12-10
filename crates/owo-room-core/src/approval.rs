@@ -23,9 +23,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use subtle::ConstantTimeEq;
 use thiserror::Error;
 
-use crate::paths::{
-    PathError, ensure_dir_0700, open_dir_nofollow, path_to_cstring, verify_no_symlink_ancestors,
-};
+use crate::paths::{PathError, ensure_dir_0700, open_dir_nofollow, path_to_cstring};
 use crate::peer::{DisplayName, PeerId, decode_lower_hex_nibble, hex_nibble, sanitize_user_agent};
 use crate::token::RoomId;
 
@@ -430,7 +428,7 @@ impl AdmitApprovalStore {
     pub fn with_fallback_dir(dir: impl Into<PathBuf>) -> Self {
         Self::with_stager(
             DEFAULT_APPROVAL_TTL,
-            Box::new(OwoCtlOrFileStager::new(None, dir)),
+            Box::new(StandaloneFileStager::new(dir)),
         )
     }
 
@@ -500,9 +498,34 @@ impl AdmitApprovalStore {
         self.stage(ACTION_ADMIT_PEER, &payload_bytes, metadata, now)
     }
 
+    fn check_pending_mut(
+        &mut self,
+        id: ApprovalId,
+        now: Instant,
+    ) -> Result<&mut StoredApproval, ApprovalError> {
+        let Some(entry) = self.cards.get_mut(&id) else {
+            return Err(ApprovalError::NotFound);
+        };
+        if entry.card.state == ApprovalCardState::Expired {
+            return Err(ApprovalError::Expired);
+        }
+        if entry.card.state != ApprovalCardState::Pending {
+            return Err(ApprovalError::AlreadyConsumed {
+                state: entry.card.state,
+            });
+        }
+        if now >= entry.expires_at {
+            entry.card.state = ApprovalCardState::Expired;
+            let _ = self.stager.update_card(&entry.card);
+            return Err(ApprovalError::Expired);
+        }
+        Ok(entry)
+    }
+
     /// Atomically verifies the BLAKE3 payload binding and TTL, consuming the card as `Approved`.
     ///
-    /// Replays, expired cards, and tampered payloads all fail closed.
+    /// Replays, expired cards, and tampered payloads all fail closed. If the backing stager
+    /// fails to persist the transition, the in-memory card remains `Pending`.
     pub fn approve(
         &mut self,
         id: ApprovalId,
@@ -510,57 +533,40 @@ impl AdmitApprovalStore {
         payload: &[u8],
         now: Instant,
     ) -> Result<ApprovalCard, ApprovalError> {
-        let Some(entry) = self.cards.get_mut(&id) else {
-            return Err(ApprovalError::NotFound);
-        };
-        if entry.card.state == ApprovalCardState::Expired {
-            return Err(ApprovalError::Expired);
-        }
-        if entry.card.state != ApprovalCardState::Pending {
-            return Err(ApprovalError::AlreadyConsumed {
-                state: entry.card.state,
-            });
-        }
-        if now >= entry.expires_at {
-            entry.card.state = ApprovalCardState::Expired;
-            let _ = self.stager.update_card(&entry.card);
-            return Err(ApprovalError::Expired);
-        }
-
         let candidate_digest = compute_payload_digest(action, payload);
-        if !bool::from(entry.digest.ct_eq(&candidate_digest)) {
-            return Err(ApprovalError::PayloadMismatch);
-        }
+        let next = {
+            let entry = self.check_pending_mut(id, now)?;
+            if !bool::from(entry.digest.ct_eq(&candidate_digest)) {
+                return Err(ApprovalError::PayloadMismatch);
+            }
+            let mut next = entry.card.clone();
+            next.state = ApprovalCardState::Approved;
+            next
+        };
 
-        entry.card.state = ApprovalCardState::Approved;
-        let approved = entry.card.clone();
-        self.stager.update_card(&approved)?;
-        Ok(approved)
+        self.stager.update_card(&next)?;
+        if let Some(entry) = self.cards.get_mut(&id) {
+            entry.card = next.clone();
+        }
+        Ok(next)
     }
 
     /// Atomically consumes a pending card as `Denied`.
+    ///
+    /// If the backing stager fails to persist the transition, the in-memory card remains `Pending`.
     pub fn deny(&mut self, id: ApprovalId, now: Instant) -> Result<ApprovalCard, ApprovalError> {
-        let Some(entry) = self.cards.get_mut(&id) else {
-            return Err(ApprovalError::NotFound);
+        let next = {
+            let entry = self.check_pending_mut(id, now)?;
+            let mut next = entry.card.clone();
+            next.state = ApprovalCardState::Denied;
+            next
         };
-        if entry.card.state == ApprovalCardState::Expired {
-            return Err(ApprovalError::Expired);
-        }
-        if entry.card.state != ApprovalCardState::Pending {
-            return Err(ApprovalError::AlreadyConsumed {
-                state: entry.card.state,
-            });
-        }
-        if now >= entry.expires_at {
-            entry.card.state = ApprovalCardState::Expired;
-            let _ = self.stager.update_card(&entry.card);
-            return Err(ApprovalError::Expired);
-        }
 
-        entry.card.state = ApprovalCardState::Denied;
-        let denied = entry.card.clone();
-        self.stager.update_card(&denied)?;
-        Ok(denied)
+        self.stager.update_card(&next)?;
+        if let Some(entry) = self.cards.get_mut(&id) {
+            entry.card = next.clone();
+        }
+        Ok(next)
     }
 
     /// Transitions all pending cards whose TTL has elapsed to `Expired` and returns them.
@@ -628,8 +634,10 @@ fn write_bytes_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), ApprovalErro
         })
     })?;
 
-    verify_no_symlink_ancestors(path)?;
+    // `open_dir_nofollow` validates all ancestors have no symlinks and opens `parent` safely.
     let dir_fd = open_dir_nofollow(parent)?;
+    let c_dest = path_to_cstring(Path::new(file_name))?;
+    reject_symlink_at(&dir_fd, &c_dest, path)?;
 
     let seq = APPROVAL_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
@@ -683,7 +691,7 @@ fn write_bytes_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), ApprovalErro
         })?;
     drop(tmp_file);
 
-    let c_dest = path_to_cstring(Path::new(file_name))?;
+    reject_symlink_at(&dir_fd, &c_dest, path)?;
     // SAFETY: `dir_fd` is valid and both names are valid NUL-terminated relative C strings.
     if unsafe {
         libc::renameat(
@@ -703,6 +711,28 @@ fn write_bytes_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), ApprovalErro
 
     // SAFETY: `dir_fd` is a valid open directory fd; best-effort fsync for rename durability.
     let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
+    Ok(())
+}
+
+fn reject_symlink_at(dir_fd: &OwnedFd, c_name: &CString, path: &Path) -> Result<(), ApprovalError> {
+    let mut stat_buf: libc::stat = unsafe {
+        // SAFETY: `libc::stat` is a plain C struct; zero-initialization is valid before `fstatat`.
+        std::mem::zeroed()
+    };
+    // SAFETY: `dir_fd` is a valid directory fd and `c_name` is NUL-terminated.
+    let rc = unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_name.as_ptr(),
+            &mut stat_buf,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc == 0 && (stat_buf.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(ApprovalError::Path(PathError::SymlinkRejected {
+            path: path.to_path_buf(),
+        }));
+    }
     Ok(())
 }
 
@@ -900,6 +930,48 @@ mod tests {
         assert_eq!(persisted_after.state, ApprovalCardState::Denied);
 
         let _ = std::fs::remove_dir_all(&base);
+        Ok(())
+    }
+
+    #[test]
+    fn failing_stager_update_preserves_pending_state() -> Result<(), Box<dyn std::error::Error>> {
+        struct FailUpdateStager;
+        impl ApprovalStager for FailUpdateStager {
+            fn stage_card(&self, _card: &ApprovalCard) -> Result<(), ApprovalError> {
+                Ok(())
+            }
+            fn update_card(&self, _card: &ApprovalCard) -> Result<(), ApprovalError> {
+                Err(ApprovalError::Io {
+                    path: PathBuf::from("/nonexistent"),
+                    source: io::Error::other("simulated disk failure"),
+                })
+            }
+        }
+
+        let mut store =
+            AdmitApprovalStore::with_stager(DEFAULT_APPROVAL_TTL, Box::new(FailUpdateStager));
+        let now = Instant::now();
+        let room_id = RoomId::generate()?;
+        let peer_id = PeerId::generate()?;
+        let name = DisplayName::parse("Carol")?;
+        let ip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9));
+
+        let card = store.stage_admit_peer(room_id, peer_id, &name, ip, None, now)?;
+        let exact = AdmitPeerPayload::new(room_id, peer_id, &name, ip).to_canonical_bytes()?;
+        assert!(
+            store
+                .approve(card.approval_id, ACTION_ADMIT_PEER, &exact, now)
+                .is_err()
+        );
+        assert_eq!(
+            store.get(card.approval_id).map(|c| c.state),
+            Some(ApprovalCardState::Pending)
+        );
+        assert!(store.deny(card.approval_id, now).is_err());
+        assert_eq!(
+            store.get(card.approval_id).map(|c| c.state),
+            Some(ApprovalCardState::Pending)
+        );
         Ok(())
     }
 }

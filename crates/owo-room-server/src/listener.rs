@@ -48,6 +48,9 @@ pub const GUEST_CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style
 /// Keeps total teardown strictly below the `250ms` SLA.
 const TEARDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(120);
 
+/// Periodic sweep interval for expiring `120s`-TTL knocking-room Pillar 5 cards.
+const KNOCK_REAPER_INTERVAL: Duration = Duration::from_secs(5);
+
 #[derive(Embed)]
 #[folder = "assets/"]
 struct GuestAssets;
@@ -228,6 +231,7 @@ struct RunningServer {
     http_shutdown_tx: Option<oneshot::Sender<()>>,
     ws_shutdown_tx: watch::Sender<bool>,
     server_task: JoinHandle<()>,
+    reaper_task: JoinHandle<()>,
     ws_tasks: Arc<Mutex<JoinSet<()>>>,
     socket_cap: SocketCap,
     signaling: Arc<SignalingHub>,
@@ -240,6 +244,7 @@ impl Drop for RunningServer {
         if let Some(tx) = self.http_shutdown_tx.take() {
             let _ = tx.send(());
         }
+        self.reaper_task.abort();
         self.server_task.abort();
         if let Ok(mut guard) = self.ws_tasks.lock() {
             guard.abort_all();
@@ -389,12 +394,29 @@ impl RoomServer {
                 .await;
         });
 
+        let reaper_hub = Arc::clone(&signaling);
+        let mut reaper_shutdown = ws_shutdown_tx.subscribe();
+        let reaper_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(KNOCK_REAPER_INTERVAL);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = async { let _ = reaper_shutdown.wait_for(|&stopped| stopped).await; } => break,
+                    _ = ticker.tick() => {
+                        let _ = reaper_hub.expire_pending_knocks(std::time::Instant::now());
+                    }
+                }
+            }
+        });
+
         let _ = self.lifecycle.finish_start()?;
         self.running = Some(RunningServer {
             local_addr,
             http_shutdown_tx: Some(http_shutdown_tx),
             ws_shutdown_tx,
             server_task,
+            reaper_task,
             ws_tasks,
             socket_cap,
             signaling,
@@ -417,6 +439,9 @@ impl RoomServer {
             if let Some(tx) = running.http_shutdown_tx.take() {
                 let _ = tx.send(());
             }
+
+            running.reaper_task.abort();
+            let _ = (&mut running.reaper_task).await;
 
             // 2. Drain active WebSocket tasks and the server task within TEARDOWN_DRAIN_TIMEOUT.
             let mut drained_ws = take_ws_tasks(&running.ws_tasks);
