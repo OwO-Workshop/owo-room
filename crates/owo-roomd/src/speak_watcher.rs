@@ -330,6 +330,14 @@ impl SpeakWatcherShared {
         guard.subscribers.push(tx);
         rx
     }
+
+    fn clear_subscribers(&self) {
+        let mut guard = match self.inner.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.subscribers.clear();
+    }
 }
 
 /// Single shared background watcher slot for `OwO Speak` recording state.
@@ -409,6 +417,7 @@ impl SpeakWatcher {
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        self.shared.clear_subscribers();
     }
 }
 

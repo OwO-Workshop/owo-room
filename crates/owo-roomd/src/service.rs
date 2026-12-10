@@ -34,6 +34,7 @@ use crate::daemon::{
     CONNECTION_IO_TIMEOUT, ConnectionGate, MAX_CONNECTIONS, SessionGuard,
     set_current_thread_utility_qos,
 };
+use crate::mux_sync::{MuxSyncConfig, MuxSyncHandle};
 use crate::policy::{CallerContext, ClaimedActor, RoomPolicy};
 use crate::speak_watcher::{SpeakWatcher, SpeakWatcherConfig};
 
@@ -67,6 +68,8 @@ pub struct RoomServiceConfig {
     pub owod_socket_path: Option<PathBuf>,
     /// Optional Pillar 1 fallback `speak/control.sock` path (defaults to `~/Library/Application Support/owo/speak/control.sock`).
     pub speak_socket_path: Option<PathBuf>,
+    /// Optional `OwO Mux` `control.sock` path for live sidebar session sync (`None` disables sync).
+    pub mux_socket_path: Option<PathBuf>,
     /// Optional standalone `0600` directory for persisted Pillar 5 `apr_<hex>.json` approval cards.
     pub approvals_dir: Option<PathBuf>,
     /// Optional `mcp-policy.toml` path for fail-closed policy enforcement.
@@ -94,6 +97,7 @@ impl RoomServiceConfig {
             config_path,
             owod_socket_path: None,
             speak_socket_path: None,
+            mux_socket_path: None,
             approvals_dir: None,
             policy_path: None,
             launchd: false,
@@ -306,6 +310,19 @@ pub fn run_daemon(
     shutdown: Arc<AtomicBool>,
     session_guard: SessionGuard,
 ) -> Result<(), ServiceError> {
+    let mut mux_cfg = MuxSyncConfig::new(cfg.mux_socket_path.clone());
+    mux_cfg.peer_policy = cfg.peer_policy.clone();
+    let mux_sync = MuxSyncHandle::new(mux_cfg);
+    run_daemon_with_mux(cfg, shutdown, session_guard, mux_sync)
+}
+
+/// Runs the full `libexec/owo-roomd` daemon lifecycle using a caller-supplied [`MuxSyncHandle`].
+pub fn run_daemon_with_mux(
+    cfg: RoomServiceConfig,
+    shutdown: Arc<AtomicBool>,
+    session_guard: SessionGuard,
+    mux_sync: MuxSyncHandle,
+) -> Result<(), ServiceError> {
     // Hard invariant: idle daemon skeleton binds zero TCP/UDP/HTTPS/WSS ports.
     const { assert!(ZERO_IDLE_PORTS) };
 
@@ -385,8 +402,34 @@ pub fn run_daemon(
     let dispatcher = match speak_watcher.as_ref() {
         Some(watcher) => base_dispatcher
             .with_speak_state(watcher.handle())
-            .with_speak_bridge(speak_bridge),
-        None => base_dispatcher.with_speak_bridge(speak_bridge),
+            .with_speak_bridge(speak_bridge)
+            .with_mux_sync(mux_sync.clone()),
+        None => base_dispatcher
+            .with_speak_bridge(speak_bridge)
+            .with_mux_sync(mux_sync.clone()),
+    };
+
+    let mux_speak_bridge_handle = if cfg.mux_socket_path.is_some()
+        && let Some(watcher) = speak_watcher.as_ref()
+    {
+        let rx = watcher.subscribe();
+        let disp = dispatcher.clone();
+        match thread::Builder::new()
+            .name("owo-room-mux-speak-sync".to_owned())
+            .spawn(move || {
+                let _ = set_current_thread_utility_qos();
+                while rx.recv().is_ok() {
+                    disp.sync_mux_state();
+                }
+            }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                eprintln!("owo-roomd: mux speak sync bridge disabled: {err}");
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let ctl_handle = if let Some(owod_sock) = cfg.owod_socket_path.clone() {
@@ -515,10 +558,16 @@ pub fn run_daemon(
     if let Some(watcher) = speak_watcher {
         watcher.stop();
     }
+    if let Some(bridge) = mux_speak_bridge_handle {
+        let _ = bridge.join();
+    }
 
     for worker in workers {
         let _ = worker.join();
     }
+
+    // Release any active OwO Mux session before exiting on SIGTERM / SIGINT / update.drain.
+    mux_sync.shutdown();
 
     // `listener` drops here, unlinking owned `control.sock` and releasing `flock`.
     drop(listener);
