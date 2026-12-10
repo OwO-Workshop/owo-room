@@ -1,3 +1,7 @@
+<p align="center">
+  <img src=".owo-spec/assets/product-icons/svg/owo-room.svg" alt="OwO Room logo" width="96" height="96">
+</p>
+
 # OwO Room (`OwO-Workshop/owo-room`)
 
 Local-first, zero-cloud direct P2P WebRTC voice, video, screen-share, and terminal co-working room daemon in **The OwO Line** (`OwO-Workshop`), built natively for Apple Silicon Macs (`aarch64-apple-darwin`).
