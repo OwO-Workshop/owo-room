@@ -178,19 +178,16 @@ struct RawMcpPolicy {
     default_action: Option<ServicePolicyTier>,
     #[serde(default)]
     fail_closed_on_invalid: Option<bool>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    immutable_via_mcp: Option<bool>,
+    #[serde(default, rename = "immutable_via_mcp")]
+    _immutable_via_mcp: Option<bool>,
     #[serde(default)]
     services: BTreeMap<String, toml::Value>,
     #[serde(default)]
     actions: BTreeMap<String, ActionPolicyDecision>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    profiles: BTreeMap<String, toml::Value>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    audit: Option<toml::Value>,
+    #[serde(default, rename = "profiles")]
+    _profiles: BTreeMap<String, toml::Value>,
+    #[serde(default, rename = "audit")]
+    _audit: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -200,12 +197,10 @@ struct RawServicePolicy {
     mode: Option<ServicePolicyTier>,
     #[serde(default)]
     actions: BTreeMap<String, ActionPolicyDecision>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    require_touch_id: Option<bool>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    deny_pty_descendants: Option<bool>,
+    #[serde(default, rename = "require_touch_id")]
+    _require_touch_id: Option<bool>,
+    #[serde(default, rename = "deny_pty_descendants")]
+    _deny_pty_descendants: Option<bool>,
 }
 
 /// Parsed fail-closed defense-in-depth policy state for `services.room`.
