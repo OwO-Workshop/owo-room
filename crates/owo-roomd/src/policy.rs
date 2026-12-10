@@ -96,6 +96,7 @@ pub enum ServicePolicyTier {
     Allow,
     ReadOnly,
     PromptUser,
+    #[serde(alias = "off")]
     Deny,
 }
 
@@ -181,7 +182,7 @@ struct RawMcpPolicy {
     #[allow(dead_code)]
     immutable_via_mcp: Option<bool>,
     #[serde(default)]
-    services: BTreeMap<String, RawServicePolicy>,
+    services: BTreeMap<String, toml::Value>,
     #[serde(default)]
     actions: BTreeMap<String, ActionPolicyDecision>,
     #[serde(default)]
@@ -268,7 +269,13 @@ impl RoomPolicy {
 
         let default_mode = parsed.default_action.unwrap_or(ServicePolicyTier::Allow);
         let (room_mode, room_actions) = match parsed.services.get("room") {
-            Some(svc) => (svc.mode.unwrap_or(default_mode), svc.actions.clone()),
+            Some(raw_room) => {
+                let svc: RawServicePolicy = raw_room
+                    .clone()
+                    .try_into()
+                    .map_err(|err: toml::de::Error| PolicyError::Parse(err.to_string()))?;
+                (svc.mode.unwrap_or(default_mode), svc.actions)
+            }
             None => (default_mode, BTreeMap::new()),
         };
 
@@ -313,11 +320,12 @@ impl RoomPolicy {
         })?;
 
         // SAFETY: `dir_fd` is a valid open directory fd and `c_name` is a NUL-terminated C string.
+        // `O_NONBLOCK` prevents blocking indefinitely if `path` is a FIFO/named pipe.
         let raw_fd = unsafe {
             libc::openat(
                 std::os::fd::AsRawFd::as_raw_fd(&dir_fd),
                 c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
             )
         };
         if raw_fd < 0 {
@@ -417,19 +425,17 @@ impl RoomPolicy {
             return Ok(PolicyDecision::AllowSafety);
         }
 
-        let PolicyState::Loaded {
-            room_mode,
-            room_actions,
-            top_actions,
-        } = &self.state
-        else {
-            let reason = match &self.state {
-                PolicyState::FailClosed { reason } => reason.clone(),
-                PolicyState::Loaded { .. } => "policy fail-closed".to_owned(),
-            };
-            return Ok(PolicyDecision::Deny {
-                reason: format!("policy fail-closed: {reason}"),
-            });
+        let (room_mode, room_actions, top_actions) = match &self.state {
+            PolicyState::Loaded {
+                room_mode,
+                room_actions,
+                top_actions,
+            } => (room_mode, room_actions, top_actions),
+            PolicyState::FailClosed { reason } => {
+                return Ok(PolicyDecision::Deny {
+                    reason: format!("policy fail-closed: {reason}"),
+                });
+            }
         };
 
         // Merge per-action overrides (stricter wins: deny > prompt-user > allow).

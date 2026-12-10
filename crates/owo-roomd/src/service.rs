@@ -246,10 +246,17 @@ impl ControlHandler for RoomService {
             "service/describe" => {
                 ctl_to_map(&self.dispatcher.service_describe()).map_err(|e| e.to_error_object())
             }
-            "ctl/call" | "tools/call" => self
+            "ctl/call" => self
                 .dispatcher
                 .handle_ctl_call(params, &default_caller)
                 .map_err(|e| e.to_error_object()),
+            "tools/call" => {
+                let mcp_caller =
+                    CallerContext::mcp(format!("pid:{}", peer.pid), ClaimedActor::Unspecified);
+                self.dispatcher
+                    .handle_ctl_call(params, &mcp_caller)
+                    .map_err(|e| e.to_error_object())
+            }
             "update.prepare" => {
                 let req: UpdatePrepareParams = serde_json::from_value(Value::Object(params))
                     .map_err(|err| {

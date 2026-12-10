@@ -236,19 +236,29 @@ pub fn serve_control_connection<H: ControlHandler>(
     // Auto-detect Service RPC v1 (NDJSON JSON-RPC 2.0 starting with '{') vs owo-ctl/v1
     // (u32 BE length-prefixed framing whose first byte is <= 0x00 for frames <= 256 KiB).
     let mut first_byte = [0u8; 1];
-    // SAFETY: `stream` is a valid connected UnixStream and `first_byte` is a valid 1-byte buffer.
-    let peeked = unsafe {
-        libc::recv(
-            stream.as_raw_fd(),
-            first_byte.as_mut_ptr().cast::<libc::c_void>(),
-            1,
-            libc::MSG_PEEK,
-        )
+    let peeked = loop {
+        // SAFETY: `stream` is a valid connected UnixStream and `first_byte` is a valid 1-byte buffer.
+        let rc = unsafe {
+            libc::recv(
+                stream.as_raw_fd(),
+                first_byte.as_mut_ptr().cast::<libc::c_void>(),
+                1,
+                libc::MSG_PEEK,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(ControlError::Io(err));
+        }
+        break rc;
     };
     if peeked == 0 {
         return Ok(());
     }
-    if peeked > 0 && first_byte[0] == b'{' {
+    if first_byte[0] == b'{' {
         return serve_service_rpc_v1(stream, peer, handler, shutdown, io_timeout);
     }
 
@@ -374,12 +384,19 @@ fn serve_service_rpc_v1<H: ControlHandler>(
         }
 
         let mut line = Vec::new();
+        // Allow up to MAX_CONTROL_FRAME_BYTES + 2 bytes for optional `\r\n` before enforcing cap.
         let n = reader
             .by_ref()
-            .take((MAX_CONTROL_FRAME_BYTES + 1) as u64)
+            .take((MAX_CONTROL_FRAME_BYTES + 3) as u64)
             .read_until(b'\n', &mut line)?;
         if n == 0 {
             return Ok(());
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
         }
         if line.len() > MAX_CONTROL_FRAME_BYTES {
             let err_resp = serde_json::json!({
@@ -395,12 +412,6 @@ fn serve_service_rpc_v1<H: ControlHandler>(
                 len: line.len(),
                 max: MAX_CONTROL_FRAME_BYTES,
             }));
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-        }
-        if line.last() == Some(&b'\r') {
-            line.pop();
         }
         if line.is_empty() {
             let err_resp = serde_json::json!({
@@ -446,6 +457,17 @@ fn serve_service_rpc_v1<H: ControlHandler>(
         };
 
         let id = req_obj.get("id").cloned().unwrap_or(Value::Null);
+        if let Some(ver) = req_obj.get("jsonrpc")
+            && ver.as_str() != Some("2.0")
+        {
+            let err_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "unsupported jsonrpc version (expected \"2.0\")" }
+            });
+            write_ndjson_line(&mut writer, &err_resp)?;
+            continue;
+        }
         let Some(method) = req_obj.get("method").and_then(Value::as_str) else {
             let err_resp = serde_json::json!({
                 "jsonrpc": "2.0",

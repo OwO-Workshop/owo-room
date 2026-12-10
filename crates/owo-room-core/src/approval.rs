@@ -606,8 +606,9 @@ impl AdmitApprovalStore {
         metadata: ApprovalCardMetadata,
         now: Instant,
     ) -> Result<ApprovalCard, ApprovalError> {
-        let requester = requester_id.into();
-        if requester.trim().is_empty() {
+        let requester_raw = requester_id.into();
+        let requester = requester_raw.trim().to_owned();
+        if requester.is_empty() {
             return Err(ApprovalError::EmptyActorIdentity);
         }
         let card = self.stage(action, canonical_payload, metadata, now)?;
@@ -627,7 +628,8 @@ impl AdmitApprovalStore {
         is_human: bool,
         now: Instant,
     ) -> Result<(ApprovalCard, ApprovalToken), ApprovalError> {
-        if confirmer_id.trim().is_empty() {
+        let confirmer = confirmer_id.trim();
+        if confirmer.is_empty() {
             return Err(ApprovalError::EmptyActorIdentity);
         }
         if !is_human {
@@ -636,7 +638,7 @@ impl AdmitApprovalStore {
 
         let next = {
             let entry = self.check_pending_mut(id, now)?;
-            if entry.requester_id.as_deref() == Some(confirmer_id) {
+            if entry.requester_id.as_deref() == Some(confirmer) {
                 return Err(ApprovalError::SelfApprovalRejected);
             }
             let mut next = entry.card.clone();
@@ -678,16 +680,16 @@ impl AdmitApprovalStore {
         if entry.card.state == ApprovalCardState::Expired {
             return Err(ApprovalError::Expired);
         }
+        if entry.card.state != ApprovalCardState::Approved {
+            return Err(ApprovalError::NotApproved {
+                state: entry.card.state,
+            });
+        }
         if now >= entry.expires_at {
             entry.card.state = ApprovalCardState::Expired;
             entry.single_use_token = None;
             let _ = self.stager.update_card(&entry.card);
             return Err(ApprovalError::Expired);
-        }
-        if entry.card.state != ApprovalCardState::Approved {
-            return Err(ApprovalError::NotApproved {
-                state: entry.card.state,
-            });
         }
         let Some(stored_token) = entry.single_use_token.as_ref() else {
             return Err(ApprovalError::TokenAlreadyUsed);
@@ -810,14 +812,18 @@ impl AdmitApprovalStore {
         Ok(next)
     }
 
-    /// Transitions all pending cards whose TTL has elapsed to `Expired` and returns them.
+    /// Transitions all pending cards whose TTL has elapsed to `Expired` and zeroizes any
+    /// unconsumed in-memory tokens on expired `Approved` cards.
     pub fn expire_stale(&mut self, now: Instant) -> Vec<ApprovalCard> {
         let mut expired = Vec::new();
         for entry in self.cards.values_mut() {
-            if entry.card.state == ApprovalCardState::Pending && now >= entry.expires_at {
-                entry.card.state = ApprovalCardState::Expired;
-                let _ = self.stager.update_card(&entry.card);
-                expired.push(entry.card.clone());
+            if now >= entry.expires_at {
+                entry.single_use_token = None;
+                if entry.card.state == ApprovalCardState::Pending {
+                    entry.card.state = ApprovalCardState::Expired;
+                    let _ = self.stager.update_card(&entry.card);
+                    expired.push(entry.card.clone());
+                }
             }
         }
         expired
@@ -1248,9 +1254,13 @@ mod tests {
         )?;
         assert_eq!(store.list().len(), 1);
 
-        // Anti-self-approval: same requester or non-human actor cannot confirm.
+        // Anti-self-approval: same requester (including whitespace-padded) or non-human actor cannot confirm.
         assert!(matches!(
             store.confirm_approval(card.approval_id, "agent:mcp-client-1", true, now),
+            Err(ApprovalError::SelfApprovalRejected)
+        ));
+        assert!(matches!(
+            store.confirm_approval(card.approval_id, "  agent:mcp-client-1  ", true, now),
             Err(ApprovalError::SelfApprovalRejected)
         ));
         assert!(matches!(

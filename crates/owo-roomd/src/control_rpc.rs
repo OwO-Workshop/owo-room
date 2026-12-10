@@ -13,6 +13,7 @@ use owo_room_core::approval::{
     ApprovalToken, canonicalize_json,
 };
 use owo_room_core::lifecycle::{MAX_ROOM_PEERS, MIN_ROOM_PEERS, validate_max_peers};
+use owo_room_core::peer::sanitize_user_agent;
 use owo_room_core::token::RoomId;
 use owo_room_core::{
     ALLOW_UNAPPROVED_REMOTE_INPUT, REQUIRE_KNOCKING_ROOM, REQUIRE_VISIBLE_REC_INDICATOR,
@@ -21,7 +22,9 @@ use owo_room_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
+use zeroize::Zeroizing;
 
+use crate::ctl_client::to_map as ctl_to_map;
 use crate::daemon::{ActiveCallPermit, SessionGuard};
 use crate::parity::{
     PARITY_TOOLS, StartRoomIngress, StartRoomIngressError, lookup_tool, parse_start_room_ingress,
@@ -121,16 +124,6 @@ impl RpcCallError {
             Self::Internal(msg) => ErrorObject::new(ErrorCode::InternalError, msg.clone()),
         }
     }
-
-    /// Maps this error to a JSON-RPC 2.0 numeric error code for `Service RPC v1`.
-    #[must_use]
-    pub const fn jsonrpc_code(&self) -> i32 {
-        match self {
-            Self::InvalidParams(_) => -32602,
-            Self::PolicyDenied(_) | Self::SpoofedHumanActor(_) | Self::Approval(_) => -32001,
-            Self::Internal(_) => -32603,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -158,7 +151,6 @@ struct SharedTerminalSummary {
 struct ControlRpcState {
     approvals: AdmitApprovalStore,
     policy: RoomPolicy,
-    policy_path: Option<PathBuf>,
     active_room: Option<ActiveRoomSummary>,
     active_call_permit: Option<ActiveCallPermit>,
     peers: BTreeMap<String, PeerSummary>,
@@ -172,6 +164,7 @@ struct ControlRpcState {
 pub struct ControlRpcDispatcher {
     session_guard: SessionGuard,
     started: Instant,
+    policy_path: Option<PathBuf>,
     state: Arc<Mutex<ControlRpcState>>,
 }
 
@@ -183,21 +176,7 @@ impl ControlRpcDispatcher {
         approvals: AdmitApprovalStore,
         policy: RoomPolicy,
     ) -> Self {
-        Self {
-            session_guard,
-            started: Instant::now(),
-            state: Arc::new(Mutex::new(ControlRpcState {
-                approvals,
-                policy,
-                policy_path: None,
-                active_room: None,
-                active_call_permit: None,
-                peers: BTreeMap::new(),
-                shared_terminals: BTreeMap::new(),
-                recording_active: false,
-                config_overrides: BTreeMap::new(),
-            })),
-        }
+        Self::build(session_guard, approvals, policy, None)
     }
 
     /// Creates a dispatcher that reloads `mcp-policy.toml` fail-closed from `policy_path` on
@@ -209,13 +188,22 @@ impl ControlRpcDispatcher {
         policy_path: PathBuf,
     ) -> Self {
         let initial = RoomPolicy::load_or_fail_closed(&policy_path);
+        Self::build(session_guard, approvals, initial, Some(policy_path))
+    }
+
+    fn build(
+        session_guard: SessionGuard,
+        approvals: AdmitApprovalStore,
+        policy: RoomPolicy,
+        policy_path: Option<PathBuf>,
+    ) -> Self {
         Self {
             session_guard,
             started: Instant::now(),
+            policy_path,
             state: Arc::new(Mutex::new(ControlRpcState {
                 approvals,
-                policy: initial,
-                policy_path: Some(policy_path),
+                policy,
                 active_room: None,
                 active_call_permit: None,
                 peers: BTreeMap::new(),
@@ -265,7 +253,7 @@ impl ControlRpcDispatcher {
         params.validate().map_err(|err| err.to_error_object())?;
         let mut args = params.arguments.clone();
         if let Some(ref token) = params.approval_token
-            && !args.contains_key("approval_token")
+            && matches!(args.get("approval_token"), None | Some(Value::Null))
         {
             args.insert("approval_token".to_owned(), Value::String(token.clone()));
         }
@@ -280,7 +268,7 @@ impl ControlRpcDispatcher {
             duration_ms: Some(0),
             output,
         };
-        to_map(&result)
+        ctl_to_map(&result).map_err(|e| e.to_error_object())
     }
 
     /// Dispatches a `Service RPC v1` `ctl/call` or `tools/call` request through the unified
@@ -326,7 +314,7 @@ impl ControlRpcDispatcher {
             "approval_id",
             "approval_token",
         ] {
-            if !merged_args.contains_key(meta_key)
+            if matches!(merged_args.get(meta_key), None | Some(Value::Null))
                 && let Some(val) = params.get(meta_key)
             {
                 merged_args.insert(meta_key.to_owned(), val.clone());
@@ -346,13 +334,19 @@ impl ControlRpcDispatcher {
         mut params: Map<String, Value>,
         caller: &CallerContext,
     ) -> Result<Map<String, Value>, RpcCallError> {
+        // Reload mcp-policy.toml outside the mutex so filesystem I/O never blocks kill-switches.
+        let reloaded_policy = self
+            .policy_path
+            .as_deref()
+            .map(RoomPolicy::load_or_fail_closed);
+
         let mut guard = self
             .state
             .lock()
             .map_err(|_| RpcCallError::Internal("control RPC state lock poisoned".to_owned()))?;
 
-        if let Some(ref policy_path) = guard.policy_path {
-            guard.policy = RoomPolicy::load_or_fail_closed(policy_path);
+        if let Some(fresh_policy) = reloaded_policy {
+            guard.policy = fresh_policy;
         }
 
         let decision = match guard.policy.evaluate(action_name, caller) {
@@ -376,18 +370,19 @@ impl ControlRpcDispatcher {
         };
 
         let approval_id_raw = take_opt_string(&mut params, "approval_id")?;
-        let approval_token_raw = take_opt_string(&mut params, "approval_token")?;
+        let approval_token_raw =
+            take_opt_string(&mut params, "approval_token")?.map(Zeroizing::new);
 
-        // Validate action parameters before staging or consuming approvals.
-        validate_action_params(tool.action, &params)?;
+        // Parse & validate action parameters once before staging or consuming approvals.
+        let parsed_action = parse_action_params(tool.action, &params)?;
 
         if decision == PolicyDecision::PromptUser {
-            let canonical_payload = canonicalize_json(&Value::Object(params.clone()))?;
+            let canonical_payload = canonicalize_json(&Value::Object(params))?;
             match (approval_id_raw, approval_token_raw) {
                 (None, None) => {
                     let metadata = ApprovalCardMetadata {
                         client_ip: None,
-                        user_agent: caller.caller_id.clone(),
+                        user_agent: sanitize_user_agent(Some(&caller.caller_id)),
                         peer_id: None,
                         display_name: None,
                     };
@@ -409,7 +404,7 @@ impl ControlRpcDispatcher {
                 }
                 (Some(id_str), Some(tok_str)) => {
                     let approval_id = ApprovalId::parse(&id_str)?;
-                    let token = ApprovalToken::parse(&tok_str)?;
+                    let token = ApprovalToken::parse(tok_str.as_str())?;
                     let _ = guard.approvals.consume_token(
                         approval_id,
                         &token,
@@ -427,24 +422,23 @@ impl ControlRpcDispatcher {
             }
         }
 
-        self.execute_action(&mut guard, tool.action, &params)
+        self.execute_action(&mut guard, parsed_action)
     }
 
     fn execute_action(
         &self,
         state: &mut ControlRpcState,
-        action: &str,
-        params: &Map<String, Value>,
+        action: ParsedAction,
     ) -> Result<Map<String, Value>, RpcCallError> {
         let val = match action {
-            "version" => json!({
+            ParsedAction::Version => json!({
                 "service": SERVICE_ID,
                 "version": version(),
                 "pid": std::process::id(),
                 "protocol_semver": PROTOCOL_VERSION.to_string(),
                 "service_rpc_version": SERVICE_RPC_VERSION,
             }),
-            "health" => json!({
+            ParsedAction::Health => json!({
                 "status": "ok",
                 "service": SERVICE_ID,
                 "version": version(),
@@ -453,7 +447,7 @@ impl ControlRpcDispatcher {
                 "active_calls": self.session_guard.active_calls(),
                 "zero_idle_ports": ZERO_IDLE_PORTS,
             }),
-            "status" => json!({
+            ParsedAction::Status => json!({
                 "service": SERVICE_ID,
                 "version": version(),
                 "uptime_secs": self.uptime_secs(),
@@ -468,21 +462,21 @@ impl ControlRpcDispatcher {
                 "zero_cloud_relay": ZERO_CLOUD_RELAY,
                 "require_knocking_room": REQUIRE_KNOCKING_ROOM,
             }),
-            "list_peers" => {
+            ParsedAction::ListPeers => {
                 let peers: Vec<&PeerSummary> = state.peers.values().collect();
                 json!({ "peers": peers })
             }
-            "get_room_info" => json!({
+            ParsedAction::GetRoomInfo => json!({
                 "active": state.active_room.is_some(),
                 "room": state.active_room,
                 "peer_count": state.peers.len(),
                 "zero_idle_ports": ZERO_IDLE_PORTS,
             }),
-            "get_recording_state" => json!({
+            ParsedAction::GetRecordingState => json!({
                 "recording": state.recording_active,
                 "require_visible_indicator": REQUIRE_VISIBLE_REC_INDICATOR,
             }),
-            "list_shared_terminals" => {
+            ParsedAction::ListSharedTerminals => {
                 let terminals: Vec<&SharedTerminalSummary> =
                     state.shared_terminals.values().collect();
                 json!({
@@ -490,63 +484,50 @@ impl ControlRpcDispatcher {
                     "allow_unapproved_remote_input": ALLOW_UNAPPROVED_REMOTE_INPUT,
                 })
             }
-            "list_approvals" => {
+            ParsedAction::ListApprovals => {
                 let cards = state.approvals.list();
                 json!({ "approvals": cards })
             }
-            "get_approval" => {
-                let raw_id = require_non_empty_string(params, "approval_id")?;
-                let id = ApprovalId::parse(&raw_id)?;
-                let card = state.approvals.get(id).ok_or(ApprovalError::NotFound)?;
+            ParsedAction::GetApproval { approval_id } => {
+                let card = state
+                    .approvals
+                    .get(approval_id)
+                    .ok_or(ApprovalError::NotFound)?;
                 json!({ "approval": card })
             }
-            "start_room" => {
-                let ingress = parse_start_room_ingress(params)
-                    .map_err(|err| RpcCallError::InvalidParams(err.to_string()))?;
-                let max_peers = parse_opt_max_peers(params)?;
+            ParsedAction::StartRoom { ingress, max_peers } => {
                 let room_id = RoomId::generate()
                     .map_err(|err| RpcCallError::Internal(err.to_string()))?
                     .encode();
                 let summary = ActiveRoomSummary {
-                    room_id: room_id.clone(),
-                    ingress: ingress.clone(),
+                    room_id,
+                    ingress,
                     max_peers,
                     started_at_unix_ms: current_unix_ms(),
                 };
                 if state.active_call_permit.is_none() {
                     state.active_call_permit = Some(self.session_guard.enter_call());
                 }
+                state.peers.clear();
+                state.shared_terminals.clear();
                 state.active_room = Some(summary.clone());
                 json!({
                     "status": "started",
                     "room": summary,
                 })
             }
-            "admit_peer" => {
-                let peer_id = params
-                    .get("peer_id")
-                    .or_else(|| params.get("knock_id"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| {
-                        RpcCallError::InvalidParams(
-                            "admit_peer requires non-empty 'peer_id' or 'knock_id'".to_owned(),
-                        )
-                    })?
-                    .to_owned();
+            ParsedAction::AdmitPeer { peer_id } => {
                 let entry = PeerSummary {
                     peer_id: peer_id.clone(),
                     admitted_at_unix_ms: current_unix_ms(),
                 };
-                state.peers.insert(peer_id.clone(), entry.clone());
+                state.peers.insert(peer_id, entry.clone());
                 json!({
                     "status": "admitted",
                     "peer": entry,
                 })
             }
-            "share_terminal" => {
-                let pane_id = require_non_empty_string(params, "pane_id")?;
+            ParsedAction::ShareTerminal { pane_id } => {
                 let entry = SharedTerminalSummary {
                     pane_id: pane_id.clone(),
                     read_only: true,
@@ -559,11 +540,7 @@ impl ControlRpcDispatcher {
                     "terminal": entry,
                 })
             }
-            "config_write" => {
-                let key = require_non_empty_string(params, "key")?;
-                let value = params.get("value").cloned().ok_or_else(|| {
-                    RpcCallError::InvalidParams("config_write requires 'value'".to_owned())
-                })?;
+            ParsedAction::ConfigWrite { key, value } => {
                 state.config_overrides.insert(key.clone(), value.clone());
                 json!({
                     "status": "updated",
@@ -571,7 +548,7 @@ impl ControlRpcDispatcher {
                     "value": value,
                 })
             }
-            "stop_room" => {
+            ParsedAction::StopRoom => {
                 let was_active = state.active_room.take().is_some();
                 state.active_call_permit = None;
                 state.peers.clear();
@@ -582,8 +559,7 @@ impl ControlRpcDispatcher {
                     "zero_idle_ports": ZERO_IDLE_PORTS,
                 })
             }
-            "kick_peer" => {
-                let peer_id = require_non_empty_string(params, "peer_id")?;
+            ParsedAction::KickPeer { peer_id } => {
                 let removed = state.peers.remove(&peer_id).is_some();
                 json!({
                     "status": "kicked",
@@ -591,8 +567,7 @@ impl ControlRpcDispatcher {
                     "was_present": removed,
                 })
             }
-            "revoke_terminal_share" => {
-                let pane_id = require_non_empty_string(params, "pane_id")?;
+            ParsedAction::RevokeTerminalShare { pane_id } => {
                 let removed = state.shared_terminals.remove(&pane_id).is_some();
                 json!({
                     "status": "revoked",
@@ -600,63 +575,158 @@ impl ControlRpcDispatcher {
                     "was_shared": removed,
                 })
             }
-            other => {
-                return Err(RpcCallError::PolicyDenied(format!(
-                    "unknown room action '{other}'"
-                )));
-            }
         };
         value_to_map(val)
     }
 }
 
-fn validate_action_params(action: &str, params: &Map<String, Value>) -> Result<(), RpcCallError> {
+enum ParsedAction {
+    Version,
+    Health,
+    Status,
+    ListPeers,
+    GetRoomInfo,
+    GetRecordingState,
+    ListSharedTerminals,
+    ListApprovals,
+    GetApproval {
+        approval_id: ApprovalId,
+    },
+    StartRoom {
+        ingress: StartRoomIngress,
+        max_peers: u8,
+    },
+    AdmitPeer {
+        peer_id: String,
+    },
+    ShareTerminal {
+        pane_id: String,
+    },
+    ConfigWrite {
+        key: String,
+        value: Value,
+    },
+    StopRoom,
+    KickPeer {
+        peer_id: String,
+    },
+    RevokeTerminalShare {
+        pane_id: String,
+    },
+}
+
+fn parse_action_params(
+    action: &str,
+    params: &Map<String, Value>,
+) -> Result<ParsedAction, RpcCallError> {
     match action {
+        "version" => Ok(ParsedAction::Version),
+        "health" => Ok(ParsedAction::Health),
+        "status" => Ok(ParsedAction::Status),
+        "list_peers" => Ok(ParsedAction::ListPeers),
+        "get_room_info" => Ok(ParsedAction::GetRoomInfo),
+        "get_recording_state" => Ok(ParsedAction::GetRecordingState),
+        "list_shared_terminals" => Ok(ParsedAction::ListSharedTerminals),
+        "list_approvals" => Ok(ParsedAction::ListApprovals),
+        "stop_room" => Ok(ParsedAction::StopRoom),
+        "get_approval" => {
+            let raw = require_non_empty_string(params, "approval_id")?;
+            let approval_id = ApprovalId::parse(&raw)?;
+            Ok(ParsedAction::GetApproval { approval_id })
+        }
         "start_room" => {
-            let _ = parse_start_room_ingress(params).map_err(|err: StartRoomIngressError| {
-                RpcCallError::InvalidParams(err.to_string())
-            })?;
-            let _ = parse_opt_max_peers(params)?;
+            let ingress =
+                parse_start_room_ingress(params).map_err(|err: StartRoomIngressError| {
+                    RpcCallError::InvalidParams(err.to_string())
+                })?;
+            let max_peers = parse_opt_max_peers(params)?;
+            Ok(ParsedAction::StartRoom { ingress, max_peers })
         }
         "admit_peer" => {
-            let has_id = params
+            let peer_id = params
                 .get("peer_id")
                 .or_else(|| params.get("knock_id"))
                 .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            if !has_id {
-                return Err(RpcCallError::InvalidParams(
-                    "admit_peer requires non-empty 'peer_id' or 'knock_id'".to_owned(),
-                ));
-            }
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    RpcCallError::InvalidParams(
+                        "admit_peer requires non-empty 'peer_id' or 'knock_id'".to_owned(),
+                    )
+                })?
+                .to_owned();
+            Ok(ParsedAction::AdmitPeer { peer_id })
         }
-        "share_terminal" | "revoke_terminal_share" => {
-            let _ = require_non_empty_string(params, "pane_id")?;
+        "share_terminal" => {
+            let pane_id = require_non_empty_string(params, "pane_id")?;
+            if let Some(ro) = params.get("read_only") {
+                match ro.as_bool() {
+                    Some(true) => {}
+                    Some(false) => {
+                        return Err(RpcCallError::InvalidParams(
+                            "share_terminal cannot disable read_only (allow_unapproved_remote_input = false)"
+                                .to_owned(),
+                        ));
+                    }
+                    None => {
+                        return Err(RpcCallError::InvalidParams(
+                            "parameter 'read_only' must be a boolean".to_owned(),
+                        ));
+                    }
+                }
+            }
+            Ok(ParsedAction::ShareTerminal { pane_id })
+        }
+        "revoke_terminal_share" => {
+            let pane_id = require_non_empty_string(params, "pane_id")?;
+            Ok(ParsedAction::RevokeTerminalShare { pane_id })
         }
         "kick_peer" => {
-            let _ = require_non_empty_string(params, "peer_id")?;
-        }
-        "get_approval" => {
-            let raw = require_non_empty_string(params, "approval_id")?;
-            let _ = ApprovalId::parse(&raw)?;
+            let peer_id = require_non_empty_string(params, "peer_id")?;
+            Ok(ParsedAction::KickPeer { peer_id })
         }
         "config_write" => {
             let key = require_non_empty_string(params, "key")?;
-            let lower = key.to_ascii_lowercase();
-            if FORBIDDEN_CONFIG_KEYS.iter().any(|k| lower.contains(k)) {
-                return Err(RpcCallError::InvalidParams(format!(
-                    "forbidden secret key '{key}' in config_write (secrets belong in macOS Keychain)"
-                )));
-            }
-            if !params.contains_key("value") {
-                return Err(RpcCallError::InvalidParams(
-                    "config_write requires 'value'".to_owned(),
-                ));
-            }
+            check_forbidden_config_key(&key)?;
+            let value = params.get("value").cloned().ok_or_else(|| {
+                RpcCallError::InvalidParams("config_write requires 'value'".to_owned())
+            })?;
+            scan_forbidden_config_value(&value)?;
+            Ok(ParsedAction::ConfigWrite { key, value })
         }
-        _ => {}
+        other => Err(RpcCallError::PolicyDenied(format!(
+            "unknown room action '{other}'"
+        ))),
+    }
+}
+
+fn check_forbidden_config_key(key: &str) -> Result<(), RpcCallError> {
+    let lower = key.to_ascii_lowercase();
+    if FORBIDDEN_CONFIG_KEYS.iter().any(|k| lower.contains(k)) {
+        return Err(RpcCallError::InvalidParams(format!(
+            "forbidden secret key '{key}' in config_write (secrets belong in macOS Keychain)"
+        )));
     }
     Ok(())
+}
+
+fn scan_forbidden_config_value(value: &Value) -> Result<(), RpcCallError> {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map {
+                check_forbidden_config_key(k)?;
+                scan_forbidden_config_value(v)?;
+            }
+            Ok(())
+        }
+        Value::Array(items) => {
+            for item in items {
+                scan_forbidden_config_value(item)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
 }
 
 fn parse_opt_max_peers(params: &Map<String, Value>) -> Result<u8, RpcCallError> {
@@ -724,17 +794,22 @@ fn extract_caller_and_params(
         None => default_caller.claimed_actor,
     };
 
-    let transport = match params.remove("transport").and_then(|v| match v {
+    // Never allow payload metadata to escalate trust away from `CallerTransport::Mcp`.
+    // Trusted local control-plane proxies may only narrow transport down to `Mcp`.
+    let requested_transport = params.remove("transport").and_then(|v| match v {
         Value::String(s) => Some(s),
         _ => None,
-    }) {
-        Some(s) if s.eq_ignore_ascii_case("mcp") => CallerTransport::Mcp,
-        Some(s) if s.eq_ignore_ascii_case("owod") => CallerTransport::OwodControlPlane,
-        _ => default_caller.transport,
+    });
+    let transport = match default_caller.transport {
+        CallerTransport::Mcp => CallerTransport::Mcp,
+        other => match requested_transport.as_deref() {
+            Some(s) if s.eq_ignore_ascii_case("mcp") => CallerTransport::Mcp,
+            _ => other,
+        },
     };
 
     let caller_id = match params.remove("caller_id").and_then(|v| match v {
-        Value::String(s) if !s.trim().is_empty() => Some(s),
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_owned()),
         _ => None,
     }) {
         Some(id) => id,
@@ -755,18 +830,6 @@ fn value_to_map(val: Value) -> Result<Map<String, Value>, RpcCallError> {
     match val {
         Value::Object(map) => Ok(map),
         _ => Err(RpcCallError::Internal("expected JSON object".to_owned())),
-    }
-}
-
-fn to_map<T: Serialize>(value: &T) -> Result<Map<String, Value>, ErrorObject> {
-    match serde_json::to_value(value).map_err(|err| {
-        ErrorObject::new(ErrorCode::InternalError, format!("serialize value: {err}"))
-    })? {
-        Value::Object(map) => Ok(map),
-        _ => Err(ErrorObject::new(
-            ErrorCode::InternalError,
-            "expected serialized JSON object",
-        )),
     }
 }
 

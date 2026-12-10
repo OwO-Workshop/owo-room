@@ -528,12 +528,21 @@ fn dispatch_owod_request(
             to_map(&dispatcher.service_describe()).map_err(|e| e.to_error_object()),
             false,
         ),
-        "ctl/call" | "tools/call" => (
+        "ctl/call" => (
             dispatcher
                 .handle_ctl_call(raw_params, &owod_caller)
                 .map_err(|e| e.to_error_object()),
             false,
         ),
+        "tools/call" => {
+            let mcp_caller = CallerContext::mcp("owod:mcp", ClaimedActor::Unspecified);
+            (
+                dispatcher
+                    .handle_ctl_call(raw_params, &mcp_caller)
+                    .map_err(|e| e.to_error_object()),
+                false,
+            )
+        }
         "update.prepare" => {
             let parsed: Result<UpdatePrepareParams, _> =
                 serde_json::from_value(Value::Object(raw_params));

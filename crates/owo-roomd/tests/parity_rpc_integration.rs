@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use owo_ctl::{
     ClientIdentity, CtlClient, HelloParams, MAX_FRAME_BYTES, MIN_PROTOCOL_VERSION, PROTOCOL_NAME,
@@ -21,7 +21,6 @@ use owo_roomd::control::{ControlListener, serve_control_connection};
 use owo_roomd::control_rpc::ControlRpcDispatcher;
 use owo_roomd::daemon::{ConnectionGate, SessionGuard};
 use owo_roomd::parity::PARITY_TOOLS;
-use owo_roomd::policy::RoomPolicy;
 use owo_roomd::service::RoomService;
 use serde_json::{Map, Value, json};
 
@@ -318,7 +317,7 @@ fn service_rpc_v1_end_to_end_parity_approval_and_ingress_roundtrip()
         );
     }
 
-    // 4. Spoofed actor = "human" over MCP fails closed.
+    // 4. Spoofed actor = "human" over MCP fails closed (both explicit transport=mcp AND tools/call even if attempting transport=owod escalation).
     let spoof = rpc_roundtrip(
         &mut stream,
         &mut reader,
@@ -335,6 +334,21 @@ fn service_rpc_v1_end_to_end_parity_approval_and_ingress_roundtrip()
     assert!(
         spoof.get("error").is_some(),
         "spoofed human actor over MCP must fail closed: {spoof}"
+    );
+
+    let spoof_tools_call = rpc_roundtrip(
+        &mut stream,
+        &mut reader,
+        201,
+        "tools/call",
+        json!({
+            "name": "status",
+            "arguments": { "transport": "owod", "actor": "human" }
+        }),
+    )?;
+    assert!(
+        spoof_tools_call.get("error").is_some(),
+        "tools/call must never allow transport escalation or spoofed human actor: {spoof_tools_call}"
     );
 
     // 5. Malformed request returns structured JSON-RPC error without panicking or dropping server.
@@ -453,8 +467,5 @@ fn allow_safety_kill_switches_execute_immediately_under_restricted_and_missing_p
         Some("revoked")
     );
 
-    // Sanity-check that RoomPolicy::load_or_fail_closed stays responsive under read-only too.
-    let _ = Instant::now();
-    let _ = RoomPolicy::standard_loaded();
     Ok(())
 }
