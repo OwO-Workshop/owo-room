@@ -2,8 +2,11 @@
 
 pub mod config_watch;
 pub mod control;
+pub mod control_rpc;
 pub mod ctl_client;
 pub mod ctl_manifest;
 pub mod daemon;
+pub mod parity;
+pub mod policy;
 pub mod service;
 pub mod web_spa;

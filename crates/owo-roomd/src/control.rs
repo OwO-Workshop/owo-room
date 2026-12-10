@@ -3,7 +3,7 @@
 //! peer authentication, and `256 KiB` / depth-`64` framing limits.
 
 use std::ffi::CString;
-use std::io;
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -233,6 +233,25 @@ pub fn serve_control_connection<H: ControlHandler>(
         return Ok(());
     }
 
+    // Auto-detect Service RPC v1 (NDJSON JSON-RPC 2.0 starting with '{') vs owo-ctl/v1
+    // (u32 BE length-prefixed framing whose first byte is <= 0x00 for frames <= 256 KiB).
+    let mut first_byte = [0u8; 1];
+    // SAFETY: `stream` is a valid connected UnixStream and `first_byte` is a valid 1-byte buffer.
+    let peeked = unsafe {
+        libc::recv(
+            stream.as_raw_fd(),
+            first_byte.as_mut_ptr().cast::<libc::c_void>(),
+            1,
+            libc::MSG_PEEK,
+        )
+    };
+    if peeked == 0 {
+        return Ok(());
+    }
+    if peeked > 0 && first_byte[0] == b'{' {
+        return serve_service_rpc_v1(stream, peer, handler, shutdown, io_timeout);
+    }
+
     let mut session = CtlServerSession::new(stream, peer);
     let session_id = format!(
         "ses_{:08x}{:016x}",
@@ -334,6 +353,169 @@ pub fn serve_control_connection<H: ControlHandler>(
             }
         }
     }
+}
+
+/// Serves bounded `Service RPC v1` NDJSON JSON-RPC 2.0 frames (`<= 256 KiB`, JSON depth `<= 64`)
+/// on an already-verified `control.sock` peer until clean EOF or `shutdown`.
+fn serve_service_rpc_v1<H: ControlHandler>(
+    stream: UnixStream,
+    peer: VerifiedPeer,
+    handler: &H,
+    shutdown: &AtomicBool,
+    io_timeout: Duration,
+) -> Result<(), ControlError> {
+    let mut writer = stream.try_clone()?;
+    let raw_fd = stream.as_raw_fd();
+    let mut reader = BufReader::new(stream);
+
+    loop {
+        if reader.buffer().is_empty() && !wait_readable_or_shutdown(raw_fd, io_timeout, shutdown)? {
+            return Ok(());
+        }
+
+        let mut line = Vec::new();
+        let n = reader
+            .by_ref()
+            .take((MAX_CONTROL_FRAME_BYTES + 1) as u64)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if line.len() > MAX_CONTROL_FRAME_BYTES {
+            let err_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": {
+                    "code": -32600,
+                    "message": format!("frame exceeds maximum size ({MAX_CONTROL_FRAME_BYTES} bytes)")
+                }
+            });
+            let _ = write_ndjson_line(&mut writer, &err_resp);
+            return Err(ControlError::Ctl(CtlError::FrameTooLarge {
+                len: line.len(),
+                max: MAX_CONTROL_FRAME_BYTES,
+            }));
+        }
+        if line.last() == Some(&b'\n') {
+            line.pop();
+        }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        if line.is_empty() {
+            let err_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": "empty NDJSON frame" }
+            });
+            write_ndjson_line(&mut writer, &err_resp)?;
+            continue;
+        }
+
+        if let Err(err) = check_json_depth(&line, MAX_CONTROL_JSON_DEPTH) {
+            let err_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": err.to_string() }
+            });
+            let _ = write_ndjson_line(&mut writer, &err_resp);
+            return Err(ControlError::Ctl(err));
+        }
+
+        let req_val: Value = match serde_json::from_slice(&line) {
+            Ok(v) => v,
+            Err(err) => {
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {err}") }
+                });
+                write_ndjson_line(&mut writer, &err_resp)?;
+                continue;
+            }
+        };
+
+        let Some(req_obj) = req_val.as_object() else {
+            let err_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "JSON-RPC request must be an object" }
+            });
+            write_ndjson_line(&mut writer, &err_resp)?;
+            continue;
+        };
+
+        let id = req_obj.get("id").cloned().unwrap_or(Value::Null);
+        let Some(method) = req_obj.get("method").and_then(Value::as_str) else {
+            let err_resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32600, "message": "JSON-RPC request missing string 'method'" }
+            });
+            write_ndjson_line(&mut writer, &err_resp)?;
+            continue;
+        };
+
+        let params = match req_obj.get("params") {
+            None | Some(Value::Null) => Map::new(),
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => {
+                let err_resp = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32602, "message": "JSON-RPC 'params' must be an object" }
+                });
+                write_ndjson_line(&mut writer, &err_resp)?;
+                continue;
+            }
+        };
+
+        let resp = match handler.handle_request(&peer, method, params) {
+            Ok(result) => {
+                let result_val = if method == "tools/call" {
+                    let encoded = serde_json::to_string(&Value::Object(result))
+                        .unwrap_or_else(|_| "{}".to_owned());
+                    serde_json::json!({
+                        "content": [{ "type": "text", "text": encoded }],
+                        "isError": false
+                    })
+                } else {
+                    Value::Object(result)
+                };
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result_val
+                })
+            }
+            Err(err) => {
+                let code = match err.code {
+                    ErrorCode::MethodNotFound => -32601,
+                    ErrorCode::InvalidParams => -32602,
+                    ErrorCode::Unauthorized => -32001,
+                    _ => -32000,
+                };
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": code,
+                        "message": err.message
+                    }
+                })
+            }
+        };
+        write_ndjson_line(&mut writer, &resp)?;
+    }
+}
+
+fn write_ndjson_line(writer: &mut UnixStream, value: &Value) -> Result<(), ControlError> {
+    let mut bytes = serde_json::to_vec(value)
+        .map_err(|err| ControlError::Ctl(CtlError::InvalidFrame(err.to_string())))?;
+    bytes.push(b'\n');
+    writer.write_all(&bytes)?;
+    writer.flush()?;
+    Ok(())
 }
 
 fn is_clean_eof(err: &CtlError) -> bool {
