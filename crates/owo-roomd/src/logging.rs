@@ -500,7 +500,7 @@ mod tests {
         assert_eq!(fs::metadata(&log_path)?.permissions().mode() & 0o777, 0o600);
 
         let raw = fs::read_to_string(&log_path)?;
-        for forbidden in [
+        for (idx, forbidden) in [
             "cap_secret_xyz",
             "host_secret_xyz",
             "sess_secret_xyz",
@@ -509,10 +509,13 @@ mod tests {
             "secret_payload_frag",
             "my-secret-password",
             "ice-pwd:abc",
-        ] {
+        ]
+        .iter()
+        .enumerate()
+        {
             assert!(
                 !raw.contains(forbidden),
-                "ADR-0002 violation: room.jsonl leaked {forbidden:?}"
+                "ADR-0002 violation: room.jsonl leaked forbidden sentinel #{idx}"
             );
         }
 

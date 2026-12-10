@@ -342,16 +342,19 @@ fn signaling_lifecycle_emits_room_jsonl_with_zero_secret_leakage()
         );
     }
 
-    for forbidden in [
+    for (idx, forbidden) in [
         host_tok_str.as_str(),
         cap_tok_str.as_str(),
         turn_secret,
         "turn_user_secret",
         "supersecreticepwd12345",
-    ] {
+    ]
+    .iter()
+    .enumerate()
+    {
         assert!(
             !raw.contains(forbidden),
-            "ADR-0002 violation: room.jsonl leaked {forbidden:?}"
+            "ADR-0002 violation: room.jsonl leaked forbidden sentinel #{idx}"
         );
     }
     Ok(())

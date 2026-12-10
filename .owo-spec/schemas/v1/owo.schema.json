@@ -205,7 +205,7 @@
         "fail_closed_on_mode_drift": {
           "type": "boolean",
           "default": true,
-          "description": "Refuse config or socket directories whose permissions expose group or world write/read bits."
+          "description": "Fail closed on symlinked, foreign-UID, non-regular, or group/world-writable (mode & 0o022 != 0) config files and socket directories. Same-UID, non-symlink regular config/policy files (including mcp-policy.toml) whose permissions drifted to 0644 (or other group/world-readable modes without group/world write bits) are auto-healed via chmod 0600 with a warning log."
         },
         "require_signed_components": {
           "type": "boolean",
@@ -222,17 +222,17 @@
     "updates": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Fleet update check and apply preferences (fail-closed off by default per CHARTER.md Pillars 1, 2, and 5).",
+      "description": "Unattended background fleet update preferences (off by default per CHARTER.md Pillars 1 and 2; explicit user/agent-invoked update commands obey mcp-policy.toml).",
       "properties": {
         "auto_check": {
           "type": "boolean",
           "default": false,
-          "description": "Check for OwO product updates automatically. Defaults to false (zero background network checks)."
+          "description": "Check for OwO product updates automatically in the background. Defaults to false (zero background network checks)."
         },
         "auto_apply": {
           "type": "boolean",
           "default": false,
-          "description": "Apply verified updates without interactive confirmation. Defaults to false (no silent binary mutations)."
+          "description": "Apply verified updates automatically during unattended background runs without interactive confirmation. Defaults to false (no silent background binary mutations); governs unattended background updates only, not explicit user- or agent-invoked update commands (which obey mcp-policy.toml, default 'allow')."
         }
       }
     },
