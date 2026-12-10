@@ -572,6 +572,7 @@ dependencies = [
  "libc",
  "owo-ctl",
  "owo-room-core",
+ "rust-embed",
  "serde",
  "serde_json",
  "thiserror",

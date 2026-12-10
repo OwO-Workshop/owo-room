@@ -12,7 +12,9 @@ use owo_room_core::token::RoomId;
 use owo_room_server::heartbeat::{
     HeartbeatConfig, MAX_WS_MESSAGE_BYTES, WS_CLOSE_GOING_AWAY, WS_CLOSE_MESSAGE_TOO_BIG,
 };
-use owo_room_server::listener::{GUEST_CSP_HEADER, RoomServer, StartRoomParams};
+use owo_room_server::listener::{
+    GUEST_CSP_HEADER, GUEST_PERMISSIONS_POLICY_HEADER, RoomServer, StartRoomParams,
+};
 use owo_room_server::rate_limit::{MAX_CONCURRENT_SOCKETS, RateLimitConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -142,6 +144,10 @@ async fn listener_zero_idle_ports_routes_headers_and_fast_teardown_1001() -> Tes
         Some("nosniff")
     );
     assert_eq!(
+        health.headers.get("permissions-policy").map(String::as_str),
+        Some(GUEST_PERMISSIONS_POLICY_HEADER)
+    );
+    assert_eq!(
         health.headers.get("cache-control").map(String::as_str),
         Some("no-store")
     );
@@ -169,6 +175,13 @@ async fn listener_zero_idle_ports_routes_headers_and_fast_teardown_1001() -> Tes
     assert_eq!(
         js.headers.get("x-content-type-options").map(String::as_str),
         Some("nosniff")
+    );
+
+    let font = send_http_get(addr, "/assets/vendor/fonts/sub-SpaceGrotesk-700.woff2", &[]).await?;
+    assert_eq!(font.status, 200);
+    assert_eq!(
+        font.headers.get("content-type").map(String::as_str),
+        Some("font/woff2")
     );
 
     let traversal = send_http_get(addr, "/assets/../Cargo.toml", &[]).await?;
