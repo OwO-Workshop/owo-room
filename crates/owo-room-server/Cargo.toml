@@ -16,6 +16,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 lru = "0.19"
 owo-room-core.workspace = true
 rust-embed = "8"
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["net", "rt", "sync", "time"] }
 
